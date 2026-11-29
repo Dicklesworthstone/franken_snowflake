@@ -9,6 +9,7 @@
 //! plans and typed refusals for every path that is not fully satisfied.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::ids::RequestId;
 use crate::redact::redact;
@@ -333,7 +334,21 @@ impl AppendOnlyAuditIntent {
     }
 }
 
+/// Exact SQL kept only in memory, outside redacted reports and serialized plans.
+#[derive(Clone, Eq, PartialEq)]
+struct StatementBinding(Arc<str>);
+
+impl std::fmt::Debug for StatementBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StatementBinding([REDACTED])")
+    }
+}
+
 /// Caller facts presented to the write-intent ladder.
+///
+/// Use [`Self::new`] to bind an execution request to its exact SQL. Serialization
+/// carries only the redacted planning facts; deserializing those facts cannot
+/// restore authority to execute the original statement.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WriteIntentRequest {
     /// Dry-run planning or future execution preflight.
@@ -350,20 +365,24 @@ pub struct WriteIntentRequest {
     pub confirmation_token: Option<ConfirmationToken>,
     /// Caller-supplied append-only audit intent for future execution preflight.
     pub audit_intent: Option<AppendOnlyAuditIntent>,
+    #[serde(skip)]
+    statement: Option<StatementBinding>,
 }
 
 impl WriteIntentRequest {
     /// Build a write-intent request and redact secret-shaped SQL preview text.
     #[must_use]
-    pub fn new(mode: WriteIntentMode, sql_preview: impl AsRef<str>) -> Self {
+    pub fn new(mode: WriteIntentMode, sql: impl AsRef<str>) -> Self {
+        let sql = sql.as_ref();
         Self {
             mode,
-            redacted_sql_preview: redact(sql_preview.as_ref()).into_owned(),
+            redacted_sql_preview: redact(sql).into_owned(),
             dry_run: false,
             allowlist_id: None,
             request_id: None,
             confirmation_token: None,
             audit_intent: None,
+            statement: Some(StatementBinding(Arc::from(sql))),
         }
     }
 }
@@ -431,6 +450,8 @@ pub enum WriteIntentRefusalCode {
     MissingAppendOnlyAudit,
     /// The SQL API does not run this statement kind as a single statement.
     StatementUnsupported,
+    /// Execution lacks the original SQL binding, or its preview was replaced.
+    StatementBindingRequired,
     /// A procedure or `EXECUTE` statement without the procedures opt-in.
     ProceduresRefused,
     /// An unload to an external location without its opt-in.
@@ -508,6 +529,8 @@ pub enum WriteIntentDecision {
 #[serde(transparent)]
 pub struct WriteAuthorization {
     plan: WriteIntentPlan,
+    #[serde(skip)]
+    statement: StatementBinding,
 }
 
 impl WriteAuthorization {
@@ -517,11 +540,11 @@ impl WriteAuthorization {
         &self.plan
     }
 
-    /// Whether this authorization covers `sql`: the statement whose redacted
-    /// preview the ladder evaluated.
+    /// Whether this authorization covers these exact SQL bytes. A redacted
+    /// preview is not an identity: different secret values can share one.
     #[must_use]
     pub fn covers(&self, sql: &str) -> bool {
-        redact(sql) == self.plan.redacted_sql_preview
+        self.statement.0.as_ref() == sql
     }
 
     /// Narrow an execution context into the write-intent capability row
@@ -554,6 +577,16 @@ pub fn evaluate_write_intent(
             WriteIntentRefusalCode::MissingDryRun,
             WriteIntentStage::DryRunPlan,
             "write-intent requests must begin with --dry-run",
+        );
+    }
+
+    if let Some(statement) = &request.statement
+        && redact(statement.0.as_ref()) != request.redacted_sql_preview
+    {
+        return refused(
+            WriteIntentRefusalCode::StatementBindingRequired,
+            WriteIntentStage::SafetyClassified,
+            "the write preview no longer matches the exact SQL supplied to WriteIntentRequest::new",
         );
     }
 
@@ -644,6 +677,14 @@ pub fn evaluate_write_intent(
         return WriteIntentDecision::DryRunPlanned { plan };
     }
 
+    let Some(statement) = &request.statement else {
+        return refused(
+            WriteIntentRefusalCode::StatementBindingRequired,
+            WriteIntentStage::SafetyClassified,
+            "execution requires the exact SQL from WriteIntentRequest::new; a deserialized redacted request cannot authorize a write",
+        );
+    };
+
     if policy.require_exact_confirmation {
         match request.confirmation_token.as_ref() {
             Some(token) if token == &plan.required_confirmation_token => {}
@@ -692,7 +733,10 @@ pub fn evaluate_write_intent(
         ..plan
     };
     WriteIntentDecision::ExecutionAuthorized {
-        grant: WriteAuthorization { plan: authorized },
+        grant: WriteAuthorization {
+            plan: authorized,
+            statement: statement.clone(),
+        },
     }
 }
 
@@ -896,6 +940,96 @@ mod tests {
         request.allowlist_id = Some("staging_insert_v1".to_string());
         request.request_id = Some(RequestId::new("req-123"));
         request
+    }
+
+
+    fn exact_write_request(sql: &str) -> (WriteIntentRequest, WriteIntentPolicy) {
+        let kind = classify_write_statement(sql);
+        let mut request = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, sql);
+        request.request_id = Some(RequestId::new("exact-sql-test"));
+        request.allowlist_id = Some("exact_sql".to_owned());
+        let policy = WriteIntentPolicy {
+            enabled: true,
+            allow_ddl: true,
+            require_dry_run: false,
+            require_exact_confirmation: false,
+            require_append_only_audit: false,
+            statement_allowlist: vec![StatementAllowlistEntry::new("exact_sql", kind)],
+            ..WriteIntentPolicy::default()
+        };
+        (request, policy)
+    }
+
+    #[test]
+    fn authorization_covers_exact_sql_when_redacted_previews_collide() -> Result<(), String> {
+        let original = "ALTER USER service_user SET PASSWORD = 'EXACT_BINDING_SECRET_A'";
+        let changed = "ALTER USER service_user SET PASSWORD = 'EXACT_BINDING_SECRET_B'";
+        assert_eq!(redact(original), redact(changed));
+        let (request, policy) = exact_write_request(original);
+        let decision = evaluate_write_intent(&request, &policy);
+        let WriteIntentDecision::ExecutionAuthorized { grant } = &decision else {
+            return Err(format!("expected an exact SQL grant, got {decision:?}"));
+        };
+        assert!(grant.covers(original));
+        assert!(!grant.covers(changed));
+        assert!(!grant.covers(&grant.plan().redacted_sql_preview));
+        assert!(!grant.covers(&format!("{original} ")));
+
+        let request_json = serde_json::to_string(&request).map_err(|error| error.to_string())?;
+        let decision_json = serde_json::to_string(&decision).map_err(|error| error.to_string())?;
+        let grant_json = serde_json::to_value(grant).map_err(|error| error.to_string())?;
+        assert_eq!(
+            grant_json,
+            serde_json::to_value(grant.plan()).map_err(|error| error.to_string())?
+        );
+        let debug = format!("{request:?} {decision:?} {grant:?}");
+        for output in [request_json, decision_json, grant_json.to_string(), debug] {
+            assert!(!output.contains("EXACT_BINDING_SECRET_A"));
+            assert!(!output.contains("EXACT_BINDING_SECRET_B"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deserialized_write_request_cannot_restore_execution_authority() -> Result<(), String> {
+        let sql = "INSERT INTO exact_binding VALUES (1)";
+        let (request, policy) = exact_write_request(sql);
+        let mut report = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        // Even an injected private-field spelling cannot turn a report into a grant.
+        report["statement"] = serde_json::Value::String(sql.to_owned());
+        let mut restored: WriteIntentRequest =
+            serde_json::from_value(report).map_err(|error| error.to_string())?;
+        assert!(matches!(
+            evaluate_write_intent(&restored, &policy),
+            WriteIntentDecision::Refused {
+                refusal: WriteIntentRefusal {
+                    code: WriteIntentRefusalCode::StatementBindingRequired,
+                    ..
+                }
+            }
+        ));
+        // Redacted reports remain usable for non-executing planning.
+        restored.mode = WriteIntentMode::PlanDryRun;
+        assert!(matches!(
+            evaluate_write_intent(&restored, &policy),
+            WriteIntentDecision::DryRunPlanned { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_requests_preview_cannot_rebind_its_statement() {
+        let (mut request, policy) = exact_write_request("INSERT INTO original_target VALUES (1)");
+        request.redacted_sql_preview = "INSERT INTO different_target VALUES (1)".to_owned();
+        assert!(matches!(
+            evaluate_write_intent(&request, &policy),
+            WriteIntentDecision::Refused {
+                refusal: WriteIntentRefusal {
+                    code: WriteIntentRefusalCode::StatementBindingRequired,
+                    ..
+                }
+            }
+        ));
     }
 
     #[test]

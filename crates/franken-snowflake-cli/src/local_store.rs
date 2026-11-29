@@ -618,6 +618,9 @@ pub struct IssuedConfirmation {
 const DRY_RUN_EVENT: &str = "write_dry_run";
 const CONSUMED_EVENT: &str = "write_confirm_consumed";
 const CONFIRM_KEY_FILE: &str = "write_confirm.key";
+/// Confirmation records using this format bind exact SQL bytes. Older records
+/// hashed whitespace-collapsed SQL and must not authorize another statement.
+pub const EXACT_SQL_DIGEST_PREFIX: &str = "exact-sql-v1:";
 
 /// A fresh random UUID-shaped id from the OS random source.
 ///
@@ -672,7 +675,7 @@ fn confirm_key(store: &Store) -> Result<Vec<u8>, String> {
     }
 }
 
-/// HMAC-SHA256 of `profile` and the exact statement under the store's key, so
+/// Versioned HMAC-SHA256 of length-framed `profile` and exact statement bytes, so
 /// the audit log binds a token to one statement without letting anyone who
 /// reads the log test guesses at a secret inside it.
 ///
@@ -683,15 +686,18 @@ pub fn keyed_sql_digest(store: &Store, profile: &str, sql: &str) -> Result<Strin
     let key = confirm_key(store)?;
     let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key)
         .map_err(|error| format!("bad confirmation key: {error}"))?;
-    mac.update(profile.as_bytes());
-    mac.update(&[0x1f]);
-    mac.update(sql.as_bytes());
-    Ok(mac
+    mac.update(b"franken-snowflake/write-confirmation/exact-sql-v1\0");
+    for part in [profile, sql] {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part.as_bytes());
+    }
+    let digest: String = mac
         .finalize()
         .into_bytes()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect())
+        .collect();
+    Ok(format!("{EXACT_SQL_DIGEST_PREFIX}{digest}"))
 }
 
 /// Record a dry run's confirmation on the audit log.
@@ -961,7 +967,8 @@ mod tests {
         assert_eq!(&a[14..15], "4");
 
         let digest = keyed_sql_digest(&store, "p", "insert into t values (1)")?;
-        assert_eq!(digest.len(), 64);
+        assert_eq!(digest.len(), EXACT_SQL_DIGEST_PREFIX.len() + 64);
+        assert!(digest.starts_with(EXACT_SQL_DIGEST_PREFIX));
         // Stable for the same statement under the same key...
         assert_eq!(
             digest,
@@ -978,11 +985,23 @@ mod tests {
         );
         // ...and keyed: not the plain SHA-256 of the input.
         use sha2::Digest as _;
-        let plain: String = sha2::Sha256::digest(b"p\x1finsert into t values (1)")
+        let mut unkeyed = sha2::Sha256::new();
+        unkeyed.update(b"franken-snowflake/write-confirmation/exact-sql-v1\0");
+        for part in ["p", "insert into t values (1)"] {
+            unkeyed.update((part.len() as u64).to_be_bytes());
+            unkeyed.update(part.as_bytes());
+        }
+        let plain: String = unkeyed
+            .finalize()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_ne!(digest, plain);
+        assert_ne!(digest.strip_prefix(EXACT_SQL_DIGEST_PREFIX), Some(plain.as_str()));
+        // Profile/statement boundaries are unambiguous even with separator bytes.
+        assert_ne!(
+            keyed_sql_digest(&store, "p\x1fq", "s")?,
+            keyed_sql_digest(&store, "p", "q\x1fs")?
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

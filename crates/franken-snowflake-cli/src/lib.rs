@@ -4729,7 +4729,7 @@ fn record_issued_confirmation(
     let issued = local_store::IssuedConfirmation {
         confirm_id: confirm_id.to_owned(),
         profile: profile.to_owned(),
-        sql_digest: local_store::keyed_sql_digest(store, profile, &compact_sql(sql))?,
+        sql_digest: local_store::keyed_sql_digest(store, profile, sql)?,
         statement_kind: statement_kind.as_token().to_owned(),
         issued_at_ms: local_store::now_unix_ms(),
     };
@@ -4764,7 +4764,13 @@ fn verify_confirmation(
                 .to_owned(),
         );
     };
-    let digest = local_store::keyed_sql_digest(store, profile, &compact_sql(sql))?;
+    if !issued
+        .sql_digest
+        .starts_with(local_store::EXACT_SQL_DIGEST_PREFIX)
+    {
+        return Err("the token uses an older confirmation format that did not preserve exact SQL; run `query write --dry-run` again".to_owned());
+    }
+    let digest = local_store::keyed_sql_digest(store, profile, sql)?;
     if issued.profile != profile || issued.sql_digest != digest || issued.statement_kind != kind {
         return Err("the token was issued for a different statement or profile".to_owned());
     }
@@ -5070,6 +5076,7 @@ fn write_refusal_code(code: WriteIntentRefusalCode) -> SnowflakeErrorCode {
             SnowflakeErrorCode::WriteConfirmationRequired
         }
         WriteIntentRefusalCode::StatementNotAllowlisted
+        | WriteIntentRefusalCode::StatementBindingRequired
         | WriteIntentRefusalCode::MissingIdempotencyRequestId
         | WriteIntentRefusalCode::MissingAppendOnlyAudit
         | WriteIntentRefusalCode::ExecutionUnavailable => SnowflakeErrorCode::MutationRefused,
@@ -5133,7 +5140,9 @@ fn write_hint(profile: Option<&str>, sql: &str) -> String {
 /// would execute with `[REDACTED]` as the value (reality-check bead B5).
 fn sql_for_command(sql: &str) -> String {
     if redact(sql) == sql {
-        format!("\"{}\"", compact_sql(sql))
+        // Preserve literal whitespace and prevent POSIX shell expansion in the
+        // ready-to-run confirmation command. Close/reopen quotes around apostrophes.
+        format!("'{}'", sql.replace('\'', "'\\''"))
     } else {
         "<the same SQL; its secret values are not echoed>".to_string()
     }
@@ -8998,6 +9007,112 @@ mod tests {
             "{spent:?}"
         );
         assert!(verify_confirmation(None, "spent_profile", sql, kind, &token).is_err());
+        Ok(())
+    }
+
+
+    #[test]
+    fn confirmation_preserves_literal_identifier_and_comment_whitespace() -> Result<(), String> {
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let profile = "exact_binding_profile";
+        let kind = WriteStatementKind::Insert;
+        let cases = [
+            (
+                "insert into exact_confirmation values ('left  right')",
+                "insert into exact_confirmation values ('left right')",
+            ),
+            (
+                "insert into exact_confirmation values ($$left\nright$$)",
+                "insert into exact_confirmation values ($$left right$$)",
+            ),
+            (
+                "insert into \"two  spaces\" values (1)",
+                "insert into \"two spaces\" values (1)",
+            ),
+            (
+                "insert into exact_confirmation select 1 -- offset\n+ 2",
+                "insert into exact_confirmation select 1 -- offset + 2",
+            ),
+        ];
+        for (original, changed) in cases {
+            assert_eq!(compact_sql(original), compact_sql(changed));
+            let id = local_store::random_id()?;
+            record_issued_confirmation(&store, "trace-exact-sql", profile, original, kind, &id)?;
+            let token = format!("confirm:insert:{id}");
+            assert_eq!(
+                verify_confirmation(Some(&store), profile, original, kind, &token),
+                Ok(id)
+            );
+            assert!(
+                verify_confirmation(Some(&store), profile, changed, kind, &token)
+                    .is_err_and(|reason| reason.contains("different statement"))
+            );
+            let outcome = execute(
+                [
+                    "query", "write", "--profile", profile, "--sql", changed,
+                    "--confirm", &token, "--json",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            );
+            assert_eq!(outcome.status.code(), 2);
+            let Body::Envelope { envelope, .. } = outcome.body else {
+                return Err("expected a confirmation refusal envelope".to_owned());
+            };
+            let rendered = render_json(&envelope_json(&envelope));
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
+            assert_eq!(value["error"]["code"], "FSNOW-3008");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirmation_command_sql_round_trips_without_shell_expansion() -> Result<(), String> {
+        for sql in [
+            "insert into t values ('left  right')",
+            "insert into t values ($$left\nright$$)",
+            "insert into \"two  spaces\" values (1)",
+            "insert into t select 1 -- offset\n+ 2",
+            r#"insert into t values ('$(printf changed)', '`printf changed`', '\\')"#,
+        ] {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf '%s' {}", sql_for_command(sql)))
+                .output()
+                .map_err(|error| error.to_string())?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, sql.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_confirmation_digest_requires_a_new_dry_run() -> Result<(), String> {
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let id = local_store::random_id()?;
+        let issued = local_store::IssuedConfirmation {
+            confirm_id: id.clone(),
+            profile: "legacy_confirmation_profile".to_owned(),
+            // Legacy records contain an unversioned 64-character HMAC.
+            sql_digest: "a".repeat(64),
+            statement_kind: "insert".to_owned(),
+            issued_at_ms: local_store::now_unix_ms(),
+        };
+        local_store::record_dry_run(&store, "trace-legacy-confirmation", &issued)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            verify_confirmation(
+                Some(&store),
+                &issued.profile,
+                "insert into legacy_confirmation values (1)",
+                WriteStatementKind::Insert,
+                &format!("confirm:insert:{id}"),
+            )
+            .is_err_and(|reason| reason.contains("older confirmation format"))
+        );
         Ok(())
     }
 

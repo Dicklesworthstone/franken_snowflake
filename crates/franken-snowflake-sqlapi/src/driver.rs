@@ -4674,18 +4674,20 @@ mod tests {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::for_testing();
             let request_id = RequestId::new("01960f9c-7f7c-7d22-8f62-75d6d6e61001");
-            let sql = "INSERT INTO analytics.public.events VALUES (1)";
+            let sql =
+                "INSERT INTO analytics.public.events VALUES ('ghp_original000000000000000000000000000000')";
+            let changed =
+                "INSERT INTO analytics.public.events VALUES ('ghp_modified000000000000000000000000000000')";
+            assert_eq!(redact(sql), redact(changed), "the previews deliberately collide");
             let token = ConfirmationToken::for_request(&request_id, WriteStatementKind::Insert);
+            let mut intent = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, sql);
+            intent.dry_run = true;
+            intent.allowlist_id = Some("events_insert".to_owned());
+            intent.request_id = Some(request_id);
+            intent.confirmation_token = Some(token);
+            intent.audit_intent = Some(AppendOnlyAuditIntent::append_only("local.write_audit"));
             let decision = evaluate_write_intent(
-                &WriteIntentRequest {
-                    mode: WriteIntentMode::PrepareExecution,
-                    redacted_sql_preview: sql.to_owned(),
-                    dry_run: true,
-                    allowlist_id: Some("events_insert".to_owned()),
-                    request_id: Some(request_id),
-                    confirmation_token: Some(token),
-                    audit_intent: Some(AppendOnlyAuditIntent::append_only("local.write_audit")),
-                },
+                &intent,
                 &WriteIntentPolicy {
                     enabled: true,
                     allow_ddl: false,
@@ -4726,23 +4728,29 @@ mod tests {
             .await;
             assert!(matches!(covered, SnowflakeOutcome::Ok(_)));
 
-            let (uncovered, _) = run_write_statement_with_write_cx(
-                &write_cx,
-                &grant,
-                &client,
-                &mut auth,
-                SubmitStatementRequest::new("DELETE FROM analytics.public.events"),
-                SubmitQueryParams::default(),
-                PollPlan::default(),
-                StatementHooks::default(),
-            )
-            .await;
-            match uncovered {
-                SnowflakeOutcome::Err(err) => {
-                    assert_eq!(err.code, SnowflakeErrorCode::MutationRefused);
+            for uncovered_sql in ["DELETE FROM analytics.public.events", changed] {
+                let (uncovered, _) = run_write_statement_with_write_cx(
+                    &write_cx,
+                    &grant,
+                    &client,
+                    &mut auth,
+                    SubmitStatementRequest::new(uncovered_sql),
+                    SubmitQueryParams::default(),
+                    PollPlan::default(),
+                    StatementHooks::default(),
+                )
+                .await;
+                match uncovered {
+                    SnowflakeOutcome::Err(err) => {
+                        assert_eq!(err.code, SnowflakeErrorCode::MutationRefused);
+                    }
+                    other => panic!("expected MutationRefused, got {other:?}"),
                 }
-                other => panic!("expected MutationRefused, got {other:?}"),
             }
+            // Only the exact statement authorized above reached the transport;
+            // changing a secret literal cannot reuse its redacted preview.
+            assert_eq!(client.submit_queries.borrow().len(), 1);
+            assert_eq!(client.auth_seen.borrow().len(), 1);
         });
     }
 

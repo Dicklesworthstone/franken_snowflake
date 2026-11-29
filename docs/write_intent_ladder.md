@@ -52,10 +52,28 @@ enforced at runtime by the SQL guard and the `WRITE_ENABLED` gate. What the type
 system does enforce is the write side: `ExecutionAuthorized` carries a
 `WriteAuthorization` that only `evaluate_write_intent` can construct (its field
 is private; a `compile_fail` doctest proves it), the live write executor takes
-one, and it covers only the statement whose redacted preview the ladder
-evaluated. The planner-cannot-reach-the-transport half is not compile-enforced:
+one, and it covers only the exact SQL bytes supplied to `WriteIntentRequest::new`.
+The original SQL stays in a private in-memory binding whose Debug output is
+redacted and which is omitted from serialization. Changing a secret literal,
+whitespace, or a quoted identifier cannot reuse the grant. Deserialized request
+reports can be inspected or used for non-executing planning, but cannot authorize
+execution; callers must construct a new request from the original SQL.
+The planner-cannot-reach-the-transport half is not compile-enforced:
 the catalog planner crate depends on `franken-snowflake-sqlapi`, which carries
 the transport, and Asupersync's ambient `Cx::current()` is reachable anywhere.
+
+### Confirmation identity and upgrades
+
+Confirmation records use a versioned, domain-separated HMAC of the profile and
+the exact SQL bytes, with lengths framing both components. Whitespace inside
+string literals, dollar-quoted values, quoted identifiers, and line comments is
+preserved. Redacted and compact previews are display-only and never define
+statement identity.
+
+Tokens issued by the former whitespace-collapsing format are refused with
+`FSNOW-3008`; run `query write --dry-run` again to obtain a token for the exact
+statement. Existing audit records remain intact. New records still contain only
+the keyed digest and redacted metadata, never the original SQL binding.
 
 ## Ladder Rungs
 
