@@ -303,9 +303,8 @@ fn progress_tick_with_polls(
     let tick = |statement_handle, partitions_total, partitions_fetched_delta, rows_delta| {
         let mut budget = base_budget;
         budget.poll_quota = budget.poll_quota.saturating_sub(polls_used);
-        if let Some(cost) = budget.cost_quota {
-            budget.cost_quota = Some(cost.saturating_sub(u64::from(polls_used)));
-        }
+        // Polls and credits have different units. An absent credit cap stays
+        // absent instead of being synthesized from the remaining poll quota.
         franken_snowflake_tui::ProgressTick {
             statement_handle,
             partitions_total,
@@ -479,7 +478,8 @@ mod tests {
         );
         assert_eq!(
             polled.and_then(|tick| tick.budget.cost_quota),
-            Some(u64::from(max_polls.saturating_sub(4)))
+            None,
+            "the default poll plan has no credit cap; polls are not credits"
         );
         let fetched = progress_tick_with_polls(
             &DriverEvent::PartitionFetched {
@@ -513,6 +513,68 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn inline_partition_progress_completes_without_counting_unfetched_rows() {
+        use franken_snowflake_sqlapi::driver::DriverEvent;
+        use franken_snowflake_tui::{StatementPhase, StatementProgress};
+
+        // Empty/single-partition results, a full multi-partition result, and
+        // row-cap completion after a prefix. Completed.rows remains the
+        // server total, so only PartitionFetched events count received rows.
+        for (partition_rows, server_rows) in [
+            (vec![0], 0),
+            (vec![2], 2),
+            (vec![2, 2, 1], 5),
+            (vec![2], 5),
+            (vec![2, 2], 5),
+        ] {
+            let mut state = StatementProgress::default();
+            let mut events = vec![
+                DriverEvent::Submitted {
+                    statement_handle: Some("01b2-handle".to_owned()),
+                    running: true,
+                },
+                DriverEvent::Polled { polls: 4 },
+            ];
+            for (index, rows) in partition_rows.iter().enumerate() {
+                events.push(DriverEvent::PartitionFetched {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    rows: *rows,
+                    bytes: 100,
+                });
+            }
+            events.push(DriverEvent::Completed {
+                rows: server_rows,
+                partitions: u32::try_from(partition_rows.len()).unwrap_or(u32::MAX),
+            });
+            let mut polls_used = 0;
+            for event in events {
+                if let DriverEvent::Polled { polls } = &event {
+                    polls_used = *polls;
+                }
+                if let Some(tick) = progress_tick_with_polls(&event, polls_used) {
+                    state.apply_tick(tick);
+                }
+            }
+            assert_eq!(state.phase, StatementPhase::Complete, "{state:?}");
+            assert_eq!(state.partitions_total, Some(state.partitions_fetched));
+            assert_eq!(
+                usize::try_from(state.partitions_fetched).unwrap_or(0),
+                partition_rows.len()
+            );
+            assert_eq!(state.rows_streamed, partition_rows.iter().sum::<u64>());
+            assert_eq!(state.statement_handle.as_deref(), Some("01b2-handle"));
+            assert_eq!(
+                state.budget.poll_quota,
+                franken_snowflake_sqlapi::lifecycle::PollPlan::default()
+                    .max_polls
+                    .saturating_sub(4)
+            );
+            assert_eq!(state.budget.cost_quota, None);
+        }
     }
 
     #[cfg(feature = "live")]

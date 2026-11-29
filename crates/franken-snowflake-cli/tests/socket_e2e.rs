@@ -3953,6 +3953,7 @@ fn progress_events_go_to_stderr_and_change_nothing_else() {
             "polled",
             "partition_fetched",
             "partition_fetched",
+            "partition_fetched",
             "completed"
         ],
         "{}",
@@ -3960,9 +3961,13 @@ fn progress_events_go_to_stderr_and_change_nothing_else() {
     );
     assert_eq!(events[0]["running"], true);
     assert_eq!(events[0]["statement_handle"], HANDLE);
-    assert_eq!(events[3]["index"], 1);
+    assert_eq!(events[3]["index"], 0);
     assert_eq!(events[3]["rows"], 2);
-    assert_eq!(events[5]["rows"], 5);
-    assert_eq!(events[5]["partitions"], 3);
+    assert_eq!(events[4]["index"], 1);
+    assert_eq!(events[4]["rows"], 2);
+    assert_eq!(events[5]["index"], 2);
+    assert_eq!(events[5]["rows"], 1);
+    assert_eq!(events[6]["rows"], 5);
+    assert_eq!(events[6]["partitions"], 3);
     assert!(events.iter().all(|event| event["elapsed_ms"].is_u64()));
 }

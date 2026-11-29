@@ -352,13 +352,16 @@ pub enum DriverEvent {
         /// Polls issued so far.
         polls: u32,
     },
-    /// A result partition was fetched and parsed.
+    /// A result partition was received and validated. The inline partition
+    /// (`index = 0`) is reported immediately after the submit or poll event
+    /// that supplied it, including for empty and single-partition results.
     PartitionFetched {
-        /// The partition index (1-based; 0 is inline).
+        /// The zero-based partition index (`0` is inline).
         index: u32,
         /// Rows in the partition.
         rows: u64,
-        /// Body bytes after gzip decoding.
+        /// Body bytes after gzip decoding. For the inline partition this is
+        /// the whole submit/poll response, including its result metadata.
         bytes: u64,
     },
     /// The statement completed.
@@ -625,6 +628,32 @@ fn notify(observer: &mut Option<&mut dyn DriverObserver>, event: DriverEvent) {
     }
 }
 
+/// Record the inline rows after the machine has validated a submit/poll
+/// response, before streaming drains them or the row cap ends the run. The
+/// server's total row count is not a received-row count for a partial result.
+fn notify_inline_partition(
+    observer: &mut Option<&mut dyn DriverObserver>,
+    progress: &Progress,
+    machine: &StatementMachine,
+    body_bytes: usize,
+) {
+    let result_set = match progress {
+        Progress::Complete(done) => Some(&done.result_set),
+        Progress::FetchPartition { .. } => machine.result_set(),
+        Progress::PollAgain(_) | Progress::TimedOut(_) | Progress::Failed(_) => None,
+    };
+    if let Some(result_set) = result_set {
+        notify(
+            observer,
+            DriverEvent::PartitionFetched {
+                index: 0,
+                rows: u64::try_from(result_set.data.len()).unwrap_or(u64::MAX),
+                bytes: u64::try_from(body_bytes).unwrap_or(u64::MAX),
+            },
+        );
+    }
+}
+
 fn progress_handle(progress: &Progress) -> Option<String> {
     match progress {
         Progress::PollAgain(handle) | Progress::FetchPartition { handle, .. } => {
@@ -818,7 +847,8 @@ async fn drive<T: StatementTransport, A: AuthProvider>(
 }
 
 /// Submit `request` and feed Snowflake's answer to `machine`: the first
-/// [`Progress`], or how the statement ended before it had a handle.
+/// [`Progress`] and decoded response length, or how the statement ended before
+/// it had a handle. The length supplies inline-partition progress telemetry.
 #[allow(clippy::too_many_arguments)]
 async fn submit<T: StatementTransport, A: AuthProvider>(
     cx: &Cx,
@@ -829,7 +859,7 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     request: &SubmitStatementRequest,
     params: &SubmitQueryParams,
     machine: &mut StatementMachine,
-) -> SnowflakeOutcome<Progress> {
+) -> SnowflakeOutcome<(Progress, usize)> {
     let body = match serde_json::to_vec(request) {
         Ok(body) => body,
         Err(error) => {
@@ -931,7 +961,7 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         response_class(submit_response.status),
         &submit_response.body,
     ) {
-        Ok(progress) => SnowflakeOutcome::ok(progress),
+        Ok(progress) => SnowflakeOutcome::ok((progress, submit_response.body.len())),
         Err(error) => failed_submit_outcome(
             cx,
             learn_handle,
@@ -1010,7 +1040,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     ),
                 ));
             }
-            let progress = match submit(
+            let (progress, body_bytes) = match submit(
                 cx,
                 client,
                 provider,
@@ -1034,6 +1064,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     running: matches!(progress, Progress::PollAgain(_)),
                 },
             );
+            notify_inline_partition(&mut observer, &progress, &machine, body_bytes);
             progress
         }
     };
@@ -1184,6 +1215,12 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 };
                 notify(&mut observer, DriverEvent::Polled { polls: stats.polls });
+                notify_inline_partition(
+                    &mut observer,
+                    &progress,
+                    &machine,
+                    response.body.len(),
+                );
             }
             Progress::FetchPartition { handle, partition } => {
                 if cx.checkpoint().is_err() {
@@ -3362,9 +3399,8 @@ mod tests {
         });
     }
 
-    /// Reality-check bead E5: the observer sees the submit, each fetched
-    /// partition (rows from the validated metadata, decoded bytes) and the
-    /// completion, in order.
+    /// Reality-check bead E5: the observer sees the submit, the inline
+    /// partition, each later fetched partition, and completion, in order.
     #[test]
     fn the_observer_sees_submit_partitions_and_completion() {
         asupersync::test_utils::run_test(|| async {
@@ -3401,6 +3437,14 @@ mod tests {
             assert_eq!(
                 events[1],
                 DriverEvent::PartitionFetched {
+                    index: 0,
+                    rows: 2,
+                    bytes: u64::try_from(RESP_200_MULTI.len()).unwrap_or(0),
+                }
+            );
+            assert_eq!(
+                events[2],
+                DriverEvent::PartitionFetched {
                     index: 1,
                     rows: 2,
                     bytes: u64::try_from(br#"{"data":[["p1a","x"],["p1b","x"]]}"#.len())
@@ -3409,7 +3453,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    events[2],
+                    events[3],
                     DriverEvent::PartitionFetched {
                         index: 2,
                         rows: 1,
@@ -3419,13 +3463,199 @@ mod tests {
                 "{events:?}"
             );
             assert_eq!(
-                events[3],
+                events[4],
                 DriverEvent::Completed {
                     rows: 5,
                     partitions: 3
                 }
             );
-            assert_eq!(events.len(), 4, "{events:?}");
+            assert_eq!(events.len(), 5, "{events:?}");
+        });
+    }
+
+    #[test]
+    fn inline_progress_covers_synchronous_polled_and_empty_results() {
+        asupersync::test_utils::run_test(|| async {
+            for polled in [false, true] {
+                for rows in [0, 2] {
+                    let body = multi_partition_body(rows, &[]);
+                    let body_bytes = u64::try_from(body.len()).unwrap_or(0);
+                    let transport = if polled {
+                        let transport = FakeTransport::new(Scripted::Ok(
+                            StatusClass::Running,
+                            RESP_202.to_vec(),
+                        ));
+                        // The running poll must not report any inline rows.
+                        transport.polls.borrow_mut().push(Scripted::Ok(
+                            StatusClass::Running,
+                            RESP_202.to_vec(),
+                        ));
+                        transport.polls.borrow_mut().push(Scripted::Ok(
+                            StatusClass::Completed,
+                            body,
+                        ));
+                        transport
+                    } else {
+                        FakeTransport::new(Scripted::Ok(StatusClass::Completed, body))
+                    };
+                    let cx = Cx::for_testing();
+                    let mut auth = fake_auth();
+                    let mut observer = CollectingObserver::default();
+                    let (outcome, stats) = run_statement_hooked(
+                        &cx,
+                        &transport,
+                        &mut auth,
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5),
+                        StatementHooks {
+                            sink: None,
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    assert!(matches!(outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                    let events = observer.0;
+                    let inline_index = if polled { 3 } else { 1 };
+                    assert_eq!(events.len(), inline_index + 2, "{events:?}");
+                    if polled {
+                        assert_eq!(events[1], DriverEvent::Polled { polls: 1 });
+                        assert_eq!(events[2], DriverEvent::Polled { polls: 2 });
+                    }
+                    assert_eq!(
+                        events[inline_index],
+                        DriverEvent::PartitionFetched {
+                            index: 0,
+                            rows: u64::try_from(rows).unwrap_or(0),
+                            bytes: body_bytes,
+                        }
+                    );
+                    assert_eq!(
+                        events[inline_index + 1],
+                        DriverEvent::Completed {
+                            rows: i64::try_from(rows).unwrap_or(0),
+                            partitions: 1,
+                        }
+                    );
+                    assert_eq!(stats.partitions_fetched, 0, "no extra GET was made");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn inline_progress_counts_received_rows_before_streaming_and_row_cap_stops() {
+        asupersync::test_utils::run_test(|| async {
+            for streaming in [false, true] {
+                for (cap, expected_rows, expected_partitions) in [(1, 2, 1), (3, 4, 2)] {
+                    let transport = streaming_transport();
+                    let cx = Cx::for_testing();
+                    let mut auth = fake_auth();
+                    let mut observer = CollectingObserver::default();
+                    let mut sink = CollectingSink {
+                        batches: Vec::new(),
+                        refuse: false,
+                    };
+                    let (outcome, _) = run_statement_hooked(
+                        &cx,
+                        &transport,
+                        &mut auth,
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5)
+                            .with_partition_concurrency(1)
+                            .with_row_cap(Some(cap)),
+                        StatementHooks {
+                            sink: if streaming { Some(&mut sink) } else { None },
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Ok(done) if done.is_partial()),
+                        "row-capped run did not return a partial result: {outcome:?}"
+                    );
+                    let received: Vec<(u32, u64)> = observer
+                        .0
+                        .iter()
+                        .filter_map(|event| match event {
+                            DriverEvent::PartitionFetched { index, rows, .. } => {
+                                Some((*index, *rows))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(received.first(), Some(&(0, 2)));
+                    assert_eq!(received.len(), expected_partitions);
+                    assert_eq!(received.iter().map(|(_, rows)| rows).sum::<u64>(), expected_rows);
+                    assert!(expected_rows < 5, "do not count the server's unfetched rows");
+                    assert_eq!(
+                        observer.0.last(),
+                        Some(&DriverEvent::Completed {
+                            rows: 5,
+                            partitions: u32::try_from(expected_partitions).unwrap_or(0),
+                        }),
+                        "completion retains the existing server-total semantics"
+                    );
+                    if streaming {
+                        assert_eq!(
+                            sink.batches.iter().map(Vec::len).sum::<usize>(),
+                            usize::try_from(expected_rows).unwrap_or(0)
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rejected_inline_rows_emit_no_partition_progress() {
+        asupersync::test_utils::run_test(|| async {
+            for polled in [false, true] {
+                // The declared inline count disagrees with the actual data.
+                let mut body: serde_json::Value =
+                    serde_json::from_slice(&multi_partition_body(2, &[])).unwrap_or_default();
+                body["data"] = serde_json::json!([["p0"]]);
+                let body = serde_json::to_vec(&body).unwrap_or_default();
+                let transport = if polled {
+                    let transport = FakeTransport::new(Scripted::Ok(
+                        StatusClass::Running,
+                        RESP_202.to_vec(),
+                    ));
+                    transport.polls.borrow_mut().push(Scripted::Ok(
+                        StatusClass::Completed,
+                        body,
+                    ));
+                    transport
+                } else {
+                    FakeTransport::new(Scripted::Ok(StatusClass::Completed, body))
+                };
+                let cx = Cx::for_testing();
+                let mut auth = fake_auth();
+                let mut observer = CollectingObserver::default();
+                let (outcome, _) = run_statement_hooked(
+                    &cx,
+                    &transport,
+                    &mut auth,
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(5),
+                    StatementHooks {
+                        sink: None,
+                        observer: Some(&mut observer),
+                    },
+                )
+                .await;
+                assert!(matches!(outcome, SnowflakeOutcome::Err(_)), "{outcome:?}");
+                assert!(
+                    observer.0.iter().all(|event| !matches!(
+                        event,
+                        DriverEvent::PartitionFetched { .. } | DriverEvent::Completed { .. }
+                    )),
+                    "invalid data must not appear as received rows: {:?}",
+                    observer.0
+                );
+            }
         });
     }
 
