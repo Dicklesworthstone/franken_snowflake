@@ -1398,7 +1398,9 @@ fn dataset_spec(
     }
     Ok(Some(dataset_mode::DatasetQuerySpec {
         dataset_id,
-        profile: resolve_profile(value_after(args, "--profile")),
+        // A dataset already names its source. A global default profile must
+        // not replace the profile recorded by its catalog scan.
+        profile: value_after(args, "--profile"),
         entity: value_after(args, "--entity"),
         from: value_after(args, "--from"),
         to: value_after(args, "--to"),
@@ -7110,6 +7112,53 @@ mod tests {
                 );
                 assert_eq!(outcome.status.code(), 64, "{command} {filter}: {outcome:?}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_queries_use_the_recorded_profile_and_refuse_overrides() -> Result<(), String> {
+        let dataset_id = "db_public_events_b3_profile_isolation";
+        seed_fixture_dataset(dataset_id)?;
+        for profile_args in [vec![], vec!["--profile", "demo"]] {
+            let mut args = vec!["query", "plan", "--dataset", dataset_id, "--json"];
+            args.extend(profile_args);
+            let outcome = execute(args.into_iter().map(str::to_owned).collect());
+            assert_eq!(outcome.status.code(), 0, "{outcome:?}");
+            let rendered = match outcome.body {
+                Body::Envelope { envelope, .. } => render_json(&envelope_json(&envelope)),
+                Body::Raw { data } => data,
+            };
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
+            assert_eq!(value["profile_id"], "demo");
+            assert_eq!(value["data"]["profile_id"], "demo");
+            assert_eq!(value["data"]["will_submit"], false);
+        }
+
+        for command in ["plan", "run"] {
+            let outcome = execute(
+                [
+                    "query",
+                    command,
+                    "--dataset",
+                    dataset_id,
+                    "--profile",
+                    "other-profile",
+                    "--json",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            );
+            assert_eq!(outcome.status.code(), 64, "{outcome:?}");
+            let rendered = match outcome.body {
+                Body::Envelope { envelope, .. } => render_json(&envelope_json(&envelope)),
+                Body::Raw { data } => data,
+            };
+            assert!(rendered.contains("belongs to profile"), "{rendered}");
+            assert!(rendered.contains("demo"), "{rendered}");
+            assert!(rendered.contains("other-profile"), "{rendered}");
         }
         Ok(())
     }

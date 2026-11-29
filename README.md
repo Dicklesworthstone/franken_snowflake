@@ -532,6 +532,18 @@ fsnow catalog graph demo-prod --database ANALYTICS --schema PUBLIC --svg
 inspect` and `dataset profile` read the snapshot a `catalog scan` persisted; an
 unknown dataset is a typed `FSNOW-7002` error naming the scan command. Dataset
 ids look like `<db>_<schema>_<object>_b3_<hash>` and are listed by `catalog scan`.
+The hash includes the profile and the exact database, schema, and object names.
+Rescanning the same profile keeps its dataset ids stable; scanning an identically
+named object under another profile creates a separate id. In dataset mode,
+`--profile` must match the dataset's recorded profile; omitting it uses that
+recorded profile.
+
+**Upgrading an existing catalog:** older releases generated ids without the
+profile. Those ids now return `FSNOW-7002`, because another profile's scan may
+already have overwritten their cached source. Run `catalog scan` for the intended
+profile and use the newly emitted dataset ids in saved commands and any
+id-targeted manifest overlays. Existing custom manifest ids remain supported
+when their cache records and snapshots agree on the dataset's identity.
 
 Discovery infers field roles from names and types. A non-secret TOML overlay
 (`FRANKEN_SNOWFLAKE_MANIFEST`, or `<data dir>/datasets.toml`) confirms or

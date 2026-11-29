@@ -26,7 +26,8 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct DatasetQuerySpec {
     pub dataset_id: String,
-    /// `--profile`; defaults to the profile the dataset was scanned under.
+    /// `--profile`; when supplied it must match the profile the dataset was
+    /// scanned under. Omitting it uses that recorded profile.
     pub profile: Option<String>,
     pub entity: Option<String>,
     pub from: Option<String>,
@@ -198,10 +199,15 @@ pub fn plan_dataset(
             error,
         )
     })?;
-    let profile = spec
-        .profile
-        .clone()
-        .unwrap_or_else(|| dataset.manifest.profile.clone());
+    if let Some(requested_profile) = &spec.profile
+        && requested_profile != &dataset.manifest.profile
+    {
+        return Err(usage(format!(
+            "dataset `{}` belongs to profile `{}`, but --profile requested `{requested_profile}`; use its recorded profile or run `franken-snowflake catalog scan {requested_profile} --database <db> --schema <schema> --json` and use that profile's dataset id",
+            dataset.manifest.id, dataset.manifest.profile
+        )));
+    }
+    let profile = dataset.manifest.profile.clone();
 
     let request = DatasetQueryRequest {
         dataset_id: dataset.manifest.id.clone(),

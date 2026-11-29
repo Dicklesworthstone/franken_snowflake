@@ -1023,8 +1023,8 @@ fn apply_manifest_overlay(
     Ok(Some(loaded.path))
 }
 
-/// Resolve a dataset id (exact, or case-insensitive readable-slug prefix) from
-/// the local store.
+/// Resolve an exact dataset id from the local store. A discovered id is scoped
+/// to its profile; legacy unscoped ids require a rescan before they can be used.
 pub fn load_dataset(store: &Store, dataset_id: &str) -> Result<StoredDataset, DatasetLookupError> {
     let record = match store
         .cache
@@ -1041,6 +1041,27 @@ pub fn load_dataset(store: &Store, dataset_id: &str) -> Result<StoredDataset, Da
     };
     let mut manifest: DatasetManifest = serde_json::from_str(&record.manifest.canonical)
         .map_err(|error| DatasetLookupError::Corrupt(format!("manifest payload: {error}")))?;
+    if record.dataset_id != dataset_id
+        || manifest.id != record.dataset_id
+        || manifest.profile != record.profile_id
+        || manifest.database != record.database_name
+        || manifest.schema != record.schema_name
+        || manifest.object != record.object_name
+    {
+        return Err(DatasetLookupError::Corrupt(format!(
+            "dataset `{dataset_id}` has inconsistent profile or object identity in its cache record"
+        )));
+    }
+    if franken_snowflake_catalog::discovery::is_legacy_dataset_id(
+        dataset_id,
+        &manifest.database,
+        &manifest.schema,
+        &manifest.object,
+    ) {
+        return Err(DatasetLookupError::Corrupt(format!(
+            "dataset `{dataset_id}` uses a legacy id that is not bound to a profile; another profile's scan may have replaced it. Run `franken-snowflake catalog scan <intended-profile> --database <db> --schema <schema> --json` and use the new dataset id"
+        )));
+    }
     let snapshot_id = record
         .snapshot_id
         .clone()
@@ -1054,6 +1075,17 @@ pub fn load_dataset(store: &Store, dataset_id: &str) -> Result<StoredDataset, Da
         })?;
     let mut snapshot: CatalogSnapshot = serde_json::from_str(&snapshot_record.payload.canonical)
         .map_err(|error| DatasetLookupError::Corrupt(format!("snapshot payload: {error}")))?;
+    if snapshot_record.profile_id != manifest.profile
+        || snapshot_record.snapshot_id != snapshot_id
+        || snapshot.provenance.snapshot_id != snapshot_id
+        || manifest.provenance.snapshot_id != snapshot_id
+        || snapshot.provenance.profile_fingerprint != manifest.provenance.profile_fingerprint
+        || !snapshot.datasets.iter().any(|entry| entry == &manifest)
+    {
+        return Err(DatasetLookupError::Corrupt(format!(
+            "dataset `{dataset_id}` does not match its recorded profile and catalog snapshot; rescan the intended profile before querying"
+        )));
+    }
     let overlay = apply_manifest_overlay(&mut manifest)?;
     if overlay.is_some()
         && let Some(entry) = snapshot
@@ -2643,6 +2675,169 @@ pub fn receipt_show_outcome(
     Outcome {
         status: CoreExitCode::Success,
         body: Body::Envelope { envelope, format },
+    }
+}
+
+#[cfg(test)]
+mod dataset_identity_tests {
+    use super::*;
+    use franken_snowflake_cache::{ContentAddress, InMemoryCache};
+    use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
+    use franken_snowflake_catalog::model::{
+        DataSourceClass, DatasetKind, Provenance, ProvenanceSource, RightsClass,
+    };
+
+    fn memory_store() -> Store {
+        Store {
+            cache: Box::new(InMemoryCache::new()),
+            backend: local_store::StoreBackend::File,
+            skipped_lines: 0,
+            dir: std::path::PathBuf::new(),
+        }
+    }
+
+    fn fixture_snapshot(profile: &str, dataset_id: &str) -> CatalogSnapshot {
+        let provenance = Provenance {
+            source: ProvenanceSource::Fixture,
+            data_source: DataSourceClass::Fixture,
+            snapshot_id: format!("snapshot-{profile}"),
+            discovered_at: "2026-11-28T00:00:00Z".to_owned(),
+            profile_fingerprint: format!("profile:{profile}"),
+            object_fingerprint: "snowflake-object:DB.PUBLIC.EVENTS".to_owned(),
+            command_id: "catalog.scan".to_owned(),
+            trace_id: "dataset-identity-test".to_owned(),
+            redactions_applied: Vec::new(),
+        };
+        let mut snapshot = CatalogSnapshot::empty(provenance.clone());
+        snapshot.datasets.push(DatasetManifest {
+            id: dataset_id.to_owned(),
+            profile: profile.to_owned(),
+            database: "DB".to_owned(),
+            schema: "PUBLIC".to_owned(),
+            object: "EVENTS".to_owned(),
+            kind: DatasetKind::Table,
+            rights_class: RightsClass::Restricted,
+            default_limit: 1_000,
+            max_rows_without_export: 50_000,
+            approx_row_count: None,
+            bytes: None,
+            description: None,
+            provenance,
+            fields: Vec::new(),
+        });
+        snapshot
+    }
+
+    fn persist_fixture(
+        store: &Store,
+        snapshot: &CatalogSnapshot,
+        snapshot_profile: &str,
+    ) -> Result<(), String> {
+        let input = CatalogDiscoveryInput {
+            profile_id: snapshot_profile.to_owned(),
+            profile_fingerprint: snapshot.provenance.profile_fingerprint.clone(),
+            database: Some("DB".to_owned()),
+            schema: Some("PUBLIC".to_owned()),
+            object: None,
+            snapshot_id: snapshot.provenance.snapshot_id.clone(),
+            discovered_at: snapshot.provenance.discovered_at.clone(),
+            data_source: DataSourceClass::Fixture,
+            command_id: "catalog.scan".to_owned(),
+            trace_id: "dataset-identity-test".to_owned(),
+            redactions_applied: Vec::new(),
+        };
+        persist_snapshot(&*store.cache, &input, snapshot, 1)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn legacy_dataset_overwritten_by_another_profile_is_refused() -> Result<(), String> {
+        // The old algorithm omitted the profile entirely. Simulate two scans
+        // made by an older binary: the production manifest replaces development.
+        let digest = ContentAddress::blake3(b"2:DB;6:PUBLIC;6:EVENTS;").digest_hex;
+        let old_id = format!("db_public_events_b3_{digest}");
+        let store = memory_store();
+        persist_fixture(
+            &store,
+            &fixture_snapshot("development", &old_id),
+            "development",
+        )?;
+        persist_fixture(
+            &store,
+            &fixture_snapshot("production", &old_id),
+            "production",
+        )?;
+        let cached = store
+            .cache
+            .dataset_manifest(&old_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "missing legacy manifest".to_owned())?;
+        assert_eq!(cached.profile_id, "production");
+
+        let error = match load_dataset(&store, &old_id) {
+            Ok(_) => return Err("legacy id silently switched to production".to_owned()),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, DatasetLookupError::Corrupt(detail) if detail.contains("legacy id"))
+        );
+        let outcome = dataset_lookup_error_outcome(
+            OutputFormat::Json,
+            "dataset.inspect",
+            "fsnow.dataset.inspect.v1",
+            "legacy-identity-test".to_owned(),
+            error,
+        );
+        assert_eq!(outcome.status.code(), 7);
+        let Body::Envelope { envelope, .. } = outcome.body else {
+            return Err("expected the typed metadata error envelope".to_owned());
+        };
+        assert!(
+            envelope
+                .safe_next_commands
+                .iter()
+                .any(|command| command.contains("catalog scan"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_dataset_ids_still_resolve_but_cache_profile_mismatches_do_not()
+    -> Result<(), String> {
+        let store = memory_store();
+        let id = "db_public_events_b3_custom";
+        persist_fixture(&store, &fixture_snapshot("development", id), "development")?;
+        let loaded = load_dataset(&store, id)
+            .map_err(|_| "consistent custom dataset id was refused".to_owned())?;
+        assert_eq!(loaded.manifest.profile, "development");
+
+        let mut record = store
+            .cache
+            .dataset_manifest(id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "missing custom manifest".to_owned())?;
+        record.profile_id = "production".to_owned();
+        store
+            .cache
+            .upsert_dataset_manifest(record)
+            .map_err(|error| error.to_string())?;
+        assert!(matches!(
+            load_dataset(&store, id),
+            Err(DatasetLookupError::Corrupt(detail)) if detail.contains("cache record")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_cannot_resolve_through_another_profiles_snapshot() -> Result<(), String> {
+        let store = memory_store();
+        let id = "snapshot-profile-mismatch";
+        persist_fixture(&store, &fixture_snapshot("development", id), "production")?;
+        assert!(matches!(
+            load_dataset(&store, id),
+            Err(DatasetLookupError::Corrupt(detail)) if detail.contains("catalog snapshot")
+        ));
+        Ok(())
     }
 }
 

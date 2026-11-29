@@ -224,7 +224,7 @@ pub fn build_snapshot_from_information_schema(
             continue;
         }
 
-        let dataset_id = dataset_id(database, schema, object);
+        let dataset_id = dataset_id(&input.profile_id, database, schema, object);
         let kind = dataset_kind(table.get("TABLE_TYPE"));
         let description = table
             .get("COMMENT")
@@ -447,17 +447,34 @@ fn in_scope(input: &CatalogDiscoveryInput, database: &str, schema: &str, object:
         && input.object.as_deref().is_none_or(|scope| scope == object)
 }
 
-fn dataset_id(database: &str, schema: &str, object: &str) -> String {
+fn dataset_id(profile: &str, database: &str, schema: &str, object: &str) -> String {
     let readable_slug = readable_dataset_slug(database, schema, object);
-    let identity_digest = dataset_identity_digest(database, schema, object);
+    // A cache is shared by all profiles. Object names alone do not identify a
+    // dataset: two accounts commonly have the same DATABASE.SCHEMA.TABLE.
+    // Frame each exact component so profile/name boundaries and quoted case
+    // remain unambiguous; the snapshot id is deliberately not part of identity.
+    let identity_digest = dataset_identity_digest(&[profile, database, schema, object]);
     format!("{readable_slug}_b3_{identity_digest}")
 }
 
-fn dataset_identity_digest(database: &str, schema: &str, object: &str) -> String {
+/// Whether an id uses the former, profile-independent discovery identity.
+///
+/// Such an id may already have been rebound by a scan under another profile.
+/// Consumers must require a new scan before resolving it; inspecting the current
+/// cache record cannot recover the profile its original caller intended. This
+/// is an exact digest comparison, not a heuristic rejection of custom ids.
+#[must_use]
+pub fn is_legacy_dataset_id(id: &str, database: &str, schema: &str, object: &str) -> bool {
+    let readable_slug = readable_dataset_slug(database, schema, object);
+    let identity_digest = dataset_identity_digest(&[database, schema, object]);
+    id == format!("{readable_slug}_b3_{identity_digest}")
+}
+
+fn dataset_identity_digest(parts: &[&str]) -> String {
     let mut identity = Vec::new();
-    push_identity_part(&mut identity, database);
-    push_identity_part(&mut identity, schema);
-    push_identity_part(&mut identity, object);
+    for part in parts {
+        push_identity_part(&mut identity, part);
+    }
     ContentAddress::blake3(&identity).digest_hex
 }
 
@@ -800,8 +817,8 @@ mod tests {
         let snapshot = build_snapshot_from_information_schema(&input, &discovery_tables);
 
         assert_eq!(snapshot.datasets.len(), 2);
-        let events_id = dataset_id("DB", "PUBLIC", "EVENTS");
-        let v_events_id = dataset_id("DB", "PUBLIC", "V_EVENTS");
+        let events_id = dataset_id("profile-fixture", "DB", "PUBLIC", "EVENTS");
+        let v_events_id = dataset_id("profile-fixture", "DB", "PUBLIC", "V_EVENTS");
         assert_eq!(snapshot.datasets[0].id, events_id);
         assert_eq!(snapshot.datasets[0].kind, DatasetKind::Table);
         assert_eq!(snapshot.datasets[1].id, v_events_id);
@@ -874,7 +891,7 @@ mod tests {
         let snapshot_record = cache.catalog_snapshot("snap-001");
         assert!(matches!(snapshot_record, Ok(Some(_))));
 
-        let events_id = dataset_id("DB", "PUBLIC", "EVENTS");
+        let events_id = dataset_id("profile-fixture", "DB", "PUBLIC", "EVENTS");
         let manifest_record = cache.dataset_manifest(&events_id);
         assert!(matches!(manifest_record, Ok(Some(_))));
         if let Ok(Some(record)) = manifest_record {
@@ -892,8 +909,8 @@ mod tests {
         input.schema = None;
         let snapshot = build_snapshot_from_information_schema(&input, &slug_collision_tables());
 
-        let left_id = dataset_id("DB", "A_B", "C");
-        let right_id = dataset_id("DB", "A", "B_C");
+        let left_id = dataset_id("profile-fixture", "DB", "A_B", "C");
+        let right_id = dataset_id("profile-fixture", "DB", "A", "B_C");
         assert_ne!(left_id, right_id);
         assert!(left_id.starts_with("db_a_b_c_b3_"));
         assert!(right_id.starts_with("db_a_b_c_b3_"));
@@ -927,11 +944,94 @@ mod tests {
         assert_eq!(left_columns, vec!["LEFT_ONLY"]);
         assert_eq!(right_columns, vec!["RIGHT_ONLY"]);
 
-        let quoted_mixed_case = dataset_id("DB", "Public", "Events");
-        let unquoted_upper_case = dataset_id("DB", "PUBLIC", "EVENTS");
+        let quoted_mixed_case = dataset_id("profile-fixture", "DB", "Public", "Events");
+        let unquoted_upper_case = dataset_id("profile-fixture", "DB", "PUBLIC", "EVENTS");
         assert_ne!(quoted_mixed_case, unquoted_upper_case);
         assert!(quoted_mixed_case.starts_with("db_public_events_b3_"));
         assert!(unquoted_upper_case.starts_with("db_public_events_b3_"));
+    }
+
+    #[test]
+    fn scans_of_the_same_objects_under_two_profiles_keep_both_manifests()
+    -> Result<(), String> {
+        let mut development = fixture_input();
+        development.profile_id = "development".to_owned();
+        development.snapshot_id = "snap-development".to_owned();
+        let mut production = development.clone();
+        production.profile_id = "production".to_owned();
+        production.snapshot_id = "snap-production".to_owned();
+        let tables = fixture_tables();
+        let dev_snapshot = build_snapshot_from_information_schema(&development, &tables);
+        let prod_snapshot = build_snapshot_from_information_schema(&production, &tables);
+        let cache = InMemoryCache::new();
+        persist_snapshot(&cache, &development, &dev_snapshot, 1)
+            .map_err(|error| error.to_string())?;
+        persist_snapshot(&cache, &production, &prod_snapshot, 2)
+            .map_err(|error| error.to_string())?;
+
+        for dev_manifest in &dev_snapshot.datasets {
+            let prod_manifest = prod_snapshot
+                .datasets
+                .iter()
+                .find(|manifest| manifest.object == dev_manifest.object)
+                .ok_or_else(|| "production scan did not contain the fixture object".to_owned())?;
+            assert_ne!(dev_manifest.id, prod_manifest.id);
+            for manifest in [dev_manifest, prod_manifest] {
+                let stored = cache
+                    .dataset_manifest(&manifest.id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "a profile's manifest was overwritten".to_owned())?;
+                assert_eq!(stored.profile_id, manifest.profile);
+                assert_eq!(
+                    stored.snapshot_id.as_deref(),
+                    Some(manifest.provenance.snapshot_id.as_str())
+                );
+            }
+        }
+        assert_eq!(
+            cache.dataset_ids().map_err(|error| error.to_string())?.len(),
+            4
+        );
+
+        // Rescanning one profile changes provenance, not its stable dataset ids
+        // or the other profile's cached metadata.
+        development.snapshot_id = "snap-development-rescan".to_owned();
+        let rescanned = build_snapshot_from_information_schema(&development, &tables);
+        assert_eq!(
+            dev_snapshot.datasets.iter().map(|d| &d.id).collect::<Vec<_>>(),
+            rescanned.datasets.iter().map(|d| &d.id).collect::<Vec<_>>()
+        );
+        persist_snapshot(&cache, &development, &rescanned, 3)
+            .map_err(|error| error.to_string())?;
+        for manifest in &prod_snapshot.datasets {
+            let stored = cache
+                .dataset_manifest(&manifest.id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "rescan lost a production dataset".to_owned())?;
+            assert_eq!(stored.profile_id, "production");
+            assert_eq!(stored.snapshot_id.as_deref(), Some("snap-production"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dataset_id_detection_requires_the_exact_old_digest() {
+        let old_digest = ContentAddress::blake3(b"2:DB;6:PUBLIC;6:EVENTS;").digest_hex;
+        let old_id = format!("db_public_events_b3_{old_digest}");
+        assert!(is_legacy_dataset_id(&old_id, "DB", "PUBLIC", "EVENTS"));
+        assert!(!is_legacy_dataset_id(&old_id, "DB", "PUBLIC", "OTHER"));
+        assert!(!is_legacy_dataset_id(
+            "db_public_events_b3_custom",
+            "DB",
+            "PUBLIC",
+            "EVENTS"
+        ));
+        assert!(!is_legacy_dataset_id(
+            &dataset_id("development", "DB", "PUBLIC", "EVENTS"),
+            "DB",
+            "PUBLIC",
+            "EVENTS"
+        ));
     }
 
     fn fixture_input() -> CatalogDiscoveryInput {
