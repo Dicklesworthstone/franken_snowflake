@@ -7004,6 +7004,9 @@ mod tests {
         );
         assert!(rendered.contains("\"value\":\"E1\""));
         assert!(rendered.contains("\"value\":\"2024-01-01\""));
+        assert!(rendered.contains("\\\"VALUE\\\" > ?"), "{rendered}");
+        assert!(rendered.contains("\"value\":\"10\""), "{rendered}");
+        assert!(rendered.contains("\"predicate_filters\":1"), "{rendered}");
         assert!(rendered.contains("\"will_submit\":false"));
 
         // Unknown column: usage error with did_you_mean over the real columns.
@@ -7050,6 +7053,63 @@ mod tests {
         ] {
             let outcome = execute(args.iter().map(|a| (*a).to_string()).collect());
             assert_eq!(outcome.status.code(), 64, "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_json_filters_are_applied_or_refused_before_execution() -> Result<(), String> {
+        let dataset_id = "db_public_events_b3_json_filter_regression";
+        seed_fixture_dataset(dataset_id)?;
+        for (filter, expected_sql, expected_count) in [
+            (
+                r#"{"column":"VALUE","op":"gt","value":42}"#,
+                " WHERE \"VALUE\" > ? LIMIT ?",
+                1,
+            ),
+            (
+                r#"{"or":[{"column":"VALUE","op":"lt","value":10},{"column":"VALUE","op":"gt","value":90}]}"#,
+                " WHERE (\"VALUE\" < ? OR \"VALUE\" > ?) LIMIT ?",
+                2,
+            ),
+        ] {
+            let outcome = execute(
+                ["query", "plan", "--dataset", dataset_id, "--filter", filter, "--json"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+            assert_eq!(outcome.status.code(), 0, "{outcome:?}");
+            let rendered = match outcome.body {
+                Body::Envelope { envelope, .. } => render_json(&envelope_json(&envelope)),
+                Body::Raw { data } => data,
+            };
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
+            assert!(
+                value["data"]["sql"].as_str().is_some_and(|sql| sql.ends_with(expected_sql)),
+                "{value}"
+            );
+            assert_eq!(value["data"]["pushdown"]["predicate_filters"], expected_count);
+            assert_eq!(value["data"]["will_submit"], false);
+        }
+
+        for filter in [
+            r#"{"column":"MISSING","op":"eq","value":42}"#,
+            r#"{"column":"VALUE","op":"unknown","value":42}"#,
+            r#"{"column":"VALUE","op":"gt","value":42,"typo":true}"#,
+            r#"{"and":[{"column":"VALUE","op":"gt","value":42},{}]}"#,
+            r#"{}"#,
+        ] {
+            for command in ["plan", "run"] {
+                let outcome = execute(
+                    ["query", command, "--dataset", dataset_id, "--filter", filter, "--json"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                );
+                assert_eq!(outcome.status.code(), 64, "{command} {filter}: {outcome:?}");
+            }
         }
         Ok(())
     }

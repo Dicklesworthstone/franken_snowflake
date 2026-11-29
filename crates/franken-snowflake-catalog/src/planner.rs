@@ -1276,6 +1276,7 @@ impl From<PredicateRefusal> for PlanRefusal {
             PredicateRefusalCode::OperatorUnknown => "FSNOW_OPERATOR_UNKNOWN",
             PredicateRefusalCode::FilterOperatorDtype => "FSNOW_FILTER_OPERATOR_DTYPE",
             PredicateRefusalCode::FilterArity => "FSNOW_FILTER_ARITY",
+            PredicateRefusalCode::FilterStructure => "FSNOW_FILTER_STRUCTURE",
         };
         Self {
             code: code.to_owned(),
@@ -1418,6 +1419,81 @@ mod tests {
             assert_eq!(plan.pushdown.predicate_filters, 1);
             assert!(plan.pushdown.all_predicates_pushed_down);
         }
+    }
+
+    #[test]
+    fn json_dataset_filters_reach_sql_and_bindings() -> Result<(), serde_json::Error> {
+        for (raw, expected_where, expected_values) in [
+            (
+                r#"{"column":"VALUE","op":"gt","value":42}"#,
+                " WHERE \"VALUE\" > ? LIMIT ?",
+                vec!["42", "100"],
+            ),
+            (
+                r#"{"and":[{"column":"VALUE","op":"gte","value":10},{"or":[{"column":"ENTITY_ID","op":"eq","value":"A"},{"not":{"column":"ENTITY_ID","op":"eq","value":"B"}}]}]}"#,
+                " WHERE (\"VALUE\" >= ? AND (\"ENTITY_ID\" = ? OR NOT (\"ENTITY_ID\" = ?))) LIMIT ?",
+                vec!["10", "A", "B", "100"],
+            ),
+        ] {
+            let mut request = base_dataset_request(Some(100));
+            request.filter = Some(serde_json::from_str(raw)?);
+            let planned = plan_dataset_query(
+                &fixture_manifest("events_daily"),
+                &fixture_columns("events_daily"),
+                &built_in_operator_catalog(),
+                &request,
+            );
+            assert!(planned.is_ok(), "{raw}: {planned:?}");
+            if let Ok(plan) = planned {
+                assert!(plan.sql.ends_with(expected_where), "{}", plan.sql);
+                assert_eq!(
+                    plan.bindings
+                        .values()
+                        .map(|binding| binding.value.as_str())
+                        .collect::<Vec<_>>(),
+                    expected_values
+                );
+                assert_eq!(plan.pushdown.predicate_filters, expected_values.len() - 1);
+                assert!(plan.pushdown.all_predicates_pushed_down);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_json_dataset_filters_cannot_become_unfiltered_plans() -> Result<(), serde_json::Error> {
+        for (raw, expected_code) in [
+            (
+                r#"{"column":"MISSING","op":"eq","value":42}"#,
+                "FSNOW_COLUMN_UNKNOWN",
+            ),
+            (
+                r#"{"column":"VALUE","op":"unknown","value":42}"#,
+                "FSNOW_OPERATOR_UNKNOWN",
+            ),
+            (
+                r#"{"column":"VALUE","op":"between","value":[42]}"#,
+                "FSNOW_FILTER_ARITY",
+            ),
+            (
+                r#"{"and":[{"column":"VALUE","op":"gt","value":42},{}]}"#,
+                "FSNOW_FILTER_STRUCTURE",
+            ),
+        ] {
+            let mut request = base_dataset_request(Some(100));
+            request.filter = Some(serde_json::from_str(raw)?);
+            let planned = plan_dataset_query(
+                &fixture_manifest("events_daily"),
+                &fixture_columns("events_daily"),
+                &built_in_operator_catalog(),
+                &request,
+            );
+            assert!(
+                matches!(planned, Err(refusals) if refusals.iter().any(|refusal| refusal.code == expected_code)),
+                "{raw} must be refused with {expected_code}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

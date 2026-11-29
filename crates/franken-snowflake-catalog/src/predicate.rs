@@ -20,6 +20,7 @@ pub enum PredicateAst {
 
 /// Compound predicate expression.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompoundPredicate {
     /// Conjunction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -34,6 +35,7 @@ pub struct CompoundPredicate {
 
 /// Leaf predicate expression.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeafPredicate {
     /// User-supplied column identifier. Validation resolves it to a catalog row.
     pub column: String,
@@ -89,6 +91,17 @@ fn validate_node(
 ) {
     match predicate {
         PredicateAst::Compound(compound) => {
+            if compound.and.is_empty() && compound.or.is_empty() && compound.not.is_none() {
+                refusals.push(PredicateRefusal {
+                    code: PredicateRefusalCode::FilterStructure,
+                    message: "compound predicate must contain at least one child in and, or, or not"
+                        .to_owned(),
+                    column: None,
+                    operator: None,
+                    did_you_mean: Vec::new(),
+                });
+                return;
+            }
             for child in &compound.and {
                 validate_node(child, columns, operators, refusals);
             }
@@ -225,6 +238,8 @@ pub enum PredicateRefusalCode {
     FilterOperatorDtype,
     /// Operator value count does not match arity.
     FilterArity,
+    /// An empty compound would otherwise silently discard a requested filter.
+    FilterStructure,
 }
 
 impl PredicateRefusalCode {
@@ -236,6 +251,7 @@ impl PredicateRefusalCode {
             Self::OperatorUnknown => "FSNOW_OPERATOR_UNKNOWN",
             Self::FilterOperatorDtype => "FSNOW_FILTER_OPERATOR_DTYPE",
             Self::FilterArity => "FSNOW_FILTER_ARITY",
+            Self::FilterStructure => "FSNOW_FILTER_STRUCTURE",
         }
     }
 }
@@ -344,6 +360,54 @@ pub fn did_you_mean_operators(input: &str, operators: &[OperatorCatalogEntry]) -
 mod tests {
     use super::*;
     use crate::operator::built_in_operator_catalog;
+
+    #[test]
+    fn json_leaf_is_not_deserialized_as_an_empty_compound() -> Result<(), serde_json::Error> {
+        let expected = PredicateAst::Leaf(LeafPredicate::new("VALUE", "gt", serde_json::json!(42)));
+        let parsed: PredicateAst =
+            serde_json::from_str(r#"{"column":"VALUE","op":"gt","value":42}"#)?;
+        assert_eq!(parsed, expected);
+        assert_eq!(
+            serde_json::from_str::<PredicateAst>(&serde_json::to_string(&parsed)?)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn json_predicates_reject_unknown_or_mixed_fields_at_every_depth() {
+        for raw in [
+            r#"{"colum":"VALUE","op":"gt","value":42}"#,
+            r#"{"column":"VALUE","op":"gt","value":42,"typo":true}"#,
+            r#"{"and":[],"column":"VALUE","op":"gt","value":42}"#,
+            r#"{"and":[{"column":"VALUE","op":"gt","value":42,"typo":true}]}"#,
+            r#"{"not":{"column":"VALUE","op":"is_null"},"orr":[]}"#,
+        ] {
+            assert!(serde_json::from_str::<PredicateAst>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn empty_compounds_are_refused_including_nested_nodes() -> Result<(), serde_json::Error> {
+        for raw in [
+            r#"{}"#,
+            r#"{"and":[]}"#,
+            r#"{"or":[]}"#,
+            r#"{"not":{}}"#,
+            r#"{"and":[{"or":[]}]}"#,
+        ] {
+            let parsed: PredicateAst = serde_json::from_str(raw)?;
+            assert!(
+                matches!(
+                    validate_predicate(&parsed, &[], &built_in_operator_catalog()),
+                    Err(refusals)
+                        if refusals.iter().any(|refusal| refusal.code == PredicateRefusalCode::FilterStructure)
+                ),
+                "{raw}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn did_you_mean_operators_suggests_close_matches() {

@@ -120,11 +120,16 @@ Typed refusals are part of the planner contract:
 | `FSNOW_OPERATOR_UNKNOWN` | Predicate operator is absent from the operator catalog. |
 | `FSNOW_FILTER_OPERATOR_DTYPE` | Operator does not accept the column dtype class. |
 | `FSNOW_FILTER_ARITY` | Operator value count does not match arity. |
+| `FSNOW_FILTER_STRUCTURE` | A compound predicate is empty, including an empty nested predicate. |
 | `FSNOW_RAW_SQL_UNSAFE` | Raw SQL is not a single safe `SELECT`. |
 | `FSNOW_RESULT_TOO_LARGE` | Plan exceeds manifest row/export policy. |
 | `FSNOW_AS_OF_UNSUPPORTED` | `--as-of` requested without a usable `known_at` or `time_index` axis. |
 
 Refusals include safe next commands and `did_you_mean` where applicable.
+
+Predicate JSON rejects unknown keys and objects that mix leaf fields with
+compound fields. A supplied filter must contain a predicate; empty objects and
+empty logical expressions are refused instead of becoming an unfiltered query.
 
 ## Lineage Graph Model
 
