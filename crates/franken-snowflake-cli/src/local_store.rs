@@ -996,7 +996,10 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_ne!(digest.strip_prefix(EXACT_SQL_DIGEST_PREFIX), Some(plain.as_str()));
+        assert_ne!(
+            digest.strip_prefix(EXACT_SQL_DIGEST_PREFIX),
+            Some(plain.as_str())
+        );
         // Profile/statement boundaries are unambiguous even with separator bytes.
         assert_ne!(
             keyed_sql_digest(&store, "p\x1fq", "s")?,

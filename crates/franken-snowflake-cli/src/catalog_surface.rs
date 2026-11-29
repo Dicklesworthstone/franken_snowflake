@@ -2746,8 +2746,7 @@ mod dataset_identity_tests {
             trace_id: "dataset-identity-test".to_owned(),
             redactions_applied: Vec::new(),
         };
-        persist_snapshot(&*store.cache, &input, snapshot, 1)
-            .map_err(|error| error.to_string())
+        persist_snapshot(&*store.cache, &input, snapshot, 1).map_err(|error| error.to_string())
     }
 
     #[test]
@@ -2802,8 +2801,8 @@ mod dataset_identity_tests {
     }
 
     #[test]
-    fn custom_dataset_ids_still_resolve_but_cache_profile_mismatches_do_not()
-    -> Result<(), String> {
+    fn custom_dataset_ids_still_resolve_but_cache_profile_mismatches_do_not() -> Result<(), String>
+    {
         let store = memory_store();
         let id = "db_public_events_b3_custom";
         persist_fixture(&store, &fixture_snapshot("development", id), "development")?;

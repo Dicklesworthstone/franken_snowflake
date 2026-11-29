@@ -7085,10 +7085,18 @@ mod tests {
             ),
         ] {
             let outcome = execute(
-                ["query", "plan", "--dataset", dataset_id, "--filter", filter, "--json"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                [
+                    "query",
+                    "plan",
+                    "--dataset",
+                    dataset_id,
+                    "--filter",
+                    filter,
+                    "--json",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             );
             assert_eq!(outcome.status.code(), 0, "{outcome:?}");
             let rendered = match outcome.body {
@@ -7098,10 +7106,15 @@ mod tests {
             let value: serde_json::Value =
                 serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
             assert!(
-                value["data"]["sql"].as_str().is_some_and(|sql| sql.ends_with(expected_sql)),
+                value["data"]["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.ends_with(expected_sql)),
                 "{value}"
             );
-            assert_eq!(value["data"]["pushdown"]["predicate_filters"], expected_count);
+            assert_eq!(
+                value["data"]["pushdown"]["predicate_filters"],
+                expected_count
+            );
             assert_eq!(value["data"]["will_submit"], false);
         }
 
@@ -7114,10 +7127,18 @@ mod tests {
         ] {
             for command in ["plan", "run"] {
                 let outcome = execute(
-                    ["query", command, "--dataset", dataset_id, "--filter", filter, "--json"]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
+                    [
+                        "query",
+                        command,
+                        "--dataset",
+                        dataset_id,
+                        "--filter",
+                        filter,
+                        "--json",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                 );
                 assert_eq!(outcome.status.code(), 64, "{command} {filter}: {outcome:?}");
             }
@@ -9010,7 +9031,6 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
     fn confirmation_preserves_literal_identifier_and_comment_whitespace() -> Result<(), String> {
         let store = local_store::open_store().map_err(|error| error.message())?;
@@ -9049,8 +9069,15 @@ mod tests {
             );
             let outcome = execute(
                 [
-                    "query", "write", "--profile", profile, "--sql", changed,
-                    "--confirm", &token, "--json",
+                    "query",
+                    "write",
+                    "--profile",
+                    profile,
+                    "--sql",
+                    changed,
+                    "--confirm",
+                    &token,
+                    "--json",
                 ]
                 .into_iter()
                 .map(str::to_owned)

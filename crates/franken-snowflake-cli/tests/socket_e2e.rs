@@ -1096,7 +1096,6 @@ fn sigint_mid_submit_cancels_a_read_without_waiting_for_the_answer() {
 /// run on its own runtime, learn the handle, and cancel it.
 #[test]
 fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
-    use std::future::Future as _;
     use franken_snowflake_http::{
         AuthorizationDescriptor, SnowflakeAuthTokenType, SnowflakeEndpoint, SnowflakeHttpClient,
         TlsRootPolicy, TransportConfig,
@@ -1104,6 +1103,7 @@ fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
     use franken_snowflake_sqlapi::driver::run_statement_with_stats;
     use franken_snowflake_sqlapi::lifecycle::PollPlan;
     use franken_snowflake_sqlapi::request::{SubmitQueryParams, SubmitStatementRequest};
+    use std::future::Future as _;
 
     const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f1d0";
     const REQUEST_ID: &str = "01b2c3d4-0000-4000-8000-00000000f1d0";
@@ -1122,12 +1122,15 @@ fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
         not_found()
     });
     let h = Harness::new("dropped-submit", &cert);
-    let runtime = RuntimeBuilder::current_thread().build().expect("caller runtime");
+    let runtime = RuntimeBuilder::current_thread()
+        .build()
+        .expect("caller runtime");
     runtime.block_on(async {
         let cx = asupersync::Cx::current().expect("caller context");
-        let endpoint = SnowflakeEndpoint::parse_testkit_loopback(
-            &format!("https://127.0.0.1:{}", server.port),
-        )
+        let endpoint = SnowflakeEndpoint::parse_testkit_loopback(&format!(
+            "https://127.0.0.1:{}",
+            server.port
+        ))
         .expect("loopback endpoint");
         let mut config = TransportConfig::new(endpoint);
         config.tls_roots = TlsRootPolicy::ExplicitPemBundle(h.ca_bundle.clone());
@@ -1151,22 +1154,23 @@ fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
         ));
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let progress = std::future::poll_fn(|task| {
-                std::task::Poll::Ready(submitted.as_mut().poll(task))
-            })
-            .await;
+            let progress =
+                std::future::poll_fn(|task| std::task::Poll::Ready(submitted.as_mut().poll(task)))
+                    .await;
             assert!(progress.is_pending(), "the first POST remains unanswered");
             if server.seen().iter().any(Seen::is_submit) {
                 break;
             }
-            assert!(Instant::now() < deadline, "the first POST must reach the server");
-            asupersync::time::sleep(
-                asupersync::time::wall_now(),
-                Duration::from_millis(5),
-            )
-            .await;
+            assert!(
+                Instant::now() < deadline,
+                "the first POST must reach the server"
+            );
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(5)).await;
         }
-        assert!(!cx.is_cancel_requested(), "this is Future::drop, not Cx cancellation");
+        assert!(
+            !cx.is_cancel_requested(),
+            "this is Future::drop, not Cx cancellation"
+        );
         drop(submitted);
     });
     drop(runtime);

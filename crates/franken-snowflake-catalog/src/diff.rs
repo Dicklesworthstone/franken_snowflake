@@ -241,30 +241,21 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
 
             // Find added columns
             for t_col in &target_cols {
-                if !base_cols
-                    .iter()
-                    .any(|b_col| b_col.column == t_col.column)
-                {
+                if !base_cols.iter().any(|b_col| b_col.column == t_col.column) {
                     cols_added.push((*t_col).clone());
                 }
             }
 
             // Find removed columns
             for b_col in &base_cols {
-                if !target_cols
-                    .iter()
-                    .any(|t_col| t_col.column == b_col.column)
-                {
+                if !target_cols.iter().any(|t_col| t_col.column == b_col.column) {
                     cols_removed.push((*b_col).clone());
                 }
             }
 
             // Find modified columns
             for b_col in &base_cols {
-                if let Some(t_col) = target_cols
-                    .iter()
-                    .find(|t| t.column == b_col.column)
-                {
+                if let Some(t_col) = target_cols.iter().find(|t| t.column == b_col.column) {
                     let mut is_breaking = false;
                     let dtype_class = if b_col.dtype_class != t_col.dtype_class {
                         is_breaking = true;
@@ -699,7 +690,10 @@ mod tests {
         assert_eq!(diff.summary.columns_added, 0);
         assert_eq!(diff.summary.columns_removed, 0);
         assert!(diff.is_breaking());
-        assert_eq!(diff.datasets_modified[0].columns_modified[0].column, "ACCOUNTID");
+        assert_eq!(
+            diff.datasets_modified[0].columns_modified[0].column,
+            "ACCOUNTID"
+        );
         assert_eq!(
             diff.datasets_modified[0].columns_modified[0].dtype_class,
             Some(ValueChange {

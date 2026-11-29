@@ -94,8 +94,9 @@ fn validate_node(
             if compound.and.is_empty() && compound.or.is_empty() && compound.not.is_none() {
                 refusals.push(PredicateRefusal {
                     code: PredicateRefusalCode::FilterStructure,
-                    message: "compound predicate must contain at least one child in and, or, or not"
-                        .to_owned(),
+                    message:
+                        "compound predicate must contain at least one child in and, or, or not"
+                            .to_owned(),
                     column: None,
                     operator: None,
                     did_you_mean: Vec::new(),

@@ -1428,7 +1428,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_dataset_filters_cannot_become_unfiltered_plans() -> Result<(), serde_json::Error> {
+    fn invalid_json_dataset_filters_cannot_become_unfiltered_plans() -> Result<(), serde_json::Error>
+    {
         for (raw, expected_code) in [
             (
                 r#"{"column":"MISSING","op":"eq","value":42}"#,
@@ -1489,13 +1490,9 @@ mod tests {
                     column.ordinal = ordinal;
                 }
             }
-            let plan = plan_dataset_query(
-                &manifest,
-                &columns,
-                &built_in_operator_catalog(),
-                &request,
-            )
-            .map_err(|refusals| format!("exact names were refused: {refusals:?}"))?;
+            let plan =
+                plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+                    .map_err(|refusals| format!("exact names were refused: {refusals:?}"))?;
             assert_eq!(
                 plan.sql,
                 "SELECT \"ACCOUNTID\", \"EVENTDATE\", \"Value\", \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" WHERE \"ACCOUNTID\" = ? AND \"EVENTDATE\" >= ? AND \"EVENTDATE\" <= ? AND (POSITION(? IN \"Value\") > 0 AND \"VALUE\" > ? AND \"ACCOUNT_ID\" = ?) LIMIT ?"
@@ -1537,7 +1534,8 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_column_names_are_refused_in_projection_predicates_and_axes() -> Result<(), String> {
+    fn ambiguous_column_names_are_refused_in_projection_predicates_and_axes() -> Result<(), String>
+    {
         for surface in ["projection", "predicate", "entity_key", "time_index"] {
             let (mut manifest, columns) = colliding_column_fixture();
             let mut request = base_dataset_request(Some(100));
@@ -1572,14 +1570,10 @@ mod tests {
                     field.column = column.to_owned();
                 }
             }
-            let refusals = plan_dataset_query(
-                &manifest,
-                &columns,
-                &built_in_operator_catalog(),
-                &request,
-            )
-            .err()
-            .ok_or_else(|| format!("ambiguous {surface} was silently accepted"))?;
+            let refusals =
+                plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+                    .err()
+                    .ok_or_else(|| format!("ambiguous {surface} was silently accepted"))?;
             assert!(
                 refusals.iter().any(|refusal| {
                     refusal.code == "FSNOW_COLUMN_AMBIGUOUS" && refusal.did_you_mean == candidates
@@ -1605,13 +1599,8 @@ mod tests {
             "gt",
             json!(7),
         )));
-        let plan = plan_dataset_query(
-            &manifest,
-            &columns,
-            &built_in_operator_catalog(),
-            &request,
-        )
-        .map_err(|refusals| format!("unique shorthand was refused: {refusals:?}"))?;
+        let plan = plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+            .map_err(|refusals| format!("unique shorthand was refused: {refusals:?}"))?;
         assert_eq!(
             plan.sql,
             "SELECT \"EVENT_DATE\", \"ENTITY_ID\", \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" WHERE \"VALUE\" > ? LIMIT ?"
@@ -1619,14 +1608,10 @@ mod tests {
 
         // Aliases guide a correction; they do not silently become SQL names.
         request.select = vec!["customer_ref".to_owned()];
-        let refusals = plan_dataset_query(
-            &manifest,
-            &columns,
-            &built_in_operator_catalog(),
-            &request,
-        )
-        .err()
-        .ok_or_else(|| "an alias was silently accepted as a column".to_owned())?;
+        let refusals =
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+                .err()
+                .ok_or_else(|| "an alias was silently accepted as a column".to_owned())?;
         assert!(refusals.iter().any(|refusal| {
             refusal.code == "FSNOW_COLUMN_UNKNOWN"
                 && refusal.did_you_mean.contains(&"ENTITY_ID".to_owned())
@@ -1666,9 +1651,21 @@ mod tests {
             field("Value", FieldRole::Feature, DtypeClass::String),
         ];
         let columns = vec![
-            column("events_daily", "ACCOUNT_ID", 1, "NUMBER", DtypeClass::Number),
+            column(
+                "events_daily",
+                "ACCOUNT_ID",
+                1,
+                "NUMBER",
+                DtypeClass::Number,
+            ),
             column("events_daily", "ACCOUNTID", 2, "TEXT", DtypeClass::String),
-            column("events_daily", "EVENT_DATE", 3, "NUMBER", DtypeClass::Number),
+            column(
+                "events_daily",
+                "EVENT_DATE",
+                3,
+                "NUMBER",
+                DtypeClass::Number,
+            ),
             column("events_daily", "EVENTDATE", 4, "DATE", DtypeClass::Date),
             column("events_daily", "VALUE", 5, "NUMBER", DtypeClass::Number),
             column("events_daily", "Value", 6, "TEXT", DtypeClass::String),

@@ -7,9 +7,12 @@
 //! can, e.g. append-shaped content to `~/.ssh/authorized_keys`.
 //!
 //! Rules:
-//! - Never overwrite implicitly: new files are created with `create_new`
-//!   (`O_EXCL`); `--overwrite` replaces only a regular, non-symlink file, via a
-//!   temp file in the same directory and an atomic rename.
+//! - Never overwrite implicitly: completed new files are published with an
+//!   atomic hard link that refuses an existing destination; `--overwrite`
+//!   replaces only a regular, non-symlink file with an atomic rename.
+//! - Each export writes to its own create-new temp file in the same directory.
+//!   Aborting an export only removes that file, never the destination.
+//! - Destination names beginning with `.fsnow-tmp-` are reserved for these temps.
 //! - Never write through a symlink at the target.
 //! - Sandbox mode (the MCP tool always requests it): `out` must be a relative
 //!   path without `..` or a drive/root prefix, resolved under
@@ -17,6 +20,7 @@
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A validated export destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,27 +47,50 @@ pub fn resolve_out(
         None => PathBuf::from(out),
         Some(root) => confined_path(out, root)?,
     };
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write through the symlink `{}`",
-                path.display()
-            ));
-        }
-        if !meta.is_file() {
-            return Err(format!(
-                "`{}` exists and is not a regular file",
-                path.display()
-            ));
-        }
-        if !overwrite {
-            return Err(format!(
-                "`{}` already exists; pass --overwrite to replace it",
-                path.display()
-            ));
-        }
+    let target = ExportTarget { path, overwrite };
+    validate_target(&target)?;
+    Ok(target)
+}
+
+/// Check again at open and publication: a previously validated destination may
+/// have appeared or changed while another export was running.
+fn validate_target(target: &ExportTarget) -> Result<(), String> {
+    let path = &target.path;
+    if path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".fsnow-tmp-")
+    }) {
+        return Err(format!(
+            "`{}` uses the reserved temporary export prefix `.fsnow-tmp-`; choose another destination name",
+            path.display()
+        ));
     }
-    Ok(ExportTarget { path, overwrite })
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through the symlink `{}`",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "`{}` exists and is not a regular file",
+                    path.display()
+                ));
+            }
+            if !target.overwrite {
+                return Err(format!(
+                    "`{}` already exists; pass --overwrite to replace it",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect `{}`: {error}", path.display())),
+    }
 }
 
 fn confined_path(out: &str, root: &Path) -> Result<PathBuf, String> {
@@ -127,94 +154,88 @@ fn confined_path(out: &str, root: &Path) -> Result<PathBuf, String> {
     Ok(parent.join(file_name))
 }
 
-/// Write `bytes` to a validated target: `create_new` for new files, or a
-/// same-directory temp file plus atomic rename for `--overwrite`.
+/// Write `bytes` using the same temporary-file ownership and atomic publication
+/// as a streaming export.
 ///
 /// # Errors
-/// The I/O error, rendered.
+/// A destination validation, write, sync or publication failure.
 pub fn write_artifact(target: &ExportTarget, bytes: &[u8]) -> Result<(), String> {
-    let write_new = |path: &Path| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    };
-    if !target.overwrite {
-        return write_new(&target.path).map_err(|error| error.to_string());
-    }
-    let file_name = target
-        .path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = target
-        .path
-        .with_file_name(format!(".{file_name}.fsnow-tmp-{}", std::process::id()));
-    write_new(&temp).map_err(|error| error.to_string())?;
-    std::fs::rename(&temp, &target.path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        error.to_string()
-    })
+    let mut artifact = open_artifact(target)?;
+    franken_snowflake_export::ExportByteSink::write_chunk(&mut artifact, bytes)
+        .map_err(|error| error.to_string())?;
+    artifact.commit()
 }
 
-/// A streaming export file (reality-check bead E5) with the same rules as
-/// [`write_artifact`]: without `--overwrite` the target is reserved with
-/// create-new before anything runs; rows go to a temporary file beside it,
-/// which replaces the target only on [`ArtifactFile::commit`]. An export that
-/// fails or is dropped removes its temporary file (and the empty reservation),
-/// so a failed run never leaves a partial target.
+/// A streaming export file (reality-check bead E5). Each attempt writes to a
+/// private temporary file beside the destination. Only [`ArtifactFile::commit`]
+/// publishes completed bytes; dropping an attempt removes only its own temp.
+///
+/// Without `--overwrite`, publication uses a hard link that atomically refuses
+/// an existing destination, including one created while the export was running.
+/// The destination filesystem must support hard links. With `--overwrite`,
+/// concurrent exports publish complete files with the last successful rename
+/// winning. No attempt reserves or removes the destination during rollback.
 pub struct ArtifactFile {
-    temp: PathBuf,
-    target: PathBuf,
-    reserved: bool,
+    temp: Option<PathBuf>,
+    target: ExportTarget,
     file: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn create_temp_file(target: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    // A process-wide sequence separates overlapping attempts. create_new also
+    // prevents ownership of a stale file after PID reuse; retry such collisions.
+    // Keep the temp name short so a valid long destination name still works.
+    for _ in 0..128 {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = target.with_file_name(format!(".fsnow-tmp-{}-{id}", std::process::id()));
+        if temp == target {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot create a temporary export file beside `{}`: {error}",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot create a unique temporary export file beside `{}` after 128 attempts",
+        target.display()
+    ))
 }
 
 /// Open a streaming export for `target`.
 ///
 /// # Errors
-/// The target exists without `--overwrite`, or a file cannot be created.
+/// The target exists without `--overwrite`, is unsafe, or a temp cannot be created.
 pub fn open_artifact(target: &ExportTarget) -> Result<ArtifactFile, String> {
-    let reserved = if target.overwrite {
-        false
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target.path)
-            .map_err(|error| error.to_string())?;
-        true
-    };
-    let file_name = target
-        .path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = target
-        .path
-        .with_file_name(format!(".{file_name}.fsnow-tmp-{}", std::process::id()));
-    let mut artifact = ArtifactFile {
-        temp,
-        target: target.path.clone(),
-        reserved,
-        file: None,
-    };
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&artifact.temp)
-        .map_err(|error| error.to_string())?;
-    artifact.file = Some(std::io::BufWriter::new(file));
-    Ok(artifact)
+    validate_target(target)?;
+    let (temp, file) = create_temp_file(&target.path)?;
+    // Construct the cleanup owner only after create_new succeeds. A failed
+    // attempt must never remove a temp belonging to another writer.
+    Ok(ArtifactFile {
+        temp: Some(temp),
+        target: target.clone(),
+        file: Some(std::io::BufWriter::new(file)),
+    })
 }
 
 impl ArtifactFile {
-    /// Flush, sync and move the temporary file onto the target.
+    /// Flush, sync and atomically publish the completed temporary file.
     ///
     /// # Errors
-    /// A flush, sync or rename failure (the temporary file is then removed).
+    /// A flush, sync, destination validation or publication failure. Only this
+    /// attempt's temp is removed on failure; an existing destination is retained.
     pub fn commit(mut self) -> Result<(), String> {
         let Some(writer) = self.file.take() else {
             return Err("the export file was already closed".to_owned());
@@ -224,21 +245,36 @@ impl ArtifactFile {
             .map_err(|error| error.error().to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
-        std::fs::rename(&self.temp, &self.target).map_err(|error| error.to_string())?;
-        self.reserved = false;
+        validate_target(&self.target)?;
+        let Some(temp) = self.temp.as_ref() else {
+            return Err("the export temporary file was already published".to_owned());
+        };
+        if self.target.overwrite {
+            std::fs::rename(temp, &self.target.path).map_err(|error| error.to_string())?;
+            self.temp = None;
+        } else {
+            // Unlike rename, hard_link cannot replace a destination created
+            // after validation. Both paths are on the same filesystem. Never
+            // fall back to a copy that could expose a partial or overwritten file.
+            std::fs::hard_link(temp, &self.target.path).map_err(|error| {
+                format!(
+                    "cannot publish export `{}` without overwriting it (the destination filesystem must support hard links): {error}",
+                    self.target.path.display()
+                )
+            })?;
+            // Drop removes our remaining temp link; the published link survives.
+        }
         Ok(())
     }
 }
 
 impl Drop for ArtifactFile {
-    /// An uncommitted export leaves nothing behind: its own temporary file and
-    /// the empty reservation it created are removed; nothing else is touched.
+    /// Close the writer before unlinking for Windows, then remove only the temp
+    /// this attempt successfully created. The destination is never a rollback target.
     fn drop(&mut self) {
-        if self.file.take().is_some() || self.temp.exists() {
-            let _ = std::fs::remove_file(&self.temp);
-        }
-        if self.reserved {
-            let _ = std::fs::remove_file(&self.target);
+        drop(self.file.take());
+        if let Some(temp) = self.temp.take() {
+            let _ = std::fs::remove_file(temp);
         }
     }
 }
@@ -299,6 +335,293 @@ mod tests {
         assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, b"a\n");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    fn assert_no_temps(dir: &Path) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir).map_err(|error| error.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            assert!(
+                !entry.file_name().to_string_lossy().contains("fsnow-tmp"),
+                "an export left a temporary file: {}",
+                entry.path().display()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_overwrite_attempts_cannot_remove_each_others_temp() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("overlap-abort");
+        let path = dir.join("result.csv");
+        std::fs::write(&path, b"old\n").map_err(|error| error.to_string())?;
+        let target = resolve_out(&path.to_string_lossy(), None, true)?;
+        let mut first = open_artifact(&target)?;
+        first
+            .write_chunk(b"first\n")
+            .map_err(|error| error.to_string())?;
+        let mut abandoned = open_artifact(&target)?;
+        abandoned
+            .write_chunk(b"abandoned\n")
+            .map_err(|error| error.to_string())?;
+        drop(abandoned);
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"old\n"
+        );
+        first.commit()?;
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"first\n"
+        );
+        assert_no_temps(&dir)
+    }
+
+    #[test]
+    fn overlapping_overwrites_publish_in_commit_order() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("overlap-commit");
+        let path = dir.join("result.csv");
+        let target = resolve_out(&path.to_string_lossy(), None, true)?;
+        let mut first = open_artifact(&target)?;
+        let mut second = open_artifact(&target)?;
+        first
+            .write_chunk(b"first\n")
+            .map_err(|error| error.to_string())?;
+        second
+            .write_chunk(b"second\n")
+            .map_err(|error| error.to_string())?;
+        second.commit()?;
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"second\n"
+        );
+        first.commit()?;
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"first\n"
+        );
+        assert_no_temps(&dir)
+    }
+
+    #[test]
+    fn abandoning_a_new_export_preserves_another_completed_export() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("abandoned-reservation");
+        let path = dir.join("result.csv");
+        let new_target = resolve_out(&path.to_string_lossy(), None, false)?;
+        let mut abandoned = open_artifact(&new_target)?;
+        abandoned
+            .write_chunk(b"partial\n")
+            .map_err(|error| error.to_string())?;
+        assert!(
+            !path.exists(),
+            "uncommitted rows must not create a destination"
+        );
+
+        let replacement = resolve_out(&path.to_string_lossy(), None, true)?;
+        write_artifact(&replacement, b"completed\n")?;
+        drop(abandoned);
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"completed\n"
+        );
+        assert_no_temps(&dir)
+    }
+
+    #[test]
+    fn competing_new_exports_publish_exactly_one_complete_file() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("concurrent-new");
+        let path = dir.join("result.csv");
+        let target = resolve_out(&path.to_string_lossy(), None, false)?;
+        let mut first = open_artifact(&target)?;
+        let mut second = open_artifact(&target)?;
+        let first_bytes = vec![b'a'; 32_769];
+        let second_bytes = vec![b'b'; 65_537];
+        first
+            .write_chunk(&first_bytes)
+            .map_err(|error| error.to_string())?;
+        second
+            .write_chunk(&second_bytes)
+            .map_err(|error| error.to_string())?;
+        assert!(!path.exists());
+
+        let barrier = std::sync::Barrier::new(2);
+        let start = &barrier;
+        let (first_result, second_result) = std::thread::scope(|scope| {
+            let first_thread = scope.spawn(move || {
+                start.wait();
+                first.commit()
+            });
+            let second_thread = scope.spawn(move || {
+                start.wait();
+                second.commit()
+            });
+            (first_thread.join(), second_thread.join())
+        });
+        let first_result = first_result.map_err(|_| "first export thread panicked".to_owned())?;
+        let second_result =
+            second_result.map_err(|_| "second export thread panicked".to_owned())?;
+        assert_ne!(
+            first_result.is_ok(),
+            second_result.is_ok(),
+            "exactly one concurrent export must publish"
+        );
+        let expected = if first_result.is_ok() {
+            first_bytes
+        } else {
+            second_bytes
+        };
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            expected
+        );
+        assert_no_temps(&dir)
+    }
+
+    #[test]
+    fn new_export_preserves_a_destination_created_during_streaming() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("late-destination");
+        let path = dir.join("result.csv");
+        let target = resolve_out(&path.to_string_lossy(), None, false)?;
+        let mut artifact = open_artifact(&target)?;
+        artifact
+            .write_chunk(b"our rows\n")
+            .map_err(|error| error.to_string())?;
+        std::fs::write(&path, b"another writer\n").map_err(|error| error.to_string())?;
+        assert!(artifact.commit().is_err());
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"another writer\n"
+        );
+        assert_no_temps(&dir)
+    }
+
+    #[test]
+    fn existing_temp_files_are_never_owned_by_a_new_attempt() -> Result<(), String> {
+        let dir = scratch("stale-temp");
+        let path = dir.join("result.csv");
+        // A stale temp from an earlier attempt used to collide with every
+        // subsequent export in this process and could be deleted on open failure.
+        let stale = dir.join(format!(".result.csv.fsnow-tmp-{}", std::process::id()));
+        std::fs::write(&stale, b"owned by another attempt").map_err(|error| error.to_string())?;
+        let target = resolve_out(&path.to_string_lossy(), None, true)?;
+        write_artifact(&target, b"complete\n")?;
+        assert_eq!(
+            std::fs::read(&stale).map_err(|error| error.to_string())?,
+            b"owned by another attempt"
+        );
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"complete\n"
+        );
+        let files = std::fs::read_dir(&dir)
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            files.len(),
+            2,
+            "only the artifact and pre-existing temp remain"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_export_destinations_are_reserved_and_preserved() -> Result<(), String> {
+        let dir = scratch("reserved-temp-destination");
+        for name in [".fsnow-tmp-lowercase", ".FSNOW-TMP-UPPERCASE"] {
+            let path = dir.join(name);
+            for overwrite in [false, true] {
+                assert!(
+                    resolve_out(&path.to_string_lossy(), None, overwrite)
+                        .is_err_and(|error| error.contains("reserved"))
+                );
+                let direct = ExportTarget {
+                    path: path.clone(),
+                    overwrite,
+                };
+                assert!(open_artifact(&direct).is_err());
+                assert!(write_artifact(&direct, b"must not publish").is_err());
+            }
+            assert!(!path.exists());
+
+            std::fs::write(&path, b"another attempt's private temp")
+                .map_err(|error| error.to_string())?;
+            let direct = ExportTarget {
+                path: path.clone(),
+                overwrite: true,
+            };
+            assert!(open_artifact(&direct).is_err());
+            assert!(write_artifact(&direct, b"must not replace").is_err());
+            assert_eq!(
+                std::fs::read(&path).map_err(|error| error.to_string())?,
+                b"another attempt's private temp"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_introduced_after_validation_are_refused() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("late-symlink");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").map_err(|error| error.to_string())?;
+
+        let early = dir.join("before-open.csv");
+        let target = resolve_out(&early.to_string_lossy(), None, true)?;
+        std::os::unix::fs::symlink(&victim, &early).map_err(|error| error.to_string())?;
+        assert!(open_artifact(&target).is_err());
+        assert!(write_artifact(&target, b"must not publish").is_err());
+
+        let late = dir.join("before-commit.csv");
+        let target = resolve_out(&late.to_string_lossy(), None, true)?;
+        let mut artifact = open_artifact(&target)?;
+        artifact
+            .write_chunk(b"must not publish")
+            .map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(&victim, &late).map_err(|error| error.to_string())?;
+        assert!(
+            artifact
+                .commit()
+                .is_err_and(|error| error.contains("symlink"))
+        );
+        assert!(
+            std::fs::symlink_metadata(&late)
+                .map_err(|error| error.to_string())?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(&victim).map_err(|error| error.to_string())?,
+            b"keep"
+        );
+        assert_no_temps(&dir)
+    }
+
+    #[test]
+    fn a_directory_created_before_commit_is_preserved() -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("late-directory");
+        let path = dir.join("result.csv");
+        let target = resolve_out(&path.to_string_lossy(), None, true)?;
+        let mut artifact = open_artifact(&target)?;
+        artifact
+            .write_chunk(b"our rows\n")
+            .map_err(|error| error.to_string())?;
+        std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+        std::fs::write(path.join("keep"), b"keep").map_err(|error| error.to_string())?;
+        assert!(artifact.commit().is_err());
+        assert_eq!(
+            std::fs::read(path.join("keep")).map_err(|error| error.to_string())?,
+            b"keep"
+        );
+        assert_no_temps(&dir)
     }
 
     fn scratch(label: &str) -> PathBuf {

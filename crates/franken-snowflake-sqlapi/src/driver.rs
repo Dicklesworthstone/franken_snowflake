@@ -1325,12 +1325,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 };
                 notify(&mut observer, DriverEvent::Polled { polls: stats.polls });
-                notify_inline_partition(
-                    &mut observer,
-                    &progress,
-                    &machine,
-                    response.body.len(),
-                );
+                notify_inline_partition(&mut observer, &progress, &machine, response.body.len());
             }
             Progress::FetchPartition { handle, partition } => {
                 if cx.checkpoint().is_err() {
@@ -3609,14 +3604,14 @@ mod tests {
                             RESP_202.to_vec(),
                         ));
                         // The running poll must not report any inline rows.
-                        transport.polls.borrow_mut().push(Scripted::Ok(
-                            StatusClass::Running,
-                            RESP_202.to_vec(),
-                        ));
-                        transport.polls.borrow_mut().push(Scripted::Ok(
-                            StatusClass::Completed,
-                            body,
-                        ));
+                        transport
+                            .polls
+                            .borrow_mut()
+                            .push(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                        transport
+                            .polls
+                            .borrow_mut()
+                            .push(Scripted::Ok(StatusClass::Completed, body));
                         transport
                     } else {
                         FakeTransport::new(Scripted::Ok(StatusClass::Completed, body))
@@ -3710,8 +3705,14 @@ mod tests {
                         .collect();
                     assert_eq!(received.first(), Some(&(0, 2)));
                     assert_eq!(received.len(), expected_partitions);
-                    assert_eq!(received.iter().map(|(_, rows)| rows).sum::<u64>(), expected_rows);
-                    assert!(expected_rows < 5, "do not count the server's unfetched rows");
+                    assert_eq!(
+                        received.iter().map(|(_, rows)| rows).sum::<u64>(),
+                        expected_rows
+                    );
+                    assert!(
+                        expected_rows < 5,
+                        "do not count the server's unfetched rows"
+                    );
                     assert_eq!(
                         observer.0.last(),
                         Some(&DriverEvent::Completed {
@@ -3741,14 +3742,12 @@ mod tests {
                 body["data"] = serde_json::json!([["p0"]]);
                 let body = serde_json::to_vec(&body).unwrap_or_default();
                 let transport = if polled {
-                    let transport = FakeTransport::new(Scripted::Ok(
-                        StatusClass::Running,
-                        RESP_202.to_vec(),
-                    ));
-                    transport.polls.borrow_mut().push(Scripted::Ok(
-                        StatusClass::Completed,
-                        body,
-                    ));
+                    let transport =
+                        FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                    transport
+                        .polls
+                        .borrow_mut()
+                        .push(Scripted::Ok(StatusClass::Completed, body));
                     transport
                 } else {
                     FakeTransport::new(Scripted::Ok(StatusClass::Completed, body))
@@ -4388,9 +4387,9 @@ mod tests {
         }
     }
 
-
     #[test]
-    fn dropping_an_unanswered_read_submit_recovers_the_exact_request() -> Result<(), serde_json::Error> {
+    fn dropping_an_unanswered_read_submit_recovers_the_exact_request()
+    -> Result<(), serde_json::Error> {
         for asynchronous in [false, true] {
             let transport =
                 FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
@@ -4477,8 +4476,7 @@ mod tests {
 
     #[test]
     fn a_submit_never_polled_or_already_cancelled_never_schedules_recovery() {
-        let transport =
-            FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+        let transport = FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
         let cx = Cx::for_testing();
         drop(run_statement_with_stats(
             &cx,
@@ -4506,7 +4504,8 @@ mod tests {
     }
 
     #[test]
-    fn dropped_submit_recovery_cancels_only_a_valid_running_handle() -> Result<(), serde_json::Error> {
+    fn dropped_submit_recovery_cancels_only_a_valid_running_handle() -> Result<(), serde_json::Error>
+    {
         let body = serde_json::to_vec(&SubmitStatementRequest::new("select 1"))?;
         for (answer, should_cancel) in [
             (Scripted::Ok(StatusClass::Running, RESP_202.to_vec()), true),
@@ -4986,11 +4985,13 @@ mod tests {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::for_testing();
             let request_id = RequestId::new("01960f9c-7f7c-7d22-8f62-75d6d6e61001");
-            let sql =
-                "INSERT INTO analytics.public.events VALUES ('ghp_original000000000000000000000000000000')";
-            let changed =
-                "INSERT INTO analytics.public.events VALUES ('ghp_modified000000000000000000000000000000')";
-            assert_eq!(redact(sql), redact(changed), "the previews deliberately collide");
+            let sql = "INSERT INTO analytics.public.events VALUES ('ghp_original000000000000000000000000000000')";
+            let changed = "INSERT INTO analytics.public.events VALUES ('ghp_modified000000000000000000000000000000')";
+            assert_eq!(
+                redact(sql),
+                redact(changed),
+                "the previews deliberately collide"
+            );
             let token = ConfirmationToken::for_request(&request_id, WriteStatementKind::Insert);
             let mut intent = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, sql);
             intent.dry_run = true;

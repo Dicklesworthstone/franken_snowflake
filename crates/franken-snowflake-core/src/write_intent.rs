@@ -942,7 +942,6 @@ mod tests {
         request
     }
 
-
     fn exact_write_request(sql: &str) -> (WriteIntentRequest, WriteIntentPolicy) {
         let kind = classify_write_statement(sql);
         let mut request = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, sql);

@@ -952,8 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn scans_of_the_same_objects_under_two_profiles_keep_both_manifests()
-    -> Result<(), String> {
+    fn scans_of_the_same_objects_under_two_profiles_keep_both_manifests() -> Result<(), String> {
         let mut development = fixture_input();
         development.profile_id = "development".to_owned();
         development.snapshot_id = "snap-development".to_owned();
@@ -989,7 +988,10 @@ mod tests {
             }
         }
         assert_eq!(
-            cache.dataset_ids().map_err(|error| error.to_string())?.len(),
+            cache
+                .dataset_ids()
+                .map_err(|error| error.to_string())?
+                .len(),
             4
         );
 
@@ -998,11 +1000,14 @@ mod tests {
         development.snapshot_id = "snap-development-rescan".to_owned();
         let rescanned = build_snapshot_from_information_schema(&development, &tables);
         assert_eq!(
-            dev_snapshot.datasets.iter().map(|d| &d.id).collect::<Vec<_>>(),
+            dev_snapshot
+                .datasets
+                .iter()
+                .map(|d| &d.id)
+                .collect::<Vec<_>>(),
             rescanned.datasets.iter().map(|d| &d.id).collect::<Vec<_>>()
         );
-        persist_snapshot(&cache, &development, &rescanned, 3)
-            .map_err(|error| error.to_string())?;
+        persist_snapshot(&cache, &development, &rescanned, 3).map_err(|error| error.to_string())?;
         for manifest in &prod_snapshot.datasets {
             let stored = cache
                 .dataset_manifest(&manifest.id)
