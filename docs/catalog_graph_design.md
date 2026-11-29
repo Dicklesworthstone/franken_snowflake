@@ -117,6 +117,7 @@ Typed refusals are part of the planner contract:
 |---|---|
 | `FSNOW_DATASET_UNKNOWN` | Dataset ID is not known. |
 | `FSNOW_COLUMN_UNKNOWN` | Projection or filter column is absent from the column catalog. |
+| `FSNOW_COLUMN_AMBIGUOUS` | A non-exact column name matches multiple catalog columns; use an exact name from `did_you_mean`. |
 | `FSNOW_OPERATOR_UNKNOWN` | Predicate operator is absent from the operator catalog. |
 | `FSNOW_FILTER_OPERATOR_DTYPE` | Operator does not accept the column dtype class. |
 | `FSNOW_FILTER_ARITY` | Operator value count does not match arity. |
@@ -130,6 +131,13 @@ Refusals include safe next commands and `did_you_mean` where applicable.
 Predicate JSON rejects unknown keys and objects that mix leaf fields with
 compound fields. A supplied filter must contain a predicate; empty objects and
 empty logical expressions are refused instead of becoming an unfiltered query.
+
+Column resolution always prefers an exact catalog name. Case and separator
+normalization is accepted only when it identifies one column, so `ACCOUNT_ID`
+and `ACCOUNTID`, or quoted names that differ only by case, remain distinct in
+projections, predicates, and axis filters. Ambiguous shorthand is refused with
+exact candidate names. Catalog drift compares exact discovered names and reports
+renames as a removal and an addition; fuzzy input matching cannot hide a drop.
 
 ## Lineage Graph Model
 

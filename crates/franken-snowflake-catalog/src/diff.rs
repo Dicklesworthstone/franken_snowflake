@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
     CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetManifest, DtypeClass, RightsClass,
-    same_identifier,
 };
 
 /// Contract version for catalog diff JSON outputs.
@@ -244,7 +243,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             for t_col in &target_cols {
                 if !base_cols
                     .iter()
-                    .any(|b_col| same_identifier(&b_col.column, &t_col.column))
+                    .any(|b_col| b_col.column == t_col.column)
                 {
                     cols_added.push((*t_col).clone());
                 }
@@ -254,7 +253,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             for b_col in &base_cols {
                 if !target_cols
                     .iter()
-                    .any(|t_col| same_identifier(&t_col.column, &b_col.column))
+                    .any(|t_col| t_col.column == b_col.column)
                 {
                     cols_removed.push((*b_col).clone());
                 }
@@ -264,7 +263,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             for b_col in &base_cols {
                 if let Some(t_col) = target_cols
                     .iter()
-                    .find(|t| same_identifier(&t.column, &b_col.column))
+                    .find(|t| t.column == b_col.column)
                 {
                     let mut is_breaking = false;
                     let dtype_class = if b_col.dtype_class != t_col.dtype_class {
@@ -635,6 +634,101 @@ mod tests {
                 new: false
             })
         );
+    }
+
+    #[test]
+    fn colliding_names_do_not_hide_added_or_removed_columns() {
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        for name in ["ACCOUNT_ID", "ACCOUNTID", "VALUE", "Value"] {
+            base.columns.push(dummy_column(
+                "orders",
+                name,
+                "TEXT",
+                DtypeClass::String,
+                true,
+            ));
+        }
+        let mut target = base.clone();
+        target.provenance = dummy_provenance("target");
+        target
+            .columns
+            .retain(|column| ["ACCOUNT_ID", "VALUE"].contains(&column.column.as_str()));
+
+        let removed = diff_snapshots(&base, &target);
+        assert_eq!(removed.summary.columns_removed, 2);
+        assert_eq!(removed.summary.columns_added, 0);
+        assert_eq!(removed.summary.columns_modified, 0);
+        assert!(removed.is_breaking());
+        assert_eq!(
+            removed.datasets_modified[0]
+                .columns_removed
+                .iter()
+                .map(|column| column.column.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ACCOUNTID", "Value"]
+        );
+
+        let added = diff_snapshots(&target, &base);
+        assert_eq!(added.summary.columns_added, 2);
+        assert_eq!(added.summary.columns_removed, 0);
+        assert_eq!(added.summary.columns_modified, 0);
+        assert!(!added.is_breaking());
+    }
+
+    #[test]
+    fn column_modifications_match_exact_identity_among_colliding_names() {
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        for name in ["ACCOUNT_ID", "ACCOUNTID"] {
+            base.columns.push(dummy_column(
+                "orders",
+                name,
+                "NUMBER",
+                DtypeClass::Number,
+                true,
+            ));
+        }
+        let mut target = base.clone();
+        target.provenance = dummy_provenance("target");
+        target.columns[1].snowflake_type = "TEXT".to_owned();
+        target.columns[1].dtype_class = DtypeClass::String;
+
+        let diff = diff_snapshots(&base, &target);
+        assert_eq!(diff.summary.columns_modified, 1);
+        assert_eq!(diff.summary.columns_added, 0);
+        assert_eq!(diff.summary.columns_removed, 0);
+        assert!(diff.is_breaking());
+        assert_eq!(diff.datasets_modified[0].columns_modified[0].column, "ACCOUNTID");
+        assert_eq!(
+            diff.datasets_modified[0].columns_modified[0].dtype_class,
+            Some(ValueChange {
+                old: DtypeClass::Number,
+                new: DtypeClass::String,
+            })
+        );
+    }
+
+    #[test]
+    fn a_case_or_separator_rename_is_a_breaking_column_replacement() {
+        for (old_name, new_name) in [("ACCOUNT_ID", "ACCOUNTID"), ("VALUE", "Value")] {
+            let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+            base.datasets.push(dummy_dataset("orders", None));
+            base.columns.push(dummy_column(
+                "orders",
+                old_name,
+                "TEXT",
+                DtypeClass::String,
+                true,
+            ));
+            let mut target = base.clone();
+            target.columns[0].column = new_name.to_owned();
+            let diff = diff_snapshots(&base, &target);
+            assert_eq!(diff.summary.columns_removed, 1);
+            assert_eq!(diff.summary.columns_added, 1);
+            assert_eq!(diff.summary.columns_modified, 0);
+            assert!(diff.is_breaking());
+        }
     }
 
     #[test]

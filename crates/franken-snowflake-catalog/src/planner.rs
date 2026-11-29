@@ -10,13 +10,11 @@ use franken_snowflake_core::guardrails::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::{
-    ColumnCatalogEntry, DatasetManifest, DtypeClass, FieldRole, normalize_identifier,
-};
+use crate::model::{ColumnCatalogEntry, DatasetManifest, DtypeClass, FieldRole};
 use crate::operator::OperatorCatalogEntry;
 use crate::predicate::{
     CompoundPredicate, LeafPredicate, PredicateAst, PredicateRefusal, PredicateRefusalCode,
-    validate_predicate,
+    resolve_column, validate_predicate,
 };
 
 const PLANNER_LOG_SCHEMA_VERSION: u16 = 1;
@@ -620,11 +618,12 @@ fn resolve_projection<'a>(
     if request.select.is_empty() {
         let mut projection = Vec::new();
         for field in &manifest.fields {
-            if let Some(column) = find_column_in_refs(&field.column, columns) {
-                projection.push(column);
+            match find_column_in_refs(&field.column, columns) {
+                Ok(column) => projection.push(column),
+                Err(refusal) => refusals.push(refusal),
             }
         }
-        if projection.is_empty() {
+        if manifest.fields.is_empty() {
             projection.extend(columns.iter().copied());
         }
         return projection;
@@ -632,20 +631,9 @@ fn resolve_projection<'a>(
 
     let mut projection = Vec::new();
     for requested in &request.select {
-        if let Some(column) = find_column_in_refs(requested, columns) {
-            projection.push(column);
-        } else {
-            refusals.push(PlanRefusal {
-                code: "FSNOW_COLUMN_UNKNOWN".to_owned(),
-                message: format!("unknown projection column {requested:?}"),
-                did_you_mean: crate::predicate::did_you_mean_columns(
-                    requested,
-                    &columns
-                        .iter()
-                        .map(|column| (*column).clone())
-                        .collect::<Vec<_>>(),
-                ),
-            });
+        match find_column_in_refs(requested, columns) {
+            Ok(column) => projection.push(column),
+            Err(refusal) => refusals.push(refusal),
         }
     }
     projection
@@ -702,15 +690,9 @@ fn validate_axis(
         });
         return;
     };
-    if find_column_in_refs(&field.column, columns).is_none() {
-        refusals.push(PlanRefusal {
-            code: "FSNOW_COLUMN_UNKNOWN".to_owned(),
-            message: format!(
-                "{role_name} field {:?} is absent from column catalog",
-                field.column
-            ),
-            did_you_mean: Vec::new(),
-        });
+    if let Err(mut refusal) = find_column_in_refs(&field.column, columns) {
+        refusal.message = format!("{role_name} field: {}", refusal.message);
+        refusals.push(refusal);
     }
 }
 
@@ -763,7 +745,7 @@ fn axis_column<'a>(
 ) -> Option<&'a ColumnCatalogEntry> {
     manifest
         .field_by_role(role)
-        .and_then(|field| find_column_in_refs(&field.column, columns))
+        .and_then(|field| find_column_in_refs(&field.column, columns).ok())
 }
 
 fn compile_predicate(
@@ -869,19 +851,7 @@ fn compile_leaf(
     bindings: &mut BTreeMap<String, TypedBinding>,
     next_binding: &mut usize,
 ) -> Result<CompiledPredicate, PlanRefusal> {
-    let Some(column) = find_column_in_refs(&leaf.column, columns) else {
-        return Err(PlanRefusal {
-            code: "FSNOW_COLUMN_UNKNOWN".to_owned(),
-            message: format!("unknown predicate column {:?}", leaf.column),
-            did_you_mean: crate::predicate::did_you_mean_columns(
-                &leaf.column,
-                &columns
-                    .iter()
-                    .map(|column| (*column).clone())
-                    .collect::<Vec<_>>(),
-            ),
-        });
-    };
+    let column = find_column_in_refs(&leaf.column, columns)?;
     let identifier = quote_identifier(&column.column);
     let values = value_strings(&leaf.value);
     let mut bind = |value: String| push_binding(bindings, next_binding, column.dtype_class, value);
@@ -966,12 +936,8 @@ fn escape_snowflake_literal(value: &str) -> String {
 fn find_column_in_refs<'a>(
     column: &str,
     columns: &[&'a ColumnCatalogEntry],
-) -> Option<&'a ColumnCatalogEntry> {
-    let normalized = normalize_identifier(column);
-    columns
-        .iter()
-        .copied()
-        .find(|candidate| normalize_identifier(&candidate.column) == normalized)
+) -> Result<&'a ColumnCatalogEntry, PlanRefusal> {
+    resolve_column(column, columns.iter().copied()).map_err(PlanRefusal::from)
 }
 
 fn push_binding(
@@ -1273,6 +1239,7 @@ impl From<PredicateRefusal> for PlanRefusal {
     fn from(value: PredicateRefusal) -> Self {
         let code = match value.code {
             PredicateRefusalCode::ColumnUnknown => "FSNOW_COLUMN_UNKNOWN",
+            PredicateRefusalCode::ColumnAmbiguous => "FSNOW_COLUMN_AMBIGUOUS",
             PredicateRefusalCode::OperatorUnknown => "FSNOW_OPERATOR_UNKNOWN",
             PredicateRefusalCode::FilterOperatorDtype => "FSNOW_FILTER_OPERATOR_DTYPE",
             PredicateRefusalCode::FilterArity => "FSNOW_FILTER_ARITY",
@@ -1494,6 +1461,219 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn exact_column_names_control_projection_predicates_and_axes() -> Result<(), String> {
+        let (manifest, columns) = colliding_column_fixture();
+        let mut request = base_dataset_request(Some(100));
+        request.select = ["ACCOUNTID", "EVENTDATE", "Value", "VALUE"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        request.entity = Some("123".to_owned());
+        request.from = Some("2024-01-01".to_owned());
+        request.to = Some("2024-12-31".to_owned());
+        request.filter = Some(
+            serde_json::from_str(
+                r#"{"and":[{"column":"Value","op":"contains","value":"active"},{"column":"VALUE","op":"gt","value":7},{"column":"ACCOUNT_ID","op":"eq","value":9}]}"#,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+
+        for reversed in [false, true] {
+            let mut columns = columns.clone();
+            if reversed {
+                columns.reverse();
+                for (ordinal, column) in (1_u32..).zip(&mut columns) {
+                    column.ordinal = ordinal;
+                }
+            }
+            let plan = plan_dataset_query(
+                &manifest,
+                &columns,
+                &built_in_operator_catalog(),
+                &request,
+            )
+            .map_err(|refusals| format!("exact names were refused: {refusals:?}"))?;
+            assert_eq!(
+                plan.sql,
+                "SELECT \"ACCOUNTID\", \"EVENTDATE\", \"Value\", \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" WHERE \"ACCOUNTID\" = ? AND \"EVENTDATE\" >= ? AND \"EVENTDATE\" <= ? AND (POSITION(? IN \"Value\") > 0 AND \"VALUE\" > ? AND \"ACCOUNT_ID\" = ?) LIMIT ?"
+            );
+            for (position, binding_type, value) in [
+                ("1", "TEXT", "123"),
+                ("2", "TEXT", "2024-01-01"),
+                ("3", "TEXT", "2024-12-31"),
+                ("4", "TEXT", "active"),
+                ("5", "FIXED", "7"),
+                ("6", "FIXED", "9"),
+                ("7", "FIXED", "100"),
+            ] {
+                assert_eq!(
+                    plan.bindings
+                        .get(position)
+                        .map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
+                    Some((binding_type, value))
+                );
+            }
+            assert_eq!(plan.pushdown.axis_filters, 3);
+            assert_eq!(plan.pushdown.predicate_filters, 3);
+            assert!(plan.pushdown.all_predicates_pushed_down);
+
+            let mut default_projection = request.clone();
+            default_projection.select.clear();
+            let plan = plan_dataset_query(
+                &manifest,
+                &columns,
+                &built_in_operator_catalog(),
+                &default_projection,
+            )
+            .map_err(|refusals| format!("default projection was refused: {refusals:?}"))?;
+            assert!(plan.sql.starts_with(
+                "SELECT \"ACCOUNT_ID\", \"ACCOUNTID\", \"EVENT_DATE\", \"EVENTDATE\", \"VALUE\", \"Value\" FROM "
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_column_names_are_refused_in_projection_predicates_and_axes() -> Result<(), String> {
+        for surface in ["projection", "predicate", "entity_key", "time_index"] {
+            let (mut manifest, columns) = colliding_column_fixture();
+            let mut request = base_dataset_request(Some(100));
+            request.select = vec!["VALUE".to_owned()];
+            let candidates = if surface == "time_index" {
+                vec!["EVENTDATE".to_owned(), "EVENT_DATE".to_owned()]
+            } else {
+                vec!["ACCOUNTID".to_owned(), "ACCOUNT_ID".to_owned()]
+            };
+            match surface {
+                "projection" => request.select = vec!["account-id".to_owned()],
+                "predicate" => {
+                    request.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+                        "account-id",
+                        "eq",
+                        json!(123),
+                    )));
+                }
+                role => {
+                    let (role, column) = if role == "entity_key" {
+                        request.entity = Some("123".to_owned());
+                        (FieldRole::EntityKey, "account id")
+                    } else {
+                        request.from = Some("2024-01-01".to_owned());
+                        (FieldRole::TimeIndex, "event date")
+                    };
+                    let field = manifest
+                        .fields
+                        .iter_mut()
+                        .find(|field| field.role == role)
+                        .ok_or_else(|| "fixture axis is missing".to_owned())?;
+                    field.column = column.to_owned();
+                }
+            }
+            let refusals = plan_dataset_query(
+                &manifest,
+                &columns,
+                &built_in_operator_catalog(),
+                &request,
+            )
+            .err()
+            .ok_or_else(|| format!("ambiguous {surface} was silently accepted"))?;
+            assert!(
+                refusals.iter().any(|refusal| {
+                    refusal.code == "FSNOW_COLUMN_AMBIGUOUS" && refusal.did_you_mean == candidates
+                }),
+                "{surface}: {refusals:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unique_normalized_names_and_alias_suggestions_remain_available() -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let mut columns = fixture_columns("events_daily");
+        columns[0].aliases.push("customer_ref".to_owned());
+        let mut request = base_dataset_request(Some(100));
+        request.select = ["event-date", "entityid", "Va_Lu_e"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        request.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+            "v a l u e",
+            "gt",
+            json!(7),
+        )));
+        let plan = plan_dataset_query(
+            &manifest,
+            &columns,
+            &built_in_operator_catalog(),
+            &request,
+        )
+        .map_err(|refusals| format!("unique shorthand was refused: {refusals:?}"))?;
+        assert_eq!(
+            plan.sql,
+            "SELECT \"EVENT_DATE\", \"ENTITY_ID\", \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" WHERE \"VALUE\" > ? LIMIT ?"
+        );
+
+        // Aliases guide a correction; they do not silently become SQL names.
+        request.select = vec!["customer_ref".to_owned()];
+        let refusals = plan_dataset_query(
+            &manifest,
+            &columns,
+            &built_in_operator_catalog(),
+            &request,
+        )
+        .err()
+        .ok_or_else(|| "an alias was silently accepted as a column".to_owned())?;
+        assert!(refusals.iter().any(|refusal| {
+            refusal.code == "FSNOW_COLUMN_UNKNOWN"
+                && refusal.did_you_mean.contains(&"ENTITY_ID".to_owned())
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn default_projection_cannot_silently_drop_unresolved_manifest_fields() {
+        for (name, code) in [
+            ("MISSING", "FSNOW_COLUMN_UNKNOWN"),
+            ("account-id", "FSNOW_COLUMN_AMBIGUOUS"),
+        ] {
+            let (mut manifest, columns) = colliding_column_fixture();
+            manifest.fields[0].column = name.to_owned();
+            let result = plan_dataset_query(
+                &manifest,
+                &columns,
+                &built_in_operator_catalog(),
+                &base_dataset_request(Some(100)),
+            );
+            assert!(
+                matches!(result, Err(refusals) if refusals.iter().any(|refusal| refusal.code == code)),
+                "the default projection must refuse {name:?}"
+            );
+        }
+    }
+
+    fn colliding_column_fixture() -> (DatasetManifest, Vec<ColumnCatalogEntry>) {
+        let mut manifest = fixture_manifest("events_daily");
+        manifest.fields = vec![
+            field("ACCOUNT_ID", FieldRole::Feature, DtypeClass::Number),
+            field("ACCOUNTID", FieldRole::EntityKey, DtypeClass::String),
+            field("EVENT_DATE", FieldRole::Feature, DtypeClass::Number),
+            field("EVENTDATE", FieldRole::TimeIndex, DtypeClass::Date),
+            field("VALUE", FieldRole::Feature, DtypeClass::Number),
+            field("Value", FieldRole::Feature, DtypeClass::String),
+        ];
+        let columns = vec![
+            column("events_daily", "ACCOUNT_ID", 1, "NUMBER", DtypeClass::Number),
+            column("events_daily", "ACCOUNTID", 2, "TEXT", DtypeClass::String),
+            column("events_daily", "EVENT_DATE", 3, "NUMBER", DtypeClass::Number),
+            column("events_daily", "EVENTDATE", 4, "DATE", DtypeClass::Date),
+            column("events_daily", "VALUE", 5, "NUMBER", DtypeClass::Number),
+            column("events_daily", "Value", 6, "TEXT", DtypeClass::String),
+        ];
+        (manifest, columns)
     }
 
     #[test]

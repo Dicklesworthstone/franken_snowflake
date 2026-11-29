@@ -122,18 +122,15 @@ fn validate_leaf(
     operators: &[OperatorCatalogEntry],
     refusals: &mut Vec<PredicateRefusal>,
 ) {
-    let column = find_column(&leaf.column, columns);
+    let column = match resolve_column(&leaf.column, columns) {
+        Ok(column) => Some(column),
+        Err(mut refusal) => {
+            refusal.operator = Some(leaf.op.clone());
+            refusals.push(refusal);
+            None
+        }
+    };
     let operator = find_operator(&leaf.op, operators);
-
-    if column.is_none() {
-        refusals.push(PredicateRefusal {
-            code: PredicateRefusalCode::ColumnUnknown,
-            message: format!("unknown column {:?}", leaf.column),
-            column: Some(leaf.column.clone()),
-            operator: Some(leaf.op.clone()),
-            did_you_mean: did_you_mean_columns(&leaf.column, columns),
-        });
-    }
 
     if operator.is_none() {
         refusals.push(PredicateRefusal {
@@ -177,17 +174,80 @@ fn validate_leaf(
     }
 }
 
-/// Find a column by normalized exact identifier. Aliases are intentionally not
-/// accepted as SQL identifiers; they are suggestions only.
+/// Resolve an exact column name first, then an unambiguous normalized name.
+///
+/// Normalization is an input convenience, not Snowflake identifier equality:
+/// `ACCOUNT_ID`, `ACCOUNTID`, and quoted mixed-case names can all be distinct
+/// columns. Neither their order in the catalog nor their dtype may choose one
+/// on the caller's behalf. Aliases remain suggestions only.
+///
+/// # Errors
+/// Returns [`PredicateRefusalCode::ColumnUnknown`] when no column matches, or
+/// [`PredicateRefusalCode::ColumnAmbiguous`] with exact candidate names when
+/// more than one column matches.
+pub fn resolve_column<'a>(
+    column: &str,
+    columns: impl IntoIterator<Item = &'a ColumnCatalogEntry> + Clone,
+) -> Result<&'a ColumnCatalogEntry, PredicateRefusal> {
+    let exact = columns
+        .clone()
+        .into_iter()
+        .filter(|candidate| candidate.column == column)
+        .collect::<Vec<_>>();
+    if let [candidate] = exact.as_slice() {
+        return Ok(*candidate);
+    }
+    let matches = if exact.is_empty() {
+        let normalized = normalize_identifier(column);
+        columns
+            .clone()
+            .into_iter()
+            .filter(|candidate| {
+                !normalized.is_empty() && normalize_identifier(&candidate.column) == normalized
+            })
+            .collect::<Vec<_>>()
+    } else {
+        // Duplicate exact entries are inconsistent metadata, not a reason to
+        // pick whichever dtype or ordinal happened to arrive first.
+        exact
+    };
+    match matches.as_slice() {
+        [candidate] => Ok(*candidate),
+        [] => Err(PredicateRefusal {
+            code: PredicateRefusalCode::ColumnUnknown,
+            message: format!("unknown column {column:?}"),
+            column: Some(column.to_owned()),
+            operator: None,
+            did_you_mean: did_you_mean_column_refs(column, columns),
+        }),
+        _ => {
+            let mut candidates = matches
+                .iter()
+                .map(|candidate| candidate.column.clone())
+                .collect::<Vec<_>>();
+            candidates.sort();
+            candidates.dedup();
+            Err(PredicateRefusal {
+                code: PredicateRefusalCode::ColumnAmbiguous,
+                message: format!(
+                    "ambiguous column {column:?}; use an exact catalog column name or refresh inconsistent metadata"
+                ),
+                column: Some(column.to_owned()),
+                operator: None,
+                did_you_mean: candidates,
+            })
+        }
+    }
+}
+
+/// Find an exact or unambiguous normalized column name. Missing and ambiguous
+/// names both return `None`; use [`resolve_column`] for the typed refusal.
 #[must_use]
 pub fn find_column<'a>(
     column: &str,
     columns: &'a [ColumnCatalogEntry],
 ) -> Option<&'a ColumnCatalogEntry> {
-    let normalized = normalize_identifier(column);
-    columns
-        .iter()
-        .find(|candidate| normalize_identifier(&candidate.column) == normalized)
+    resolve_column(column, columns).ok()
 }
 
 /// Find an operator by exact ID.
@@ -232,6 +292,8 @@ pub struct PredicateRefusal {
 pub enum PredicateRefusalCode {
     /// Projection or filter column is absent from the column catalog.
     ColumnUnknown,
+    /// A column name matches multiple catalog entries.
+    ColumnAmbiguous,
     /// Predicate operator is absent from the operator catalog.
     OperatorUnknown,
     /// Operator does not accept the column dtype class.
@@ -248,6 +310,7 @@ impl PredicateRefusalCode {
     pub const fn stable_code(self) -> &'static str {
         match self {
             Self::ColumnUnknown => "FSNOW_COLUMN_UNKNOWN",
+            Self::ColumnAmbiguous => "FSNOW_COLUMN_AMBIGUOUS",
             Self::OperatorUnknown => "FSNOW_OPERATOR_UNKNOWN",
             Self::FilterOperatorDtype => "FSNOW_FILTER_OPERATOR_DTYPE",
             Self::FilterArity => "FSNOW_FILTER_ARITY",
@@ -265,6 +328,13 @@ impl Serialize for PredicateRefusalCode {
 /// Suggest exact catalog columns based on aliases and edit distance.
 #[must_use]
 pub fn did_you_mean_columns(input: &str, columns: &[ColumnCatalogEntry]) -> Vec<String> {
+    did_you_mean_column_refs(input, columns)
+}
+
+fn did_you_mean_column_refs<'a>(
+    input: &str,
+    columns: impl IntoIterator<Item = &'a ColumnCatalogEntry>,
+) -> Vec<String> {
     let needle = normalize_identifier(input);
     let mut candidates = BTreeMap::<String, usize>::new();
 
