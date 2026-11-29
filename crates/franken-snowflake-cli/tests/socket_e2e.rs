@@ -1090,6 +1090,102 @@ fn sigint_mid_submit_cancels_a_read_without_waiting_for_the_answer() {
     );
 }
 
+/// A caller can drop the driver future without cancelling its Cx, and its
+/// runtime can disappear before the unanswered submit returns. Exercise the
+/// production TLS transport directly so the detached requestId recovery must
+/// run on its own runtime, learn the handle, and cancel it.
+#[test]
+fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
+    use std::future::Future as _;
+    use franken_snowflake_http::{
+        AuthorizationDescriptor, SnowflakeAuthTokenType, SnowflakeEndpoint, SnowflakeHttpClient,
+        TlsRootPolicy, TransportConfig,
+    };
+    use franken_snowflake_sqlapi::driver::run_statement_with_stats;
+    use franken_snowflake_sqlapi::lifecycle::PollPlan;
+    use franken_snowflake_sqlapi::request::{SubmitQueryParams, SubmitStatementRequest};
+
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f1d0";
+    const REQUEST_ID: &str = "01b2c3d4-0000-4000-8000-00000000f1d0";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_submit() {
+            return if request.query("async") == Some("true") {
+                running(HANDLE)
+            } else {
+                unanswered()
+            };
+        }
+        if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
+            return scenarios::cancel();
+        }
+        not_found()
+    });
+    let h = Harness::new("dropped-submit", &cert);
+    let runtime = RuntimeBuilder::current_thread().build().expect("caller runtime");
+    runtime.block_on(async {
+        let cx = asupersync::Cx::current().expect("caller context");
+        let endpoint = SnowflakeEndpoint::parse_testkit_loopback(
+            &format!("https://127.0.0.1:{}", server.port),
+        )
+        .expect("loopback endpoint");
+        let mut config = TransportConfig::new(endpoint);
+        config.tls_roots = TlsRootPolicy::ExplicitPemBundle(h.ca_bundle.clone());
+        let client = SnowflakeHttpClient::for_runtime(config).expect("trusted TLS client");
+        let auth = AuthorizationDescriptor::bearer(
+            SnowflakeAuthTokenType::ProgrammaticAccessToken,
+            CANARY_PAT,
+            "cred_drop_test",
+        );
+        let mut submitted = Box::pin(run_statement_with_stats(
+            &cx,
+            &client,
+            auth,
+            SubmitStatementRequest::new("select system$wait(600)"),
+            SubmitQueryParams {
+                request_id: Some(REQUEST_ID.to_owned()),
+                retry: true,
+                ..SubmitQueryParams::default()
+            },
+            PollPlan::default(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let progress = std::future::poll_fn(|task| {
+                std::task::Poll::Ready(submitted.as_mut().poll(task))
+            })
+            .await;
+            assert!(progress.is_pending(), "the first POST remains unanswered");
+            if server.seen().iter().any(Seen::is_submit) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the first POST must reach the server");
+            asupersync::time::sleep(
+                asupersync::time::wall_now(),
+                Duration::from_millis(5),
+            )
+            .await;
+        }
+        assert!(!cx.is_cancel_requested(), "this is Future::drop, not Cx cancellation");
+        drop(submitted);
+    });
+    drop(runtime);
+    server.wait_for("the recovered statement's cancel", |seen| {
+        seen.iter().any(|request| {
+            request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+        })
+    });
+    let seen = server.seen();
+    let submits: Vec<&Seen> = seen.iter().filter(|request| request.is_submit()).collect();
+    assert_eq!(submits.len(), 2, "{seen:?}");
+    assert_eq!(submits[0].query("async"), None);
+    assert_eq!(submits[1].query("async"), Some("true"));
+    assert_eq!(submits[1].query("retry"), Some("true"));
+    assert_eq!(submits[0].query("requestId"), Some(REQUEST_ID));
+    assert_eq!(submits[1].query("requestId"), Some(REQUEST_ID));
+    assert_eq!(submits[0].body, submits[1].body);
+}
+
 /// Ctrl-C on Windows (reality-check bead E1, w0i.14): the binary runs in a
 /// console of its own, and a helper attaches to that console and raises a real
 /// CTRL_C_EVENT, which the C runtime delivers as SIGINT. The in-flight

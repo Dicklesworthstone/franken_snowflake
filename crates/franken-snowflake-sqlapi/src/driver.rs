@@ -93,6 +93,15 @@ pub trait StatementTransport {
     fn cancel_on_drop(&self, auth: AuthorizationDescriptor, statement_handle: StatementHandle) {
         let _ = (auth, statement_handle);
     }
+    /// Recover an unanswered read submission whose driver future was dropped.
+    /// The request keeps the original body and requestId and uses
+    /// `retry=true&async=true`; only a side-effect-free read with that retry
+    /// contract may enter this path. Implementations must bound the entire
+    /// recovery and cancellation and must not depend on the dropping runtime.
+    /// The default sends nothing.
+    fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
+        let _ = request;
+    }
 }
 
 impl<H: RawHttp> StatementTransport for SnowflakeHttpClient<H> {
@@ -152,6 +161,54 @@ impl<H: RawHttp> StatementTransport for SnowflakeHttpClient<H> {
                 .cancel_orphaned_statement(&cx, auth, statement_handle)
                 .await;
         });
+    }
+
+    fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
+        let config = self.config().clone();
+        spawn_detached_cancel(move || async move {
+            let (Some(cx), Ok(client)) = (Cx::current(), SnowflakeHttpClient::for_runtime(config))
+            else {
+                return;
+            };
+            // A caller may have configured long retries or no exchange timeout.
+            // Bound the whole lookup + cancel, including every retry/backoff.
+            let cleanup = recover_dropped_submit(&cx, &client, request);
+            let _ = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                DROPPED_SUBMIT_CLEANUP_TIMEOUT,
+                std::pin::pin!(cleanup),
+            )
+            .await;
+        });
+    }
+}
+
+const DROPPED_SUBMIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Learn the handle of an abandoned idempotent read, then cancel it if it is
+/// still running. A completed/failed response needs no cancel, and a malformed
+/// answer must not cause a request to an invented handle.
+async fn recover_dropped_submit<T: StatementTransport>(
+    cx: &Cx,
+    client: &T,
+    request: SubmitHttpRequest,
+) {
+    let auth = request.auth.clone();
+    let SnowflakeOutcome::Ok(response) = client.submit_statement(cx, request).await else {
+        return;
+    };
+    if response.status == StatusClass::Running
+        && let Ok(status) = serde_json::from_slice::<crate::response::QueryStatus>(&response.body)
+        && !status.statement_handle.as_str().is_empty()
+        && status
+            .statement_handle
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        let _ = client
+            .cancel_orphaned_statement(cx, auth, status.statement_handle)
+            .await;
     }
 }
 
@@ -799,6 +856,10 @@ impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
     fn cancel_on_drop(&self, auth: AuthorizationDescriptor, statement_handle: StatementHandle) {
         self.inner.cancel_on_drop(auth, statement_handle);
     }
+
+    fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
+        self.inner.cancel_pending_submit_on_drop(request);
+    }
 }
 
 /// Run the statement, then report each remote cancel it fired to the
@@ -877,10 +938,27 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     // https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests,
     // consulted the same day). A write keeps waiting: should the first POST
     // never have arrived, the resubmit would start it.
-    let answer_early = !params.asynchronous
-        && params.retry
-        && params.request_id.is_some()
+    let recoverable_read = submit_route(params).has_retry_contract()
         && sql_lexer::is_side_effect_free_read(&request.statement);
+    let answer_early = !params.asynchronous && recoverable_read;
+    // A cancellation mask protects cooperative cancellation, not Future::drop.
+    // Hold a separate cleanup obligation before waiting for the POST response:
+    // a disconnect can destroy this whole future before a handle is available.
+    // Snowflake's resubmit contract (consulted 2026-11-29):
+    // https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests#resubmitting-a-request-to-execute-sql-statements
+    let mut pending = PendingSubmitGuard {
+        transport: client,
+        recovery: recoverable_read.then(|| SubmitHttpRequest {
+            route: submit_route(&SubmitQueryParams {
+                asynchronous: true,
+                ..params.clone()
+            }),
+            auth: auth.clone(),
+            body: body.clone(),
+            retry_resubmit: true,
+        }),
+        armed: false,
+    };
     let mut learn_handle = false;
     let submit_response = loop {
         let route = if learn_handle {
@@ -902,6 +980,7 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         if !learn_handle && cx.checkpoint().is_err() {
             return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
         }
+        pending.arm(auth);
         // Once the POST is on the wire Snowflake may accept the statement, and
         // only its answer names the handle to cancel (a synchronous submit is
         // answered within 45 s). So a cancel that arrives meanwhile waits for
@@ -920,6 +999,9 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         } else {
             exchange.await
         };
+        // This exchange has an answer. Normal/cooperative handling now owns it;
+        // a later retry re-arms with its fresh credential before its await.
+        pending.armed = false;
         match answer {
             SnowflakeOutcome::Ok(response) if response.status == StatusClass::Unauthorized => {
                 // This response did not issue a handle. Retrying with the same
@@ -967,6 +1049,34 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
             learn_handle,
             SnowflakeOutcome::err(error.into_snowflake_error()),
         ),
+    }
+}
+
+/// Cleanup for the interval before a submitted read has a known handle.
+/// Arming occurs only after the pre-submit checkpoint; dropping an unpolled or
+/// already-cancelled driver must not start a new statement.
+struct PendingSubmitGuard<'t, T: StatementTransport> {
+    transport: &'t T,
+    recovery: Option<SubmitHttpRequest>,
+    armed: bool,
+}
+
+impl<T: StatementTransport> PendingSubmitGuard<'_, T> {
+    fn arm(&mut self, auth: &AuthorizationDescriptor) {
+        if let Some(request) = self.recovery.as_mut() {
+            request.auth.clone_from(auth);
+            self.armed = true;
+        }
+    }
+}
+
+impl<T: StatementTransport> Drop for PendingSubmitGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(request) = self.recovery.take()
+        {
+            self.transport.cancel_pending_submit_on_drop(request);
+        }
     }
 }
 
@@ -1898,6 +2008,10 @@ mod tests {
         yield_once: Cell<bool>,
         /// Every statement whose driver future was dropped mid-flight.
         dropped_cancels: RefCell<Vec<StatementHandle>>,
+        /// Recovery requests scheduled when an unanswered submit is dropped.
+        dropped_submits: RefCell<Vec<SubmitHttpRequest>>,
+        /// Leave the submit unanswered for one turn, without cancelling its Cx.
+        yield_submit_once: Cell<bool>,
         /// The query pairs of every submit, in order.
         submit_queries: RefCell<Vec<Vec<(&'static str, String)>>>,
         /// When set, the caller's cancel lands while a synchronous submit is
@@ -1924,6 +2038,8 @@ mod tests {
                 partition_events: RefCell::new(Vec::new()),
                 yield_once: Cell::new(false),
                 dropped_cancels: RefCell::new(Vec::new()),
+                dropped_submits: RefCell::new(Vec::new()),
+                yield_submit_once: Cell::new(false),
                 submit_queries: RefCell::new(Vec::new()),
                 cancel_mid_sync_submit: Cell::new(false),
                 sync_submit_answered: Cell::new(false),
@@ -1967,6 +2083,9 @@ mod tests {
             };
             let asynchronous = query.iter().any(|(key, _)| *key == "async");
             self.submit_queries.borrow_mut().push(query);
+            if self.yield_submit_once.get() {
+                YieldOnce { yielded: false }.await;
+            }
             if self.cancel_mid_sync_submit.get() && !asynchronous {
                 let mut interrupted = false;
                 std::future::poll_fn(|task| {
@@ -2104,6 +2223,10 @@ mod tests {
             statement_handle: StatementHandle,
         ) {
             self.dropped_cancels.borrow_mut().push(statement_handle);
+        }
+
+        fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
+            self.dropped_submits.borrow_mut().push(request);
         }
     }
 
@@ -4265,6 +4388,193 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn dropping_an_unanswered_read_submit_recovers_the_exact_request() -> Result<(), serde_json::Error> {
+        for asynchronous in [false, true] {
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            transport.yield_submit_once.set(true);
+            let cx = Cx::for_testing();
+            let request = SubmitStatementRequest::new("select 42");
+            let body = serde_json::to_vec(&request)?;
+            let params = SubmitQueryParams {
+                asynchronous,
+                nullable: Some(true),
+                ..idempotent_params()
+            };
+            {
+                let running = std::pin::pin!(run_statement_with_stats(
+                    &cx,
+                    &transport,
+                    fake_auth(),
+                    request,
+                    params.clone(),
+                    PollPlan::default(),
+                ));
+                assert!(poll_once(running).is_pending());
+                assert!(!cx.is_cancel_requested());
+                assert_eq!(transport.submit_queries.borrow().len(), 1);
+            }
+            let pending = transport.dropped_submits.borrow();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].body, body);
+            assert_eq!(pending[0].auth, fake_auth());
+            assert!(pending[0].retry_resubmit);
+            assert_eq!(
+                pending[0].route,
+                submit_route(&SubmitQueryParams {
+                    asynchronous: true,
+                    ..params
+                })
+            );
+            assert!(transport.dropped_cancels.borrow().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_write_or_non_idempotent_submit_never_replays_it() {
+        for (sql, params) in [
+            ("insert into t values (1)", idempotent_params()),
+            ("select 1; delete from t", idempotent_params()),
+            ("select 1", SubmitQueryParams::default()),
+            (
+                "select 1",
+                SubmitQueryParams {
+                    retry: false,
+                    ..idempotent_params()
+                },
+            ),
+            (
+                "select 1",
+                SubmitQueryParams {
+                    request_id: Some(String::new()),
+                    ..idempotent_params()
+                },
+            ),
+        ] {
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            transport.yield_submit_once.set(true);
+            let cx = Cx::for_testing();
+            {
+                let running = std::pin::pin!(run_statement_with_stats(
+                    &cx,
+                    &transport,
+                    fake_auth(),
+                    SubmitStatementRequest::new(sql),
+                    params,
+                    PollPlan::default(),
+                ));
+                assert!(poll_once(running).is_pending());
+            }
+            assert_eq!(transport.submit_queries.borrow().len(), 1);
+            assert!(transport.dropped_submits.borrow().is_empty(), "{sql}");
+            assert!(transport.dropped_cancels.borrow().is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_submit_never_polled_or_already_cancelled_never_schedules_recovery() {
+        let transport =
+            FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+        let cx = Cx::for_testing();
+        drop(run_statement_with_stats(
+            &cx,
+            &transport,
+            fake_auth(),
+            SubmitStatementRequest::new("select 1"),
+            idempotent_params(),
+            PollPlan::default(),
+        ));
+        cx.cancel_with(CancelKind::User, Some("cancelled before submission"));
+        let running = std::pin::pin!(run_statement_with_stats(
+            &cx,
+            &transport,
+            fake_auth(),
+            SubmitStatementRequest::new("select 1"),
+            idempotent_params(),
+            PollPlan::default(),
+        ));
+        assert!(matches!(
+            poll_once(running),
+            Poll::Ready((SnowflakeOutcome::Cancelled(_), _))
+        ));
+        assert!(transport.submit_queries.borrow().is_empty());
+        assert!(transport.dropped_submits.borrow().is_empty());
+    }
+
+    #[test]
+    fn dropped_submit_recovery_cancels_only_a_valid_running_handle() -> Result<(), serde_json::Error> {
+        let body = serde_json::to_vec(&SubmitStatementRequest::new("select 1"))?;
+        for (answer, should_cancel) in [
+            (Scripted::Ok(StatusClass::Running, RESP_202.to_vec()), true),
+            (Scripted::Ok(StatusClass::Running, b"{}".to_vec()), false),
+            (
+                Scripted::Ok(
+                    StatusClass::Running,
+                    br#"{"code":"333334","statementHandle":""}"#.to_vec(),
+                ),
+                false,
+            ),
+            (
+                Scripted::Ok(
+                    StatusClass::Running,
+                    br#"{"code":"333334","statementHandle":".."}"#.to_vec(),
+                ),
+                false,
+            ),
+            (
+                Scripted::Ok(
+                    StatusClass::Running,
+                    br#"{"code":"333334","statementHandle":"other/handle"}"#.to_vec(),
+                ),
+                false,
+            ),
+            (
+                Scripted::Ok(
+                    StatusClass::Running,
+                    br#"{"code":"333334","statementHandle":"invalid\nhandle"}"#.to_vec(),
+                ),
+                false,
+            ),
+            (
+                Scripted::Ok(StatusClass::Completed, RESP_200_SINGLE.to_vec()),
+                false,
+            ),
+            (Scripted::Ok(StatusClass::Unauthorized, Vec::new()), false),
+            (Scripted::Err, false),
+        ] {
+            let body = body.clone();
+            asupersync::test_utils::run_test(move || async move {
+                let transport = FakeTransport::new(answer);
+                let request = SubmitHttpRequest {
+                    route: submit_route(&SubmitQueryParams {
+                        asynchronous: true,
+                        ..idempotent_params()
+                    }),
+                    auth: fake_auth(),
+                    body,
+                    retry_resubmit: true,
+                };
+                recover_dropped_submit(&Cx::for_testing(), &transport, request).await;
+                assert_eq!(transport.submit_queries.borrow().len(), 1);
+                assert_eq!(
+                    transport.orphan_cancels.borrow().len(),
+                    usize::from(should_cancel)
+                );
+                if should_cancel {
+                    assert_eq!(*transport.orphan_cancels.borrow(), [fixture_handle()]);
+                    assert_eq!(*transport.orphan_cancel_auth.borrow(), ["cred_test"]);
+                }
+                assert!(transport.dropped_submits.borrow().is_empty());
+                assert!(transport.polled.borrow().is_empty());
+            });
+        }
+        Ok(())
+    }
+
     /// Run `sql` with the caller's cancel landing mid synchronous submit.
     fn cancel_mid_submit(
         sql: &str,
@@ -4325,6 +4635,7 @@ mod tests {
         assert_eq!(cancels.len(), 1);
         assert_eq!(cancels[0].0, fixture_handle());
         assert!(transport.orphan_cancels.borrow().is_empty());
+        assert!(transport.dropped_submits.borrow().is_empty());
     }
 
     #[test]
@@ -4361,6 +4672,7 @@ mod tests {
                 assert!(transport.cancels_after_local.borrow().is_empty());
                 assert!(transport.orphan_cancels.borrow().is_empty());
                 assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
                 assert!(transport.polled.borrow().is_empty());
             });
         }
