@@ -401,7 +401,7 @@ impl FileCache {
         Ok(())
     }
 
-    fn apply_table(table: Table, content: &str, target: &dyn CacheBackend) -> (u64, u64) {
+    fn apply_table(table: Table, content: &[u8], target: &dyn CacheBackend) -> (u64, u64) {
         match table {
             Table::Profiles => Self::fold_lines(content, |record: ProfileRecord| {
                 target.upsert_profile(record)
@@ -436,33 +436,40 @@ impl FileCache {
         }
     }
 
-    fn read_table(&self, table: Table) -> CacheResult<String> {
+    fn read_table(&self, table: Table) -> CacheResult<Vec<u8>> {
         let path = self.dir.join(table.file_name());
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(io_error("open table log", &path, &error)),
         };
-        let mut content = String::new();
+        // A torn append can end inside a UTF-8 code point. Keep raw bytes so
+        // that one malformed record never prevents earlier records loading.
+        let mut content = Vec::new();
         BufReader::new(file)
-            .read_to_string(&mut content)
+            .read_to_end(&mut content)
             .map_err(|error| io_error("read table log", &path, &error))?;
         Ok(content)
     }
 
     fn fold_lines<T: DeserializeOwned>(
-        content: &str,
+        content: &[u8],
         mut apply: impl FnMut(T) -> CacheResult<()>,
     ) -> (u64, u64) {
         // Ignore an unterminated tail left by an interrupted append. A later
         // append isolates that tail with a newline before its own record.
-        let complete = match content.rfind('\n') {
+        let complete = match content.iter().rposition(|byte| *byte == b'\n') {
             Some(last_newline) => &content[..=last_newline],
-            None => "",
+            None => &[],
         };
         let mut valid_lines = 0_u64;
         let mut skipped_lines = 0_u64;
-        for line in complete.lines() {
+        for line in complete.split(|byte| *byte == b'\n') {
+            // Validate the entire record, including any ignored JSON fields.
+            let Ok(line) = std::str::from_utf8(line) else {
+                skipped_lines += 1;
+                continue;
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -1427,6 +1434,118 @@ mod tests {
         let reopened = FileCache::open(&dir)?;
         assert_eq!(reopened.audit_events()?, vec![audit("complete", 1)]);
         assert_eq!(reopened.skipped_lines(), 1);
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+
+    #[test]
+    fn file_cache_recovers_an_interrupted_utf8_append_without_losing_audit_records()
+    -> CacheResult<()> {
+        let dir = temp_dir("utf8-append-tail");
+        {
+            let cache = FileCache::open(&dir)?;
+            cache.append_audit_event(audit("before", 1))?;
+        }
+        let path = dir.join("query_audit_log.jsonl");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|error| io_error("open audit log", &path, &error))?;
+        // The first two bytes of the three-byte UTF-8 encoding of 雪.
+        file.write_all(b"{\"v\":1,\"r\":{\"event_id\":\"\xe9\x9b")
+            .map_err(|error| io_error("plant interrupted UTF-8 append", &path, &error))?;
+        drop(file);
+        let interrupted = fs::read(&path)
+            .map_err(|error| io_error("read interrupted audit log", &path, &error))?;
+
+        let cache = FileCache::open(&dir)?;
+        assert_eq!(cache.audit_events()?, vec![audit("before", 1)]);
+        assert_eq!(cache.skipped_lines(), 0, "the incomplete tail is ignored");
+        let before_replay = InMemoryCache::new();
+        assert_eq!(cache.replay_into(&before_replay)?, 0);
+        assert_eq!(before_replay.audit_events()?, vec![audit("before", 1)]);
+
+        cache.append_audit_event(audit("after-雪", 2))?;
+        let persisted = fs::read(&path)
+            .map_err(|error| io_error("read recovered audit log", &path, &error))?;
+        assert!(
+            persisted.starts_with(&interrupted),
+            "recovery must preserve every byte of the append-only audit log"
+        );
+        assert_eq!(persisted.get(interrupted.len()), Some(&b'\n'));
+        let expected = vec![audit("before", 1), audit("after-雪", 2)];
+        assert_eq!(cache.audit_events()?, expected);
+
+        let reopened = FileCache::open(&dir)?;
+        assert_eq!(reopened.audit_events()?, expected);
+        assert_eq!(reopened.skipped_lines(), 1);
+        let replayed = InMemoryCache::new();
+        assert_eq!(reopened.replay_into(&replayed)?, 1);
+        assert_eq!(replayed.audit_events()?, expected);
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_skips_a_complete_invalid_utf8_record_and_preserves_surrounding_rows()
+    -> CacheResult<()> {
+        let dir = temp_dir("invalid-utf8-line");
+        {
+            let cache = FileCache::open(&dir)?;
+            cache.append_audit_event(audit("before", 1))?;
+            cache.append_audit_event(audit("after-雪", 3))?;
+        }
+        let path = dir.join("query_audit_log.jsonl");
+        let original = fs::read(&path)
+            .map_err(|error| io_error("read audit log", &path, &error))?;
+        let first_line_len = original
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or_else(|| CacheError::Io {
+                message: "the seeded audit log must contain a complete record".to_owned(),
+            })?
+            + 1;
+        let mut damaged = original[..first_line_len].to_vec();
+        // Otherwise-valid audit JSON: lossy decoding would invent a third event.
+        damaged.extend_from_slice(
+            b"{\"v\":1,\"r\":{\"event_id\":\"bad\xff\",\"receipt_id\":null,\
+              \"command_id\":\"query.run\",\"trace_id\":\"trace\",\
+              \"event_kind\":\"statement_executed\",\"event_json\":\"{}\",\
+              \"created_at_ms\":2}}\n",
+        );
+        // Unknown fields must not hide invalid UTF-8 from a derived deserializer.
+        damaged.extend_from_slice(
+            b"{\"v\":1,\"r\":{\"event_id\":\"bad-extension\",\"receipt_id\":null,\
+              \"command_id\":\"query.run\",\"trace_id\":\"trace\",\
+              \"event_kind\":\"statement_executed\",\"event_json\":\"{}\",\
+              \"created_at_ms\":2},\"ignored\":\"\xff\"}\n",
+        );
+        damaged.extend_from_slice(&original[first_line_len..]);
+        fs::write(&path, &damaged)
+            .map_err(|error| io_error("plant invalid UTF-8 record", &path, &error))?;
+
+        let cache = FileCache::open(&dir)?;
+        assert_eq!(
+            cache.audit_events()?,
+            vec![audit("before", 1), audit("after-雪", 3)]
+        );
+        assert_eq!(cache.skipped_lines(), 2);
+        cache.append_audit_event(audit("last", 4))?;
+        let persisted = fs::read(&path)
+            .map_err(|error| io_error("read appended audit log", &path, &error))?;
+        assert!(
+            persisted.starts_with(&damaged),
+            "invalid bytes remain as append-only evidence"
+        );
+
+        let expected = vec![audit("before", 1), audit("after-雪", 3), audit("last", 4)];
+        let reopened = FileCache::open(&dir)?;
+        assert_eq!(reopened.audit_events()?, expected);
+        assert_eq!(reopened.skipped_lines(), 2);
+        let replayed = InMemoryCache::new();
+        assert_eq!(reopened.replay_into(&replayed)?, 2);
+        assert_eq!(replayed.audit_events()?, expected);
         fs::remove_dir_all(&dir).ok();
         Ok(())
     }
