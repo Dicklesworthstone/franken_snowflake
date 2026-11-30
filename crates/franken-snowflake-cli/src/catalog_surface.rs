@@ -2664,8 +2664,9 @@ pub fn export_plan_outcome(
         .clone()
         .unwrap_or_else(|| "<profile>".to_string());
     let write_command = format!(
-        "franken-snowflake query write --profile {profile_label} --sql \"{}\" --json",
-        sql.replace('"', "\\\"")
+        "franken-snowflake query write --profile {} --sql {} --json",
+        crate::shell_argument(&profile_label),
+        crate::sql_for_command(&sql)
     );
     let env_prefix = crate::profile_env_prefix(&profile_label);
     let mut envelope = base_envelope(

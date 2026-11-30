@@ -4193,33 +4193,31 @@ fn query_plan_outcome(
     )
 }
 
-// Build a copy-pasteable `query plan` command using the agent's ACTUAL profile
-// and SQL (compacted; the envelope redaction pass scrubs any secret in it),
-// instead of literal `<profile>`/`<sql>` placeholders. `<profile>` is only used
-// as a last resort when no profile is in scope.
+// Build a copy-pasteable `query plan` command with the exact original SQL:
+// collapsing whitespace changes string values, quoted identifiers and comments.
+// SQL containing secrets is withheld by the same policy as write commands.
 fn plan_hint(profile: Option<&str>, sql: &str) -> String {
-    let profile = profile.unwrap_or("<profile>");
     format!(
-        "franken-snowflake query plan --profile {profile} --sql \"{}\" --json",
-        compact_sql(sql)
+        "franken-snowflake query plan --profile {} --sql {} --json",
+        shell_argument(profile.unwrap_or("<profile>")),
+        sql_for_command(sql)
     )
 }
 
 // `query run` form with the agent's actual profile + SQL — suggested after a
 // successful `query plan` so the next step is one copy-paste away.
 fn run_hint(profile: Option<&str>, sql: &str) -> String {
-    let profile = profile.unwrap_or("<profile>");
     format!(
-        "franken-snowflake query run --profile {profile} --sql \"{}\" --json",
-        compact_sql(sql)
+        "franken-snowflake query run --profile {} --sql {} --json",
+        shell_argument(profile.unwrap_or("<profile>")),
+        sql_for_command(sql)
     )
 }
 
 // `query plan` form carrying the agent's actual profile but a neutral example
 // SQL — used in refusals where re-suggesting the rejected SQL would be unhelpful.
 fn plan_example(profile: Option<&str>) -> String {
-    let profile = profile.unwrap_or("<profile>");
-    format!("franken-snowflake query plan --profile {profile} --sql \"select 1\" --json")
+    plan_hint(profile, "select 1")
 }
 
 fn query_run_outcome(
@@ -4959,8 +4957,10 @@ fn write_plan_outcome(
 ) -> Outcome {
     let token = plan.required_confirmation_token.as_str().to_string();
     let confirm_command = format!(
-        "franken-snowflake query write --profile {profile} --sql {} --confirm {token} --json",
-        sql_for_command(sql)
+        "franken-snowflake query write --profile {} --sql {} --confirm {} --json",
+        shell_argument(&profile),
+        sql_for_command(sql),
+        shell_argument(&token)
     );
     let next_stages = string_array(
         plan.next_required_stages
@@ -5128,9 +5128,9 @@ fn safety_class_token(class: WriteSafetyClass) -> &'static str {
 
 /// `query write --dry-run` form carrying the agent's actual profile + SQL.
 fn write_hint(profile: Option<&str>, sql: &str) -> String {
-    let profile = profile.unwrap_or("<profile>");
     format!(
-        "franken-snowflake query write --profile {profile} --sql {} --dry-run --json",
+        "franken-snowflake query write --profile {} --sql {} --dry-run --json",
+        shell_argument(profile.unwrap_or("<profile>")),
         sql_for_command(sql)
     )
 }
@@ -5140,27 +5140,42 @@ fn write_hint(profile: Option<&str>, sql: &str) -> String {
 /// would execute with `[REDACTED]` as the value (reality-check bead B5).
 fn sql_for_command(sql: &str) -> String {
     if redact(sql) == sql {
-        // Preserve literal whitespace and prevent POSIX shell expansion in the
-        // ready-to-run confirmation command. Close/reopen quotes around apostrophes.
-        format!("'{}'", sql.replace('\'', "'\\''"))
+        shell_argument(sql)
     } else {
-        "<the same SQL; its secret values are not echoed>".to_string()
+        shell_argument("<the same SQL; its secret values are not echoed>")
+    }
+}
+
+/// Encode one exact POSIX-shell argument without expansion or word splitting.
+/// Simple tokens remain readable; every other value uses single quotes, closing
+/// and reopening them around apostrophes. Callers apply redaction separately.
+fn shell_argument(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'=' | b','
+                )
+        })
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
 /// `query write --dry-run` form with a neutral example, for preview/ceremony hints.
 fn write_dry_run_example(profile: Option<&str>) -> String {
-    let profile = profile.unwrap_or("<profile>");
-    format!(
-        "franken-snowflake query write --profile {profile} --sql \"insert into t values (1)\" --dry-run --json"
-    )
+    write_hint(profile, "insert into t values (1)")
 }
 
 /// Direct `query write` form (the default once WRITE_ENABLED), for usage errors.
 fn write_example(profile: Option<&str>) -> String {
-    let profile = profile.unwrap_or("<profile>");
     format!(
-        "franken-snowflake query write --profile {profile} --sql \"insert into t values (1)\" --json"
+        "franken-snowflake query write --profile {} --sql {} --json",
+        shell_argument(profile.unwrap_or("<profile>")),
+        sql_for_command("insert into t values (1)")
     )
 }
 
@@ -6614,6 +6629,191 @@ fn toon_json_value(value: &Json) -> toon::JsonValue {
 mod tests {
     use super::*;
 
+    /// Parse a suggested command with the real POSIX shell, but capture its
+    /// argument vector with `set --` instead of executing the connector.
+    #[cfg(unix)]
+    pub(super) fn shell_command_arguments(command: &str) -> Result<Vec<String>, String> {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("set -- {command}\nprintf '%s\\000' \"$@\""))
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "command did not parse: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+        let text = text
+            .strip_suffix('\0')
+            .ok_or_else(|| "argument vector was not NUL-terminated".to_owned())?;
+        Ok(text.split('\0').map(str::to_owned).collect())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_query_hints_preserve_sql_and_shell_arguments() -> Result<(), String> {
+        let profile = "demo ' $(printf changed) `printf changed`; #\nprofile";
+        for sql in [
+            "",
+            " \nselect 'left  right' as value\n ",
+            "select $$left\nright$$ as value",
+            "select \"two  spaces\" from \"table's name\"",
+            "select 1 -- offset\n+ 2",
+            r#"select '$(printf changed)', '`printf changed`', '\\'; -- ;"#,
+        ] {
+            for (verb, command) in [
+                ("plan", plan_hint(Some(profile), sql)),
+                ("run", run_hint(Some(profile), sql)),
+            ] {
+                assert_eq!(
+                    shell_command_arguments(&command)?,
+                    vec![
+                        "franken-snowflake",
+                        "query",
+                        verb,
+                        "--profile",
+                        profile,
+                        "--sql",
+                        sql,
+                        "--json",
+                    ]
+                );
+            }
+            assert_eq!(
+                shell_command_arguments(&write_hint(Some(profile), sql))?,
+                vec![
+                    "franken-snowflake",
+                    "query",
+                    "write",
+                    "--profile",
+                    profile,
+                    "--sql",
+                    sql,
+                    "--dry-run",
+                    "--json",
+                ]
+            );
+        }
+        assert_eq!(
+            shell_command_arguments(&plan_example(None))?,
+            vec![
+                "franken-snowflake",
+                "query",
+                "plan",
+                "--profile",
+                "<profile>",
+                "--sql",
+                "select 1",
+                "--json",
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_query_plan_emits_an_exact_runnable_followup() -> Result<(), String> {
+        let profile = "demo $(printf changed)";
+        let sql = "select 'left  right; $(printf changed)' as \"quoted value\", $$a\nb$$ as value -- keep this newline\nfrom \"data's table\"";
+        let outcome = execute(
+            ["query", "plan", "--profile", profile, "--sql", sql, "--json"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        assert_eq!(outcome.status.code(), 0);
+        let Body::Envelope { envelope, .. } = outcome.body else {
+            return Err("query plan did not return an envelope".to_owned());
+        };
+        assert_eq!(envelope.safe_next_commands.len(), 1);
+        assert_eq!(
+            shell_command_arguments(&envelope.safe_next_commands[0])?,
+            vec![
+                "franken-snowflake",
+                "query",
+                "run",
+                "--profile",
+                profile,
+                "--sql",
+                sql,
+                "--json",
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_plan_emits_exact_sql_in_its_execution_command() -> Result<(), String> {
+        let profile = "demo ' $(printf changed)";
+        let sql = "select 'left  right; $(printf changed)' as value, $$a\nb$$ as other";
+        let outcome = execute(
+            [
+                "export",
+                "plan",
+                "--profile",
+                profile,
+                "--sql",
+                sql,
+                "--location",
+                "@exports/safe",
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        assert_eq!(outcome.status.code(), 0, "{outcome:?}");
+        let Body::Envelope { envelope, .. } = outcome.body else {
+            return Err("export plan did not return an envelope".to_owned());
+        };
+        let value: serde_json::Value = serde_json::from_str(
+            &render_json(&envelope_json(&envelope)),
+        )
+        .map_err(|error| error.to_string())?;
+        let plan_sql = value["data"]["plan_sql"]
+            .as_str()
+            .ok_or_else(|| "missing export SQL".to_owned())?;
+        let command = value["data"]["execute_with"]["command"]
+            .as_str()
+            .ok_or_else(|| "missing export execution command".to_owned())?;
+        assert_eq!(
+            shell_command_arguments(command)?,
+            vec![
+                "franken-snowflake",
+                "query",
+                "write",
+                "--profile",
+                profile,
+                "--sql",
+                plan_sql,
+                "--json",
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_sql_hints_withhold_values_without_shell_redirection() -> Result<(), String> {
+        let sql = "select 'ghp_followupSecret0123' as credential_value";
+        for command in [
+            plan_hint(Some("demo"), sql),
+            run_hint(Some("demo"), sql),
+            write_hint(Some("demo"), sql),
+        ] {
+            assert!(!command.contains("ghp_followupSecret0123"));
+            let arguments = shell_command_arguments(&command)?;
+            assert_eq!(
+                arguments.get(6).map(String::as_str),
+                Some("<the same SQL; its secret values are not echoed>")
+            );
+        }
+        Ok(())
+    }
+
     fn envelope_for(args: &[&str]) -> Json {
         match execute(args.iter().map(|arg| (*arg).to_string()).collect()).body {
             Body::Envelope { envelope, .. } => envelope_json(&envelope),
@@ -7469,7 +7669,7 @@ mod tests {
         };
         assert!(rendered.contains("COPY INTO @stg/run FROM (select 1) FILE_FORMAT = (TYPE = JSON"));
         assert!(rendered.contains("\"plan_hash\""));
-        assert!(rendered.contains("query write --profile <profile> --sql"));
+        assert!(rendered.contains("query write --profile '<profile>' --sql"));
     }
 
     // The no-account build renders `catalog graph` from the local snapshot store;
@@ -9177,7 +9377,7 @@ mod tests {
         let rendered = render_outcome(outcome);
         // Secret-free SQL is echoed runnable in the confirm command.
         assert!(
-            rendered.contains("--sql \\\"insert into staging.events values (1)\\\""),
+            rendered.contains("--sql 'insert into staging.events values (1)'"),
             "{rendered}"
         );
         assert!(rendered.contains("\"command_id\":\"query.write\""));

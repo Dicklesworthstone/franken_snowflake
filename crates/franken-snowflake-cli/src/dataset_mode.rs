@@ -372,8 +372,9 @@ pub fn dataset_plan_outcome(
 /// The copy-pasteable `query run --dataset ...` form of a spec.
 pub fn run_command_for(spec: &DatasetQuerySpec, profile: &str) -> String {
     let mut command = format!(
-        "franken-snowflake query run --profile {profile} --dataset {}",
-        spec.dataset_id
+        "franken-snowflake query run --profile {} --dataset {}",
+        crate::shell_argument(profile),
+        crate::shell_argument(&spec.dataset_id)
     );
     for (flag, value) in [
         ("--entity", &spec.entity),
@@ -383,18 +384,17 @@ pub fn run_command_for(spec: &DatasetQuerySpec, profile: &str) -> String {
         ("--limit", &spec.limit),
     ] {
         if let Some(value) = value {
-            if value.chars().any(char::is_whitespace) {
-                command.push_str(&format!(" {flag} '{value}'"));
-            } else {
-                command.push_str(&format!(" {flag} {value}"));
-            }
+            command.push_str(&format!(" {flag} {}", crate::shell_argument(value)));
         }
     }
     if !spec.select.is_empty() {
-        command.push_str(&format!(" --select {}", spec.select.join(",")));
+        command.push_str(&format!(
+            " --select {}",
+            crate::shell_argument(&spec.select.join(","))
+        ));
     }
     if let Some(filter) = &spec.filter {
-        command.push_str(&format!(" --filter '{filter}'"));
+        command.push_str(&format!(" --filter {}", crate::shell_argument(filter)));
     }
     command.push_str(" --json");
     command
@@ -430,6 +430,72 @@ mod tests {
         assert!(cmd.contains("--entity 'CUSTOMER 123'"), "cmd: {cmd}");
         assert!(cmd.contains("--as-of '2026-09-04 12:34:56'"), "cmd: {cmd}");
         assert!(cmd.contains("--limit 10"), "cmd: {cmd}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dataset_run_commands_round_trip_every_argument() -> Result<(), String> {
+        for value in [
+            "",
+            "O'Brien",
+            "$HOME",
+            "$(printf changed)",
+            "`printf changed`",
+            "value; printf changed; #",
+            "left\nright",
+            "\"quoted\" \\ * ? [x]",
+            "café",
+        ] {
+            let profile = format!("profile {value}");
+            let dataset_id = format!("dataset {value}");
+            let projection = format!("VALUE,{value}");
+            let filter = serde_json::json!({
+                "column": "VALUE",
+                "op": "eq",
+                "value": value,
+            })
+            .to_string();
+            let spec = DatasetQuerySpec {
+                dataset_id: dataset_id.clone(),
+                entity: Some(value.to_owned()),
+                from: Some(value.to_owned()),
+                to: Some(value.to_owned()),
+                as_of: Some(value.to_owned()),
+                select: vec!["VALUE".to_owned(), value.to_owned()],
+                filter: Some(filter.clone()),
+                limit: Some("10".to_owned()),
+                ..DatasetQuerySpec::default()
+            };
+            let command = run_command_for(&spec, &profile);
+            assert_eq!(
+                crate::tests::shell_command_arguments(&command)?,
+                vec![
+                    "franken-snowflake",
+                    "query",
+                    "run",
+                    "--profile",
+                    profile.as_str(),
+                    "--dataset",
+                    dataset_id.as_str(),
+                    "--entity",
+                    value,
+                    "--from",
+                    value,
+                    "--to",
+                    value,
+                    "--as-of",
+                    value,
+                    "--limit",
+                    "10",
+                    "--select",
+                    projection.as_str(),
+                    "--filter",
+                    filter.as_str(),
+                    "--json",
+                ]
+            );
+        }
+        Ok(())
     }
 
     #[test]
