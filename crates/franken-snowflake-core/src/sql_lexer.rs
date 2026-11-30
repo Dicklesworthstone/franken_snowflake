@@ -431,15 +431,80 @@ const READ_ONLY_SYSTEM_FUNCTIONS: &[&str] = &[
     "system$whitelist_privatelink",
 ];
 
-/// The first side-effecting construct in a read statement, if any: a
-/// `SYSTEM$` function outside [`READ_ONLY_SYSTEM_FUNCTIONS`] or a sequence
-/// `NEXTVAL` (which advances the sequence).
+/// The first construct whose execution is not known to be read-only: a
+/// `SYSTEM$` function outside [`READ_ONLY_SYSTEM_FUNCTIONS`], a sequence
+/// `NEXTVAL`/`GETNEXTVAL`, the dynamic-SQL table function `TO_QUERY`, or a
+/// dynamically named function invoked through `IDENTIFIER(...)(...)`.
+///
+/// `GETNEXTVAL` advances a sequence even when its `NEXTVAL` output is selected
+/// through `*`. `TO_QUERY` compiles SQL supplied as a string or variable; the
+/// outer token stream cannot prove that nested query has no side effects.
+/// Refuse these calls before execution or interrupted-submit recovery, including
+/// quoted/qualified function names. Ordinary literals, comments and columns
+/// named `GETNEXTVAL`/`TO_QUERY` are not calls and remain valid reads.
+///
+/// Snowflake docs consulted 2026-11-29:
+/// - <https://docs.snowflake.com/en/user-guide/querying-sequences#sequences-as-table-functions>
+/// - <https://docs.snowflake.com/en/sql-reference/functions/to_query>
+/// - <https://docs.snowflake.com/en/sql-reference/identifiers-syntax>
+/// - <https://docs.snowflake.com/en/sql-reference/identifier-literal>
 #[must_use]
 pub fn read_side_effect(lexed: &SqlLex<'_>) -> Option<String> {
-    lexed.words().into_iter().find(|word| {
-        (word.starts_with("system$") && !READ_ONLY_SYSTEM_FUNCTIONS.contains(&word.as_str()))
-            || word == "nextval"
-    })
+    let mut tokens = lexed.significant().peekable();
+    let mut previous_is_dot = false;
+    let mut identifier_pending = false;
+    let mut identifier_groups = Vec::new();
+    while let Some(token) = tokens.next() {
+        // IDENTIFIER(string/variable/bind)(args) resolves a function name at
+        // execution time, so its callee is hidden from this token stream.
+        // Remember which parentheses belong to IDENTIFIER in one pass; plain
+        // IDENTIFIER(...) table/column references do not execute a function.
+        let opens_identifier = std::mem::take(&mut identifier_pending);
+        match token.text {
+            "(" => identifier_groups.push(opens_identifier),
+            ")" => {
+                if identifier_groups.pop().unwrap_or(false)
+                    && tokens.peek().is_some_and(|next| next.text == "(")
+                {
+                    return Some("identifier".to_owned());
+                }
+            }
+            _ => {}
+        }
+        let qualified = previous_is_dot;
+        previous_is_dot = token.text == ".";
+        let name = match token.kind {
+            SqlTokenKind::Word => token.text.to_ascii_lowercase(),
+            SqlTokenKind::QuotedIdentifier => {
+                let Some(quoted) = token
+                    .text
+                    .strip_prefix('"')
+                    .and_then(|text| text.strip_suffix('"'))
+                else {
+                    continue;
+                };
+                quoted.replace("\"\"", "\"").to_ascii_lowercase()
+            }
+            _ => continue,
+        };
+        let unknown_system_function =
+            name.starts_with("system$") && !READ_ONLY_SYSTEM_FUNCTIONS.contains(&name.as_str());
+        // Preserve the existing conservative treatment of unquoted SYSTEM$
+        // words and NEXTVAL. Quoted identifiers need their execution context:
+        // a function invocation or a qualified sequence NEXTVAL reference.
+        let unquoted_effect =
+            token.kind == SqlTokenKind::Word && (unknown_system_function || name == "nextval");
+        let invocation = tokens.peek().is_some_and(|next| next.text == "(");
+        identifier_pending = name == "identifier" && invocation;
+        if unquoted_effect
+            || (invocation
+                && (unknown_system_function || matches!(name.as_str(), "getnextval" | "to_query")))
+            || (qualified && name == "nextval")
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// True when running `sql` a second time would change nothing: it lexes
@@ -622,6 +687,125 @@ mod tests {
         assert!(effect("select 'SYSTEM$CANCEL_ALL_QUERIES(1)'").is_none());
     }
 
+    #[test]
+    fn sequence_table_functions_and_dynamic_sql_are_not_read_only() {
+        for (sql, expected) in [
+            ("SELECT s.* FROM TABLE(GETNEXTVAL(my_seq)) s", "getnextval"),
+            (
+                "SELECT s.* FROM TABLE(getnextval /* comment */ (my_seq)) s",
+                "getnextval",
+            ),
+            (
+                "SELECT s.* FROM TABLE(DB.PUBLIC.GETNEXTVAL(my_seq)) s",
+                "getnextval",
+            ),
+            (
+                "SELECT s.* FROM TABLE(\"DB\".\"PUBLIC\".\"GETNEXTVAL\"(my_seq)) s",
+                "getnextval",
+            ),
+            (
+                "SELECT * FROM TABLE(TO_QUERY('SELECT my_seq.NEXTVAL'))",
+                "to_query",
+            ),
+            (
+                "SELECT * FROM TABLE(TO_QUERY($$SELECT SYSTEM$ABORT_SESSION(1)$$))",
+                "to_query",
+            ),
+            ("SELECT * FROM TABLE(TO_QUERY(:1))", "to_query"),
+            ("SELECT * FROM TABLE(TO_QUERY($sql))", "to_query"),
+            (
+                "SELECT * FROM TABLE(\"TO_QUERY\" /* comment */ ('SELECT 1'))",
+                "to_query",
+            ),
+            (
+                "WITH t AS (SELECT * FROM TABLE(DB.PUBLIC.TO_QUERY('SELECT 1'))) SELECT * FROM t",
+                "to_query",
+            ),
+            (
+                "SELECT 1; SELECT * FROM TABLE(TO_QUERY('SELECT 2'))",
+                "to_query",
+            ),
+        ] {
+            assert_eq!(
+                read_side_effect(&lex(sql)).as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+            assert!(!is_side_effect_free_read(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn quoted_side_effecting_functions_and_sequence_attributes_are_detected() {
+        for (sql, expected) in [
+            (
+                "SELECT \"SYSTEM$CANCEL_ALL_QUERIES\"(1)",
+                "system$cancel_all_queries",
+            ),
+            (
+                "SELECT db.public.\"SYSTEM$ABORT_SESSION\" /* comment */ (1)",
+                "system$abort_session",
+            ),
+            ("SELECT my_seq.\"NEXTVAL\"", "nextval"),
+            ("SELECT \"my_seq\" . /* comment */ \"NEXTVAL\"", "nextval"),
+        ] {
+            assert_eq!(
+                read_side_effect(&lex(sql)).as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+            assert!(!is_side_effect_free_read(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn dynamically_named_functions_cannot_hide_side_effects() {
+        for sql in [
+            "SELECT IDENTIFIER('SYSTEM$ABORT_SESSION')(1)",
+            "SELECT IDENTIFIER($function_name)()",
+            "SELECT IDENTIFIER(?)()",
+            "SELECT IDENTIFIER(:1)(1)",
+            "SELECT IDENTIFIER /* comment */ ($function_name) /* comment */ (1)",
+            "SELECT (IDENTIFIER($function_name)(1))",
+            "SELECT * FROM TABLE(IDENTIFIER('TO_QUERY')('SELECT seq.NEXTVAL'))",
+            "SELECT * FROM TABLE(\"IDENTIFIER\"($function_name)(my_seq)) s",
+            "WITH t AS (SELECT IDENTIFIER($function_name)()) SELECT * FROM t",
+        ] {
+            assert_eq!(
+                read_side_effect(&lex(sql)).as_deref(),
+                Some("identifier"),
+                "{sql}"
+            );
+            assert!(!is_side_effect_free_read(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn names_and_text_without_side_effecting_calls_remain_read_only() {
+        for sql in [
+            "SELECT GETNEXTVAL, TO_QUERY FROM t",
+            "SELECT t.GETNEXTVAL, t.TO_QUERY FROM t",
+            "SELECT \"GETNEXTVAL\", \"TO_QUERY\", \"NEXTVAL\", \"SYSTEM$ABORT_SESSION\" FROM t",
+            "SELECT * FROM TO_QUERY",
+            "SELECT 1 AS GETNEXTVAL, 2 AS TO_QUERY",
+            "SELECT 'GETNEXTVAL(my_seq)', $$TO_QUERY('SELECT seq.NEXTVAL')$$",
+            "SELECT 1 -- GETNEXTVAL(my_seq)\n /* TO_QUERY('SELECT seq.NEXTVAL') */",
+            "SELECT $GETNEXTVAL, $TO_QUERY",
+            "SELECT \"TO_\"\"QUERY\", \"GETNEXTVAL(my_seq)\" FROM t",
+            "SELECT \"SYSTEM$TYPEOF\"(1), SYSTEM$WAIT(1)",
+            "SELECT * FROM TABLE(FLATTEN(input => parse_json('[1,2]')))",
+            "SELECT * FROM TABLE(RESULT_SCAN('previous-query'))",
+            "SELECT IDENTIFIER($column) FROM IDENTIFIER($table)",
+            "SELECT IDENTIFIER(:1) FROM IDENTIFIER(:2)",
+            "SELECT IDENTIFIER('c'), (abs(-1)) FROM IDENTIFIER('t')",
+            "SELECT (IDENTIFIER('c')), abs(-1) FROM IDENTIFIER('t')",
+            "SELECT * FROM TABLE($table_name)",
+        ] {
+            assert_eq!(read_side_effect(&lex(sql)), None, "{sql}");
+            assert!(is_side_effect_free_read(sql), "{sql}");
+        }
+    }
+
     /// Metamorphic properties over a deterministic corpus: adding comments or
     /// whitespace between tokens, or changing keyword case, never changes the
     /// statement count or the read classification.
@@ -634,6 +818,11 @@ mod tests {
             "with x as (select 1) select * from x",
             "with x as (select 1) delete from t",
             "select $1, a$b from @s; show tables",
+            "SELECT s.* FROM TABLE(GETNEXTVAL(my_seq)) s",
+            "SELECT * FROM TABLE(TO_QUERY('SELECT seq.NEXTVAL'))",
+            "SELECT IDENTIFIER($function_name)()",
+            "SELECT IDENTIFIER($column) FROM IDENTIFIER($table)",
+            "SELECT \"SYSTEM$ABORT_SESSION\"(1)",
             "call p()",
         ];
         for sql in corpus {
@@ -666,6 +855,11 @@ mod tests {
                 assert_eq!(
                     is_read_statement(&lexed),
                     is_read_statement(&base),
+                    "{variant}"
+                );
+                assert_eq!(
+                    read_side_effect(&lexed),
+                    read_side_effect(&base),
                     "{variant}"
                 );
             }
