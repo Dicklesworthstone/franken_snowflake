@@ -82,7 +82,7 @@ use franken_snowflake_sqlapi::request::{Binding, SubmitQueryParams, SubmitStatem
 use franken_snowflake_sqlapi::response::ResultSet;
 
 use crate::catalog_surface::{self, DATA_SOURCE_CACHE, ExportPlanSpec};
-use crate::local_store::{self, ExecutionFacts, Store};
+use crate::local_store::{self, ExecutionFacts, ResultCompleteness, Store};
 use crate::{
     Body, GraphOutput, Json, OutputFormat, QueryRunOptions, base_envelope, error_info, json_array,
     json_object, json_object_owned, json_string, option_json,
@@ -168,6 +168,23 @@ struct LiveRows {
 }
 
 impl LiveRows {
+    /// Whether the returned prefix represents every row of the server result.
+    /// Reaching the cap exactly is still truncation when partitions remain.
+    fn completeness(&self, emit_cap: usize) -> ResultCompleteness {
+        let fetched_rows = u64::try_from(self.rows.len()).unwrap_or(u64::MAX);
+        let returned_rows = u64::try_from(self.rows.len().min(emit_cap)).unwrap_or(u64::MAX);
+        ResultCompleteness {
+            returned_rows,
+            fetched_rows,
+            partitions_fetched: u64::from(self.fetched_partitions),
+            partition_count: u64::try_from(self.partition_count).unwrap_or(u64::MAX),
+            row_emit_cap: Some(u64::try_from(emit_cap).unwrap_or(u64::MAX)),
+            truncated: self.completed.is_partial()
+                || returned_rows < fetched_rows
+                || u64::try_from(self.total_rows).is_ok_and(|total| returned_rows < total),
+        }
+    }
+
     fn column_pairs(&self) -> Vec<(String, String)> {
         self.columns
             .iter()
@@ -230,7 +247,7 @@ pub fn run_query_outcome(
             if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
                 return fail(&error, profile);
             }
-            let (receipt_hash, warnings) = record_receipt(
+            let (receipt_hash, warnings) = record_receipt_with_result(
                 "query.run",
                 &conn,
                 &request_id,
@@ -238,6 +255,7 @@ pub fn run_query_outcome(
                 &rows,
                 "statement_executed",
                 serde_json::json!({}),
+                Some(rows.completeness(emit_cap)),
             );
             rows_success(
                 format,
@@ -324,6 +342,7 @@ pub fn run_batch_query_outcome(
                     serde_json::json!({
                         "statement_handle": rows.statement_handle,
                         "row_count": rows.total_rows,
+                        "result_completeness": rows.completeness(emit_cap),
                         "columns": rows
                             .column_pairs()
                             .into_iter()
@@ -334,7 +353,7 @@ pub fn run_batch_query_outcome(
                     })
                 })
                 .collect();
-            let (receipt_hash, warnings) = record_receipt(
+            let (receipt_hash, warnings) = record_receipt_with_result(
                 "query.run",
                 &conn,
                 &request_id,
@@ -342,6 +361,7 @@ pub fn run_batch_query_outcome(
                 &parent,
                 "statement_executed",
                 serde_json::json!({ "statements": per_statement }),
+                Some(batch_completeness(&results, emit_cap)),
             );
             batch_success(
                 format,
@@ -447,6 +467,22 @@ fn execute_batch(
     Ok((parent, statements))
 }
 
+fn batch_completeness(results: &[LiveRows], emit_cap: usize) -> ResultCompleteness {
+    results
+        .iter()
+        .fold(ResultCompleteness::default(), |mut total, rows| {
+            let result = rows.completeness(emit_cap);
+            total.returned_rows = total.returned_rows.saturating_add(result.returned_rows);
+            total.fetched_rows = total.fetched_rows.saturating_add(result.fetched_rows);
+            total.partitions_fetched = total
+                .partitions_fetched
+                .saturating_add(result.partitions_fetched);
+            total.partition_count = total.partition_count.saturating_add(result.partition_count);
+            total.truncated |= result.truncated;
+            total
+        })
+}
+
 /// A batch's envelope: each statement's columns and rows, projected like a
 /// single statement's and capped at `emit_cap` each, under
 /// `data.statements[]` in order.
@@ -464,11 +500,13 @@ fn batch_success(
     mut warnings: Vec<Json>,
     safe_next_commands: Vec<String>,
 ) -> crate::Outcome {
+    let completeness = batch_completeness(results, emit_cap);
     let mut entries = Vec::with_capacity(results.len());
     for (index, rows) in results.iter().enumerate() {
         let position = index + 1;
         let returned = rows.rows.len().min(emit_cap);
-        let truncated = rows.rows.len() > emit_cap;
+        let result = rows.completeness(emit_cap);
+        let truncated = result.truncated;
         let projected = project_rows(rows, returned, encoding);
         warnings.extend(projected.warnings.into_iter().map(|warning| match warning {
             Json::String(text) => json_string(format!("statement {position}: {text}")),
@@ -476,8 +514,8 @@ fn batch_success(
         }));
         if truncated {
             warnings.push(json_string(format!(
-                "statement {position}: result truncated to {emit_cap} rows in this envelope; {} total rows were returned (raise --limit up to {MAX_ROW_EMIT_CAP})",
-                rows.total_rows
+                "statement {position}: returned {returned} of {} server-result rows; fetched {} of {} partitions (raise --limit up to {MAX_ROW_EMIT_CAP}, or use a Snowflake-side LIMIT / COPY INTO)",
+                rows.total_rows, rows.fetched_partitions, rows.partition_count
             )));
         }
         let statement = statements.get(index).copied().unwrap_or_default();
@@ -501,12 +539,14 @@ fn batch_success(
                 Json::Number(i64::from(rows.fetched_partitions)),
             ),
             ("truncated", Json::Bool(truncated)),
+            ("outcome_kind", json_string(result.outcome_kind())),
         ]));
     }
     let data = json_object(vec![
         ("row_encoding", json_string(encoding.token())),
         ("statement_count", Json::Number(results.len() as i64)),
         ("statements", json_array(entries)),
+        ("truncated", Json::Bool(completeness.truncated)),
         ("row_emit_cap", Json::Number(emit_cap as i64)),
         (
             "sql_api_request_id",
@@ -515,7 +555,7 @@ fn batch_success(
     ]);
     let mut envelope = base_envelope(
         true,
-        "success",
+        completeness.outcome_kind(),
         "query.run",
         "fsnow.query.run.v2",
         request_id,
@@ -663,7 +703,7 @@ pub fn run_receipt_refetch_outcome(
     };
     match execute(&conn, &sql, request_options) {
         Ok(rows) => {
-            let (receipt_hash, warnings) = record_receipt(
+            let (receipt_hash, warnings) = record_receipt_with_result(
                 "receipt.refetch",
                 &conn,
                 &request_id,
@@ -674,6 +714,7 @@ pub fn run_receipt_refetch_outcome(
                     "source_receipt_id": record.receipt_id,
                     "source_query_id": query_id,
                 }),
+                Some(rows.completeness(emit_cap)),
             );
             rows_success(
                 format,
@@ -791,7 +832,11 @@ pub fn run_dataset_query_outcome(
             );
         }
     };
-    let (receipt_hash, warnings) = record_receipt(
+    let emit_cap = match parse_limit(options.limit.as_deref()) {
+        Ok(cap) => cap,
+        Err(error) => return fail(&error),
+    };
+    let (receipt_hash, warnings) = record_receipt_with_result(
         "query.run",
         &conn,
         &request_id,
@@ -803,11 +848,8 @@ pub fn run_dataset_query_outcome(
             "dataset_id": manifest.id,
             "plan_id": planned.plan.plan_id,
         }),
+        Some(rows.completeness(emit_cap)),
     );
-    let emit_cap = match parse_limit(options.limit.as_deref()) {
-        Ok(cap) => cap,
-        Err(error) => return fail(&error),
-    };
     rows_success(
         format,
         request_id,
@@ -4204,6 +4246,22 @@ fn record_receipt(
     event_kind: &str,
     extra: serde_json::Value,
 ) -> (Option<String>, Vec<Json>) {
+    record_receipt_with_result(
+        command_id, conn, trace_id, sql, rows, event_kind, extra, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_receipt_with_result(
+    command_id: &str,
+    conn: &LiveConn,
+    trace_id: &str,
+    sql: &str,
+    rows: &LiveRows,
+    event_kind: &str,
+    extra: serde_json::Value,
+    result_completeness: Option<ResultCompleteness>,
+) -> (Option<String>, Vec<Json>) {
     let store: Store = match local_store::open_store() {
         Ok(store) => store,
         Err(error) => {
@@ -4237,6 +4295,7 @@ fn record_receipt(
         polls: u64::from(rows.stats.polls),
         event_kind,
         extra,
+        result_completeness,
         terminal_failure: None,
     };
     match local_store::record_execution(&store, &facts) {
@@ -4288,6 +4347,7 @@ fn with_terminal_receipt(
         polls: 0,
         event_kind: "statement_terminal",
         extra: terminal_run_json(&run),
+        result_completeness: None,
         terminal_failure: Some(local_store::TerminalFailure {
             outcome_kind,
             error_code: error.stable_code(),
@@ -5115,7 +5175,8 @@ fn rows_success(
     safe_next_commands: Vec<String>,
 ) -> crate::Outcome {
     let returned = rows.rows.len().min(emit_cap);
-    let truncated = rows.rows.len() > emit_cap;
+    let completeness = rows.completeness(emit_cap);
+    let truncated = completeness.truncated;
     let projected = project_rows(rows, returned, encoding);
     warnings.extend(projected.warnings);
     leading.extend(vec![
@@ -5139,7 +5200,7 @@ fn rows_success(
 
     let mut envelope = base_envelope(
         true,
-        "success",
+        completeness.outcome_kind(),
         command_id,
         output_contract_id,
         request_id,
@@ -5149,8 +5210,7 @@ fn rows_success(
     envelope.safe_next_commands = safe_next_commands;
     if truncated {
         warnings.push(json_string(format!(
-            "result truncated to {emit_cap} rows in this envelope; {} total rows were \
-             returned (raise --limit up to {MAX_ROW_EMIT_CAP}, or use a Snowflake-side LIMIT / COPY INTO)",
+            "returned {returned} of {} server-result rows (raise --limit up to {MAX_ROW_EMIT_CAP}, or use a Snowflake-side LIMIT / COPY INTO)",
             rows.total_rows
         )));
     }
@@ -5907,6 +5967,7 @@ mod tests {
         assert_eq!(env["data"]["returned_rows"], 2);
         assert_eq!(env["data"]["rows"].as_array().map(Vec::len), Some(2));
         assert_eq!(env["data"]["truncated"], true);
+        assert_eq!(env["outcome_kind"], "partial_success", "{env}");
         assert_eq!(env["budget_consumed"]["polls"], 1);
         // Beside the measured polls, the bounds the statement ran under: the
         // profile's poll quota and this run's --statement-timeout 120 + 5 s.
@@ -5954,6 +6015,312 @@ mod tests {
                 .contains("01b2c3d4-0000-0000-0000-00000000aa01"),
             "{shown}"
         );
+    }
+
+    /// Model the real driver stop after inline partition zero, before the
+    /// next partition is downloaded. The emitted prefix exactly fills its cap.
+    fn capped_prefix(handle: &str) -> Result<CompletedStatement, String> {
+        use franken_snowflake_sqlapi::lifecycle::{Progress, StatementMachine};
+        use franken_snowflake_sqlapi::status::ResponseClass;
+
+        let body = serde_json::json!({
+            "resultSetMetaData": {
+                "numRows": 4,
+                "format": "jsonv2",
+                "rowType": [{ "name": "ID", "type": "FIXED", "nullable": false }],
+                "partitionInfo": [
+                    { "rowCount": 2, "uncompressedSize": 1 },
+                    { "rowCount": 2, "uncompressedSize": 1 }
+                ]
+            },
+            "data": [["1"], ["2"]],
+            "code": "090001",
+            "statementHandle": handle,
+            "statementStatusUrl": format!("/api/v2/statements/{handle}"),
+            "sqlState": "00000",
+            "message": "Statement executed successfully."
+        });
+        let mut machine = StatementMachine::new(PollPlan::default().with_row_cap(Some(2)));
+        let bytes = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+        let progress = machine
+            .on_submit(ResponseClass::Completed, &bytes)
+            .map_err(|error| error.message)?;
+        assert!(matches!(
+            progress,
+            Progress::FetchPartition { partition: 1, .. }
+        ));
+        machine.complete_early().map_err(|error| error.message)
+    }
+
+    fn assert_result_receipt(
+        env: &serde_json::Value,
+        outcome_kind: &str,
+        returned_rows: u64,
+        partitions_fetched: u64,
+        partition_count: u64,
+    ) -> Result<QueryReceiptRecord, String> {
+        let hash = env["receipt_hash"].as_str().ok_or("missing receipt")?;
+        // Reopen the store: this also checks FileCache's replay and candidate
+        // lookup, rather than only an in-memory receipt object.
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let record = store
+            .cache
+            .query_receipt(hash)
+            .map_err(|error| error.to_string())?
+            .ok_or("recorded receipt missing")?;
+        assert_eq!(record.receipt_state, "completed");
+        assert_eq!(
+            record.outcome_kind,
+            if outcome_kind == "success" {
+                "ok"
+            } else {
+                outcome_kind
+            }
+        );
+        assert!(record.is_successful_result_scan_candidate());
+        let receipt: serde_json::Value =
+            serde_json::from_str(&record.receipt.canonical).map_err(|error| error.to_string())?;
+        assert_eq!(receipt["outcome_kind"], outcome_kind, "{receipt}");
+        let completeness = &receipt["result_completeness"];
+        assert_eq!(completeness["returned_rows"], returned_rows, "{receipt}");
+        assert_eq!(
+            completeness["partitions_fetched"], partitions_fetched,
+            "{receipt}"
+        );
+        assert_eq!(
+            completeness["partition_count"], partition_count,
+            "{receipt}"
+        );
+        assert_eq!(
+            completeness["truncated"],
+            outcome_kind == "partial_success",
+            "{receipt}"
+        );
+        let events = store
+            .cache
+            .audit_events()
+            .map_err(|error| error.to_string())?;
+        let event = events
+            .iter()
+            .find(|event| event.receipt_id.as_deref() == Some(hash))
+            .ok_or("receipt audit event missing")?;
+        let audit: serde_json::Value =
+            serde_json::from_str(&event.event_json).map_err(|error| error.to_string())?;
+        assert_eq!(audit["outcome_kind"], outcome_kind, "{audit}");
+        assert_eq!(&audit["result_completeness"], completeness, "{audit}");
+        Ok(record)
+    }
+
+    #[test]
+    fn exact_cap_prefix_reports_partial_and_can_be_refetched_to_completion() -> Result<(), String> {
+        let script = install(
+            "completeness",
+            None,
+            None,
+            vec![
+                Ok(capped_prefix("01b2c3d4-0000-0000-0000-00000000bb01")?),
+                Ok(capped_prefix("01b2c3d4-0000-0000-0000-00000000bb02")?),
+                Ok(completed(
+                    "01b2c3d4-0000-0000-0000-00000000bb03",
+                    &[("ID", "FIXED")],
+                    &[
+                        vec![Some("1")],
+                        vec![Some("2")],
+                        vec![Some("3")],
+                        vec![Some("4")],
+                    ],
+                )),
+            ],
+        );
+        let options = crate::QueryRunOptions {
+            limit: Some("2".to_owned()),
+            ..Default::default()
+        };
+        let outcome = run_query_outcome(
+            OutputFormat::Json,
+            "req-prefix".to_owned(),
+            "completeness".to_owned(),
+            "select id from completeness_test",
+            &options,
+        );
+        assert_eq!(outcome.status, CoreExitCode::Success);
+        let env = envelope(outcome);
+        assert_eq!(env["ok"], true, "{env}");
+        assert_eq!(env["outcome_kind"], "partial_success", "{env}");
+        assert_eq!(env["data"]["row_count"], 4, "{env}");
+        assert_eq!(env["data"]["returned_rows"], 2, "{env}");
+        assert_eq!(env["data"]["truncated"], true, "{env}");
+        let record = assert_result_receipt(&env, "partial_success", 2, 1, 2)?;
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let latest = store
+            .cache
+            .latest_successful_receipt(&record.plan_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("partial receipt not reusable by plan")?;
+        assert_eq!(latest.receipt_id, record.receipt_id);
+
+        let outcome = run_receipt_refetch_outcome(
+            OutputFormat::Json,
+            "req-prefix-refetch".to_owned(),
+            record.receipt_id,
+            None,
+            Some("2"),
+            false,
+        );
+        assert_eq!(outcome.status, CoreExitCode::Success);
+        let refetched = envelope(outcome);
+        assert_eq!(refetched["outcome_kind"], "partial_success", "{refetched}");
+        assert_eq!(refetched["data"]["truncated"], true, "{refetched}");
+        let record = assert_result_receipt(&refetched, "partial_success", 2, 1, 2)?;
+        let outcome = run_receipt_refetch_outcome(
+            OutputFormat::Json,
+            "req-full-refetch".to_owned(),
+            record.receipt_id,
+            None,
+            Some("4"),
+            false,
+        );
+        assert_eq!(outcome.status, CoreExitCode::Success);
+        let full = envelope(outcome);
+        assert_eq!(full["outcome_kind"], "success", "{full}");
+        assert_eq!(full["data"]["truncated"], false, "{full}");
+        assert_result_receipt(&full, "success", 4, 1, 1)?;
+        assert_eq!(script.row_caps(), vec![Some(2), Some(2), Some(4)]);
+        assert_eq!(script.remaining(), 0);
+        let submitted = script.submitted();
+        assert!(
+            submitted[1]
+                .statement
+                .contains("RESULT_SCAN('01b2c3d4-0000-0000-0000-00000000bb01')")
+        );
+        assert!(
+            submitted[2]
+                .statement
+                .contains("RESULT_SCAN('01b2c3d4-0000-0000-0000-00000000bb02')")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finite_sql_limit_and_empty_results_are_complete_at_the_emit_cap() -> Result<(), String> {
+        let cases = [
+            (
+                "req-finite",
+                "select id from completeness_test limit 2",
+                vec![vec![Some("1")], vec![Some("2")]],
+            ),
+            (
+                "req-empty",
+                "select id from completeness_test where false",
+                Vec::new(),
+            ),
+        ];
+        for (request_id, sql, rows) in cases {
+            let script = install(
+                "complete",
+                None,
+                None,
+                vec![Ok(completed(
+                    "01b2c3d4-0000-0000-0000-00000000bb04",
+                    &[("ID", "FIXED")],
+                    &rows,
+                ))],
+            );
+            let options = crate::QueryRunOptions {
+                limit: Some("2".to_owned()),
+                ..Default::default()
+            };
+            let outcome = run_query_outcome(
+                OutputFormat::Json,
+                request_id.to_owned(),
+                "complete".to_owned(),
+                sql,
+                &options,
+            );
+            assert_eq!(outcome.status, CoreExitCode::Success);
+            let env = envelope(outcome);
+            assert_eq!(env["outcome_kind"], "success", "{env}");
+            assert_eq!(env["data"]["truncated"], false, "{env}");
+            assert_eq!(env["data"]["row_count"], rows.len(), "{env}");
+            assert_result_receipt(&env, "success", rows.len() as u64, 1, 1)?;
+            assert_eq!(script.remaining(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_batch_preserves_each_result_completeness_and_partial_receipt() -> Result<(), String> {
+        let results = vec![
+            into_rows(
+                capped_prefix("01b2c3d4-0000-0000-0000-00000000bb05")?,
+                DriverStats::default(),
+                "req-batch-prefix".to_owned(),
+            ),
+            into_rows(
+                completed(
+                    "01b2c3d4-0000-0000-0000-00000000bb06",
+                    &[("ID", "FIXED")],
+                    &[vec![Some("7")]],
+                ),
+                DriverStats::default(),
+                "req-batch-prefix".to_owned(),
+            ),
+        ];
+        let mut parent = into_rows(
+            completed(
+                "01b2c3d4-0000-0000-0000-00000000bb07",
+                &[("STATUS", "TEXT")],
+                &[vec![Some("complete")]],
+            ),
+            DriverStats::default(),
+            "req-batch-prefix".to_owned(),
+        );
+        parent.total_rows = 5;
+        let _script = install("batch-completeness", None, None, Vec::new());
+        let conn = LiveConn::resolve("batch-completeness", &SessionOverrides::default())
+            .map_err(|error| error.to_string())?;
+        let (receipt_hash, warnings) = record_receipt_with_result(
+            "query.run",
+            &conn,
+            "req-batch-prefix",
+            "select id from first_result; select 7",
+            &parent,
+            "statement_executed",
+            serde_json::json!({}),
+            Some(batch_completeness(&results, 2)),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let outcome = batch_success(
+            OutputFormat::Json,
+            "req-batch-prefix".to_owned(),
+            "batch-completeness".to_owned(),
+            &parent,
+            &results,
+            &["select id from first_result", "select 7"],
+            2,
+            RowEncoding::Typed,
+            receipt_hash,
+            warnings,
+            Vec::new(),
+        );
+        assert_eq!(outcome.status, CoreExitCode::Success);
+        let env = envelope(outcome);
+        assert_eq!(env["outcome_kind"], "partial_success", "{env}");
+        assert_eq!(env["data"]["truncated"], true, "{env}");
+        assert_eq!(
+            env["data"]["statements"][0]["outcome_kind"], "partial_success",
+            "{env}"
+        );
+        assert_eq!(env["data"]["statements"][0]["truncated"], true, "{env}");
+        assert_eq!(env["data"]["statements"][0]["returned_rows"], 2, "{env}");
+        assert_eq!(
+            env["data"]["statements"][1]["outcome_kind"], "success",
+            "{env}"
+        );
+        assert_eq!(env["data"]["statements"][1]["truncated"], false, "{env}");
+        assert!(env["warnings"].to_string().contains("statement 1"), "{env}");
+        assert_result_receipt(&env, "partial_success", 3, 2, 3)?;
+        Ok(())
     }
 
     #[test]

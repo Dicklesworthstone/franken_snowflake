@@ -368,8 +368,37 @@ pub struct ExecutionFacts<'a> {
     pub polls: u64,
     pub event_kind: &'a str,
     pub extra: serde_json::Value,
+    /// What reached a bounded result envelope, when the command returns rows.
+    /// Server execution can complete even when the client emits only a prefix.
+    pub result_completeness: Option<ResultCompleteness>,
     /// `None` for a statement that completed with rows; otherwise how it ended.
     pub terminal_failure: Option<TerminalFailure<'a>>,
+}
+
+/// Counts that distinguish a complete server result from the prefix emitted
+/// to a caller. A batch aggregates the counts and records each statement's
+/// own cap separately; its aggregate `row_emit_cap` is therefore absent.
+#[cfg(feature = "live")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ResultCompleteness {
+    pub returned_rows: u64,
+    pub fetched_rows: u64,
+    pub partitions_fetched: u64,
+    pub partition_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_emit_cap: Option<u64>,
+    pub truncated: bool,
+}
+
+#[cfg(feature = "live")]
+impl ResultCompleteness {
+    pub const fn outcome_kind(self) -> &'static str {
+        if self.truncated {
+            "partial_success"
+        } else {
+            "success"
+        }
+    }
 }
 
 /// How a statement ended when it produced no rows: failed, cancelled, or
@@ -397,6 +426,14 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
     };
 
     let created_at_ms = now_unix_ms();
+    let outcome_kind = facts.terminal_failure.map_or_else(
+        || {
+            facts
+                .result_completeness
+                .map_or("success", ResultCompleteness::outcome_kind)
+        },
+        |failure| failure.outcome_kind,
+    );
     let normalized_sql_hash = blake3_hex(facts.sql_preview_redacted);
     let plan_id = blake3_hex(&format!(
         "{}|{}|{}|{}|{}",
@@ -467,7 +504,7 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
         "partitions": partitions_json,
         "columns": columns_json,
         "budget_consumed": { "polls": facts.polls, "rows": facts.row_count },
-        "outcome_kind": facts.terminal_failure.map_or("success", |failure| failure.outcome_kind),
+        "outcome_kind": outcome_kind,
         "created_at_ms": created_at_ms,
         "extra": facts.extra,
         "build": {
@@ -476,8 +513,13 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
             "source_digest": env!("FSNOW_BUILD_SOURCE_DIGEST"),
         },
     });
-    // Only failure receipts carry `error`, so a completed statement's canonical
-    // form (and hash) is unchanged.
+    if let (Some(completeness), Some(body)) = (facts.result_completeness, receipt.as_object_mut()) {
+        body.insert(
+            "result_completeness".to_owned(),
+            serde_json::json!(completeness),
+        );
+    }
+    // Failure receipts carry `error`; a completed result prefix never does.
     let mut crashpack_pointer = None;
     if let (Some(failure), Some(body)) = (facts.terminal_failure, receipt.as_object_mut()) {
         let crashpack_dir = store.dir.join("crashpacks");
@@ -522,10 +564,12 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
         profile_id: facts.profile.to_owned(),
         command_id: facts.command_id.to_owned(),
         trace_id: facts.trace_id.to_owned(),
-        outcome_kind: facts
-            .terminal_failure
-            .map_or("ok", |failure| failure.outcome_kind)
-            .to_owned(),
+        outcome_kind: if outcome_kind == "success" {
+            "ok"
+        } else {
+            outcome_kind
+        }
+        .to_owned(),
         receipt_state: match facts.terminal_failure.map(|failure| failure.outcome_kind) {
             None => "completed",
             Some("cancelled") => "cancelled",
@@ -583,19 +627,26 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
                 content_encoding: None,
             })?;
     }
+    let mut audit = serde_json::json!({
+        "profile_id": facts.profile,
+        "statement_handle": facts.statement_handle,
+        "row_count": facts.row_count,
+        "normalized_sql_hash": normalized_sql_hash,
+        "plan_id": plan_id,
+        "outcome_kind": outcome_kind,
+    });
+    if let (Some(completeness), Some(body)) = (facts.result_completeness, audit.as_object_mut()) {
+        body.insert(
+            "result_completeness".to_owned(),
+            serde_json::json!(completeness),
+        );
+    }
     append_audit(
         store,
         facts.command_id,
         facts.trace_id,
         facts.event_kind,
-        &serde_json::json!({
-            "profile_id": facts.profile,
-            "statement_handle": facts.statement_handle,
-            "row_count": facts.row_count,
-            "normalized_sql_hash": normalized_sql_hash,
-            "plan_id": plan_id,
-            "outcome_kind": facts.terminal_failure.map_or("success", |failure| failure.outcome_kind),
-        }),
+        &audit,
         Some(&receipt_id),
     )?;
     Ok(receipt_id)
@@ -842,6 +893,7 @@ mod tests {
             polls: 2,
             event_kind: "statement_executed",
             extra: serde_json::json!({"note": "unit"}),
+            result_completeness: None,
             terminal_failure: None,
         };
         let hash =

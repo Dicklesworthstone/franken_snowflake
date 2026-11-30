@@ -438,7 +438,9 @@ impl QueryReceiptRecord {
     /// Whether this receipt can seed a RESULT_SCAN lookup.
     #[must_use]
     pub fn is_successful_result_scan_candidate(&self) -> bool {
-        self.outcome_kind == "ok" && self.snowflake_query_id.is_some()
+        matches!(self.outcome_kind.as_str(), "ok" | "partial_success")
+            && self.receipt_state == "completed"
+            && self.snowflake_query_id.is_some()
     }
 }
 
@@ -889,7 +891,9 @@ impl CacheBackend for InMemoryCache {
             .query_receipts
             .borrow()
             .values()
-            .filter(|receipt| receipt.plan_id == plan_id && receipt.outcome_kind == "ok")
+            .filter(|receipt| {
+                receipt.plan_id == plan_id && receipt.is_successful_result_scan_candidate()
+            })
             .max_by_key(|receipt| receipt.created_at_ms)
             .cloned();
         Ok(latest)
@@ -1363,7 +1367,8 @@ impl CacheBackend for FrankenSqliteCache {
                     receipt_state, statement_handle, snowflake_query_id, request_id, row_count, \
                     receipt_json, receipt_hash, receipt_bytes, created_at_ms \
              FROM query_receipts \
-             WHERE plan_id = ?1 AND outcome_kind = 'ok' \
+             WHERE plan_id = ?1 AND outcome_kind IN ('ok', 'partial_success') \
+               AND receipt_state = 'completed' AND snowflake_query_id IS NOT NULL \
              ORDER BY created_at_ms DESC, receipt_id DESC LIMIT 1",
             &[Value::Text(plan_id.to_owned())],
         )?;
@@ -2525,17 +2530,42 @@ mod tests {
     }
 
     #[test]
+    fn partial_success_requires_a_completed_server_result_for_reuse() {
+        for outcome in ["ok", "partial_success"] {
+            let record = sample_receipt("candidate", "plan-a", 10, outcome);
+            assert!(record.is_successful_result_scan_candidate());
+            let mut pending = record.clone();
+            pending.receipt_state = "submitted".to_owned();
+            assert!(!pending.is_successful_result_scan_candidate());
+            let mut no_query = record;
+            no_query.snowflake_query_id = None;
+            assert!(!no_query.is_successful_result_scan_candidate());
+        }
+        for outcome in ["error", "cancelled", "timeout", "running"] {
+            let record = sample_receipt("ineligible", "plan-a", 10, outcome);
+            assert!(!record.is_successful_result_scan_candidate());
+        }
+    }
+
+    #[test]
     fn latest_successful_receipt_uses_plan_and_timestamp() -> CacheResult<()> {
         let cache = InMemoryCache::new();
         cache.append_query_receipt(sample_receipt("older", "plan-a", 10, "ok"))?;
         cache.append_query_receipt(sample_receipt("failed", "plan-a", 30, "error"))?;
         cache.append_query_receipt(sample_receipt("newer", "plan-a", 20, "ok"))?;
+        cache.append_query_receipt(sample_receipt("partial", "plan-a", 25, "partial_success"))?;
+        let mut incomplete = sample_receipt("incomplete", "plan-a", 40, "partial_success");
+        incomplete.receipt_state = "submitted".to_owned();
+        cache.append_query_receipt(incomplete)?;
+        let mut no_query = sample_receipt("no-query", "plan-a", 50, "partial_success");
+        no_query.snowflake_query_id = None;
+        cache.append_query_receipt(no_query)?;
 
         let latest = cache.latest_successful_receipt("plan-a")?;
 
         assert_eq!(
             latest.map(|receipt| receipt.receipt_id),
-            Some("newer".to_owned())
+            Some("partial".to_owned())
         );
         Ok(())
     }
@@ -2949,6 +2979,27 @@ mod frankensqlite_tests {
             cache.append_query_receipt(tampered),
             Err(CacheError::HashMismatch { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_latest_successful_receipt_reuses_completed_partial_results() -> CacheResult<()> {
+        let cache = FrankenSqliteCache::open_memory()?;
+        cache.append_query_receipt(receipt("complete", "ok", 10))?;
+        cache.append_query_receipt(receipt("partial", "partial_success", 20))?;
+        cache.append_query_receipt(receipt("failed", "error", 30))?;
+        let mut incomplete = receipt("incomplete", "partial_success", 40);
+        incomplete.receipt_state = "submitted".to_owned();
+        cache.append_query_receipt(incomplete)?;
+        let mut no_query = receipt("no-query", "partial_success", 50);
+        no_query.snowflake_query_id = None;
+        cache.append_query_receipt(no_query)?;
+        assert_eq!(
+            cache
+                .latest_successful_receipt("plan-1")?
+                .map(|row| row.receipt_id),
+            Some("partial".to_owned())
+        );
         Ok(())
     }
 
