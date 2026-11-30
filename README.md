@@ -748,8 +748,19 @@ that live transport and credentials are required); it never fakes an execution.
 ```bash
 fsnow export plan --profile demo-prod --sql "select * from events" --location @my_stage/exports/run_001 --format jsonl --json
 fsnow export run --profile demo-prod --sql "select * from events limit 1000" --format csv --out events.csv --json
+fsnow export run --profile demo-prod --sql "select * from events" --format jsonl --compression gzip --out events.jsonl.gz --json
 fsnow receipt show 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 --json
 ```
+
+Local CSV and JSONL accept `--compression none` (the default) or `gzip`.
+Gzip encoding streams with the rows; `bytes_written` and the BLAKE3 content
+address cover the complete compressed file, including its trailer. Export
+receipts and the downstream adapter report `content_encoding: "gzip"`, so a
+reader can select the decoder without guessing from the filename. Parquet
+supports `snappy` (the default), `gzip`, or `none` as its internal page codec;
+frame output accepts `none`. Unsupported combinations are refused before a
+statement is submitted. Oversized or incomplete text results leave the existing
+destination intact, including when `--overwrite` was requested.
 
 Receipts, audit events, catalog snapshots, and dataset manifests live in an
 append-only JSONL store under the platform data directory

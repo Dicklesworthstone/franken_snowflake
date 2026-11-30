@@ -464,12 +464,28 @@ pub enum ExportKind {
     CopyInto,
     /// Local CSV writer.
     LocalCsv,
+    /// Local CSV encoded as one complete gzip member.
+    LocalCsvGzip,
     /// Local JSONL writer.
     LocalJsonl,
+    /// Local JSONL encoded as one complete gzip member.
+    LocalJsonlGzip,
     /// Local Parquet writer.
     LocalParquet,
     /// Local columnar frame artifact.
     LocalFrame,
+}
+
+impl ExportKind {
+    /// Whole-file content encoding. Parquet page compression is internal to
+    /// the format and does not make the artifact a gzip file.
+    #[must_use]
+    pub const fn content_encoding(&self) -> Option<&'static str> {
+        match self {
+            Self::LocalCsvGzip | Self::LocalJsonlGzip => Some("gzip"),
+            _ => None,
+        }
+    }
 }
 
 /// Content-addressed export record.
@@ -1791,7 +1807,9 @@ fn export_kind_to_str(value: &ExportKind) -> &'static str {
     match value {
         ExportKind::CopyInto => "copy_into",
         ExportKind::LocalCsv => "local_csv",
+        ExportKind::LocalCsvGzip => "local_csv_gzip",
         ExportKind::LocalJsonl => "local_jsonl",
+        ExportKind::LocalJsonlGzip => "local_jsonl_gzip",
         ExportKind::LocalParquet => "local_parquet",
         ExportKind::LocalFrame => "local_frame",
     }
@@ -1802,7 +1820,9 @@ fn export_kind_from_str(value: &str) -> CacheResult<ExportKind> {
     match value {
         "copy_into" => Ok(ExportKind::CopyInto),
         "local_csv" => Ok(ExportKind::LocalCsv),
+        "local_csv_gzip" => Ok(ExportKind::LocalCsvGzip),
         "local_jsonl" => Ok(ExportKind::LocalJsonl),
+        "local_jsonl_gzip" => Ok(ExportKind::LocalJsonlGzip),
         "local_parquet" => Ok(ExportKind::LocalParquet),
         "local_frame" => Ok(ExportKind::LocalFrame),
         _ => Err(CacheError::InvalidRow {

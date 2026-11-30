@@ -3272,7 +3272,7 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "compression",
                 "string",
                 false,
-                "none, gzip, or snappy for parquet (--compression)",
+                "CSV/JSONL: none (default) or gzip; Parquet: snappy (default), gzip, or none; frame: none (--compression)",
             ),
             input(
                 "out",

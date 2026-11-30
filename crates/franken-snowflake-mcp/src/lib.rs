@@ -1287,7 +1287,7 @@ mod fastmcp_surface {
                 ),
                 ParamSpec::string_enum(
                     "compression",
-                    "Compression for parquet export: snappy (default), gzip, or none.",
+                    "CSV/JSONL: none (default) or gzip. Parquet: snappy (default), gzip, or none. Frame: none.",
                     false,
                     &["snappy", "gzip", "none"],
                 ),

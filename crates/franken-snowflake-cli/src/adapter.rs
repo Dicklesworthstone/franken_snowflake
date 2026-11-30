@@ -187,8 +187,8 @@ fn outcome(kind: &str) -> OutcomeKind {
 fn export_format(kind: &ExportKind) -> Option<ExportFormatContract> {
     match kind {
         ExportKind::CopyInto => Some(ExportFormatContract::CopyInto),
-        ExportKind::LocalCsv => Some(ExportFormatContract::Csv),
-        ExportKind::LocalJsonl => Some(ExportFormatContract::Jsonl),
+        ExportKind::LocalCsv | ExportKind::LocalCsvGzip => Some(ExportFormatContract::Csv),
+        ExportKind::LocalJsonl | ExportKind::LocalJsonlGzip => Some(ExportFormatContract::Jsonl),
         ExportKind::LocalParquet => Some(ExportFormatContract::Parquet),
         ExportKind::LocalFrame => None,
     }
@@ -479,6 +479,7 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
                 export_id: export_id.to_owned(),
                 receipt_hash: ReceiptHash::new(record.receipt_id.clone()),
                 format,
+                content_encoding: record.export_kind.content_encoding().map(str::to_owned),
                 target_uri_redacted: redact(&record.target_uri_redacted).into_owned(),
                 content_address: address_ref(&record.content_address),
                 row_count: record.row_count,

@@ -61,7 +61,7 @@ use franken_snowflake_core::outcome::{DataSource, OutcomeKind};
 use franken_snowflake_core::redact::redact;
 use franken_snowflake_core::typed::{ColumnCodec, JsonRepr, TYPED_ROW_ENCODING, WIRE_ROW_ENCODING};
 use franken_snowflake_export::{
-    CopySource, ExportColumn, ExportReceipt, StreamingTextExport, TextFormat,
+    CopySource, ExportColumn, ExportReceipt, StreamingTextExport, TextCompression, TextFormat,
 };
 use franken_snowflake_http::{
     AuthorizationDescriptor, CancelHttpRequest, SnowflakeAuthTokenType, SnowflakeEndpoint,
@@ -1961,6 +1961,29 @@ pub fn export_run_outcome(
             "format `frame` requires rebuild with --features frankenpandas",
         ));
     }
+    let text_compression = if matches!(export_format, "csv" | "jsonl" | "frame") {
+        match spec
+            .compression
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("none") | Some("uncompressed") => TextCompression::None,
+            Some("gzip") if export_format != "frame" => TextCompression::Gzip,
+            Some(other) => {
+                let supported = if export_format == "frame" {
+                    "none"
+                } else {
+                    "none (default) or gzip"
+                };
+                return fail(&usage(&format!(
+                    "Unknown --compression `{other}` for {export_format}; use {supported}."
+                )));
+            }
+        }
+    } else {
+        TextCompression::None
+    };
     // Refuse unsupported encodings before resolving credentials or submitting SQL.
     let parquet_options = if export_format == "parquet" {
         let compression = match spec
@@ -1986,6 +2009,12 @@ pub fn export_run_outcome(
         })
     } else {
         None
+    };
+    let compression_label = match parquet_options.as_ref().map(|options| options.compression) {
+        Some(franken_snowflake_export::ParquetCompression::Snappy) => "snappy",
+        Some(franken_snowflake_export::ParquetCompression::Gzip) => "gzip",
+        Some(franken_snowflake_export::ParquetCompression::Uncompressed) => "none",
+        None => text_compression.as_str(),
     };
     let conn = match LiveConn::resolve(&profile, &SessionOverrides::default()) {
         Ok(conn) => conn
@@ -2021,7 +2050,10 @@ pub fn export_run_outcome(
             &conn,
             &sql,
             file,
-            text_format,
+            TextExportOptions {
+                format: text_format,
+                compression: text_compression,
+            },
             max_rows,
             &target_label,
             created_at_ms,
@@ -2204,6 +2236,7 @@ pub fn export_run_outcome(
         "export_written",
         serde_json::json!({
             "format": export_format,
+            "compression": compression_label,
             "export_id": receipt.export_id,
             "content_hash": receipt.content_address.digest_hex,
             "byte_len": receipt.content_address.byte_len,
@@ -2214,7 +2247,11 @@ pub fn export_run_outcome(
         let record = ExportRecord {
             export_id: receipt.export_id.clone(),
             receipt_id: receipt_id.clone(),
-            export_kind: if export_format == "csv" {
+            export_kind: if export_format == "csv" && text_compression == TextCompression::Gzip {
+                ExportKind::LocalCsvGzip
+            } else if export_format == "jsonl" && text_compression == TextCompression::Gzip {
+                ExportKind::LocalJsonlGzip
+            } else if export_format == "csv" {
                 ExportKind::LocalCsv
             } else if export_format == "parquet" {
                 ExportKind::LocalParquet
@@ -2245,6 +2282,7 @@ pub fn export_run_outcome(
         json_object(vec![
             ("profile_id", json_string(profile.clone())),
             ("format", json_string(export_format)),
+            ("compression", json_string(compression_label)),
             ("out", json_string(target_label)),
             (
                 "resolved_path",
@@ -2542,8 +2580,14 @@ pub fn text_index_outcome(
 
 /// Writes a streaming CSV/JSONL export as rows arrive; refuses once the
 /// export would pass `--max-rows` (the driver then cancels the statement).
-struct ExportSink {
+#[derive(Clone, Copy)]
+struct TextExportOptions {
     format: TextFormat,
+    compression: TextCompression,
+}
+
+struct ExportSink {
+    options: TextExportOptions,
     file: Option<crate::export_path::ArtifactFile>,
     writer: Option<StreamingTextExport<crate::export_path::ArtifactFile>>,
     max_rows: usize,
@@ -2554,6 +2598,15 @@ impl ExportSink {
         &mut self,
         result_set: &ResultSet,
     ) -> Result<&mut StreamingTextExport<crate::export_path::ArtifactFile>, SnowflakeError> {
+        let total_rows = u64::try_from(result_set.result_set_meta_data.num_rows).map_err(|_| {
+            SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "the export result reported a negative row count",
+            )
+        })?;
+        if total_rows > u64::try_from(self.max_rows).unwrap_or(u64::MAX) {
+            return Err(max_rows_error(self.max_rows));
+        }
         let export_error = |error: franken_snowflake_export::ExportError| {
             SnowflakeError::new(
                 SnowflakeErrorCode::UsageError,
@@ -2580,8 +2633,15 @@ impl ExportSink {
                     "the export file is already in use",
                 ));
             };
-            self.writer =
-                Some(StreamingTextExport::new(self.format, columns, file).map_err(export_error)?);
+            self.writer = Some(
+                StreamingTextExport::with_compression(
+                    self.options.format,
+                    columns,
+                    file,
+                    self.options.compression,
+                )
+                .map_err(export_error)?,
+            );
         }
         self.writer.as_mut().ok_or_else(|| {
             SnowflakeError::new(SnowflakeErrorCode::Internal, "the export writer is missing")
@@ -2624,6 +2684,7 @@ impl RowSink for ExportSink {
         if written.saturating_add(row_count) > max_rows {
             return Some(Err(max_rows_error(max_rows)));
         }
+        let before = writer.rows_written();
         for partition_bytes in raw_partitions {
             if let Err(error) = writer.write_raw_partition(partition_bytes) {
                 return Some(Err(SnowflakeError::new(
@@ -2631,6 +2692,14 @@ impl RowSink for ExportSink {
                     format!("local export failed: {error}"),
                 )));
             }
+        }
+        if writer.rows_written().checked_sub(before)
+            != Some(u64::try_from(row_count).unwrap_or(u64::MAX))
+        {
+            return Some(Err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "the export partition row count disagrees with the delivered result",
+            )));
         }
         Some(Ok(()))
     }
@@ -2720,13 +2789,13 @@ fn stream_text_export(
     conn: &LiveConn,
     sql: &str,
     file: crate::export_path::ArtifactFile,
-    format: TextFormat,
+    options: TextExportOptions,
     max_rows: usize,
     target_label: &str,
     created_at_ms: u64,
 ) -> Result<(LiveRows, ExportReceipt, String), SnowflakeError> {
     let sink = ExportSink {
-        format,
+        options,
         file: Some(file),
         writer: None,
         max_rows,
@@ -2738,6 +2807,14 @@ fn stream_text_export(
             "the statement completed without result metadata",
         ));
     };
+    if rows.completed.is_partial()
+        || u64::try_from(rows.total_rows).ok() != Some(writer.rows_written())
+    {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UpstreamError,
+            "the text export did not receive the complete result; no artifact was published",
+        ));
+    }
     let (file, receipt, log_line) = writer
         .finish(target_label.to_owned(), created_at_ms)
         .map_err(|error| {
@@ -6848,6 +6925,128 @@ mod tests {
             Some(64),
             "{env}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scripted_gzip_text_exports_publish_verified_bytes_and_refuse_unsupported_codecs()
+    -> Result<(), String> {
+        for format in ["csv", "jsonl"] {
+            let script = install(
+                "gzip_demo",
+                None,
+                None,
+                vec![Ok(completed(
+                    "01b2c3d4-0000-0000-0000-00000000ff04",
+                    &[("DATE", "DATE"), ("NAME", "TEXT")],
+                    &[vec![Some("18262"), Some("alpha")], vec![None, Some("")]],
+                ))],
+            );
+            let out = std::env::temp_dir().join(format!(
+                "fsnow-scripted-gzip-{}-{}.{format}.gz",
+                std::process::id(),
+                local_store::now_unix_ms()
+            ));
+            let spec = |compression: &str| ExportPlanSpec {
+                profile: Some("gzip_demo".to_owned()),
+                sql: Some("select event_date, name from events".to_owned()),
+                format: Some(format.to_owned()),
+                compression: Some(compression.to_owned()),
+                ..Default::default()
+            };
+            let refused = envelope(export_run_outcome(
+                OutputFormat::Json,
+                "req-export-codec-refused".to_owned(),
+                spec("snappy"),
+                Some(out.display().to_string()),
+                false,
+            ));
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert!(refused.to_string().contains("--compression"));
+            assert!(
+                script.submitted().is_empty(),
+                "invalid codecs must cost no query"
+            );
+            assert!(!out.exists());
+            let env = envelope(export_run_outcome(
+                OutputFormat::Json,
+                "req-export-gzip".to_owned(),
+                spec("gzip"),
+                Some(out.display().to_string()),
+                false,
+            ));
+            assert_eq!(env["ok"], true, "{env}");
+            assert_eq!(env["data"]["compression"], "gzip");
+            assert_eq!(env["data"]["streamed"], true);
+            let bytes = std::fs::read(&out).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&out);
+            assert_eq!(env["data"]["bytes_written"], bytes.len());
+            let receipt: ExportReceipt =
+                serde_json::from_value(env["data"]["export_receipt"].clone())
+                    .map_err(|e| e.to_string())?;
+            receipt
+                .content_address
+                .verify(&bytes)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(receipt.content_encoding.as_deref(), Some("gzip"));
+            assert_eq!(receipt.row_count, Some(2));
+            let decoded =
+                franken_snowflake_export::gzip_decompress(&bytes).map_err(|e| e.to_string())?;
+            if format == "csv" {
+                assert_eq!(decoded, b"DATE,NAME\n2020-01-01,alpha\n,\n");
+            } else {
+                assert_eq!(decoded, b"{\"DATE\":\"2020-01-01\",\"NAME\":\"alpha\"}\n{\"DATE\":null,\"NAME\":\"\"}\n");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gzip_text_export_never_publishes_incomplete_rows_or_replaces_an_existing_artifact()
+    -> Result<(), String> {
+        let out = std::env::temp_dir().join(format!(
+            "fsnow-scripted-incomplete-gzip-{}-{}.csv.gz",
+            std::process::id(),
+            local_store::now_unix_ms()
+        ));
+        let incumbent = b"previous complete export";
+        std::fs::write(&out, incumbent).map_err(|e| e.to_string())?;
+        for (case, total_rows, raw_rows) in [
+            ("partial", 2, br#"[["1"]]"#.as_slice()),
+            ("raw_count", 1, br#"[["1"],["2"]]"#.as_slice()),
+            ("row_limit", 20, br#"[["1"]]"#.as_slice()),
+        ] {
+            let mut done = completed(
+                "01b2c3d4-0000-0000-0000-00000000ff05",
+                &[("ID", "FIXED")],
+                &[vec![Some("1")]],
+            );
+            done.result_set.result_set_meta_data.num_rows = total_rows;
+            done.raw_partitions = vec![raw_rows.to_vec()];
+            install("incomplete_gzip", None, None, vec![Ok(done)]);
+            let env = envelope(export_run_outcome(
+                OutputFormat::Json,
+                format!("req-export-gzip-{case}"),
+                ExportPlanSpec {
+                    profile: Some("incomplete_gzip".to_owned()),
+                    sql: Some("select id from events".to_owned()),
+                    format: Some("csv".to_owned()),
+                    compression: Some("gzip".to_owned()),
+                    max_rows: Some("10".to_owned()),
+                    overwrite: true,
+                    ..Default::default()
+                },
+                Some(out.display().to_string()),
+                false,
+            ));
+            assert_eq!(env["ok"], false, "{case}: {env}");
+            assert_eq!(
+                std::fs::read(&out).map_err(|e| e.to_string())?,
+                incumbent,
+                "{case}"
+            );
+        }
+        let _ = std::fs::remove_file(out);
         Ok(())
     }
 

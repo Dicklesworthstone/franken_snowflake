@@ -334,6 +334,9 @@ pub struct ContentExportContract {
     pub receipt_hash: ReceiptHash,
     /// Export format.
     pub format: ExportFormatContract,
+    /// Whole-file content encoding, such as gzip, applied to that format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<String>,
     /// Redacted target URI.
     pub target_uri_redacted: String,
     /// Artifact address.
@@ -1080,6 +1083,7 @@ pub mod fixtures {
                     export_id: export_id.to_owned(),
                     receipt_hash: fixture_receipt(),
                     format: ExportFormatContract::Jsonl,
+                    content_encoding: None,
                     target_uri_redacted: "file://[redacted-path]/fixture.jsonl".to_owned(),
                     content_address: fixture_address("content export"),
                     row_count: Some(3),
