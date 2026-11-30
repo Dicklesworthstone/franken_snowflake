@@ -1676,7 +1676,8 @@ role = "time_index"
         request.from = Some("2026-01-01".to_owned());
         request.to = Some("2026-12-31".to_owned());
         assert!(
-            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request).is_err()
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+                .is_err()
         );
 
         let entry = overlay_for(&overlay, &manifest)
@@ -1718,7 +1719,13 @@ role = "time_index"
         }
         let columns = vec![
             column("events_daily", "ACCOUNT_ID", 1, "TEXT", DtypeClass::String),
-            column("events_daily", "CUSTOMER_ID", 2, "NUMBER", DtypeClass::Number),
+            column(
+                "events_daily",
+                "CUSTOMER_ID",
+                2,
+                "NUMBER",
+                DtypeClass::Number,
+            ),
             column(
                 "events_daily",
                 "CREATED_AT",

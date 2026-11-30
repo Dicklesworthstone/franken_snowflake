@@ -116,7 +116,7 @@ const CANCEL_BODY_PREVIEW_BYTES: usize = 512;
 
 #[derive(Default)]
 struct QueryRequestOptions {
-    /// A fixed SQL API `requestId` (confirmed writes); a fresh one otherwise.
+    /// A fixed SQL API `requestId` (all authorized writes); a fresh one otherwise.
     sql_api_request_id: Option<String>,
     bindings: Option<BTreeMap<String, Binding>>,
     query_tag: Option<String>,
@@ -845,7 +845,7 @@ pub struct AuthorizedWrite<'a> {
     pub statement_kind: &'a str,
     /// Coarse safety class token (e.g. `dml`, `external_file`).
     pub safety_class: &'a str,
-    /// The write-intent ladder receipt / idempotency id (non-secret).
+    /// The write-intent ladder receipt / SQL API request id (non-secret).
     pub idempotency_request_id: String,
     /// For a confirmed write: the dry run's id, submitted as the SQL API
     /// `requestId` with `retry=true` so a replay cannot write twice.
@@ -916,26 +916,47 @@ pub fn run_write_outcome(
             );
         }
     };
-    // Audit every attempt before it leaves the process, so an indeterminate
-    // outcome (a killed process, a lost response) still leaves a record.
-    if let Ok(store) = local_store::open_store() {
-        let _ = local_store::append_audit(
-            &store,
+    // The ladder's audit intent is not evidence that the store accepted a
+    // record. Refuse before transport if this append fails, and record the
+    // actual SQL API requestId even for a write without a confirmation token.
+    // An indeterminate outcome (a killed process, a lost response) can then be
+    // correlated with the submission that really left the process.
+    let audited = local_store::open_store()
+        .map_err(|error| error.message())
+        .and_then(|store| {
+            local_store::append_audit(
+                &store,
+                "query.write",
+                &request_id,
+                "write_submitted",
+                &serde_json::json!({
+                    "profile_id": profile,
+                    "statement_kind": write.statement_kind,
+                    "idempotency_request_id": write.idempotency_request_id,
+                    "sql_api_request_id": write.idempotency_request_id,
+                    "sql_preview_redacted": crate::compact_sql(&redact(write.sql)),
+                }),
+                None,
+            )
+            .map_err(|error| error.to_string())
+        });
+    if let Err(message) = audited {
+        return failure_outcome(
+            format,
             "query.write",
-            &request_id,
-            "write_submitted",
-            &serde_json::json!({
-                "profile_id": profile,
-                "statement_kind": write.statement_kind,
-                "idempotency_request_id": write.idempotency_request_id,
-                "sql_api_request_id": write.confirmed_request_id,
-                "sql_preview_redacted": crate::compact_sql(&redact(write.sql)),
-            }),
-            None,
+            "fsnow.query.write.v1",
+            request_id,
+            profile,
+            &SnowflakeError::new(
+                SnowflakeErrorCode::CacheError,
+                format!(
+                    "write not submitted: the required audit record could not be saved: {message}"
+                ),
+            ),
         );
     }
     let options = QueryRequestOptions {
-        sql_api_request_id: write.confirmed_request_id.clone(),
+        sql_api_request_id: Some(write.idempotency_request_id.clone()),
         ..QueryRequestOptions::default()
     };
     match execute_authorized_write(&conn, write.grant, write.sql, options) {
@@ -6881,14 +6902,15 @@ mod tests {
         };
         let script = install("demo", None, None, vec![rows_inserted(), rows_inserted()]);
         let confirm_id = local_store::random_id().unwrap();
+        let bare_id = local_store::random_id().unwrap();
         let grant = crate::tests::authorized_insert().unwrap();
-        let write = |confirmed: Option<String>| AuthorizedWrite {
+        let write = |id: &str, confirmed: bool| AuthorizedWrite {
             grant: &grant,
             sql: "insert into t values (1)",
             statement_kind: "insert",
             safety_class: "dml",
-            idempotency_request_id: confirm_id.clone(),
-            confirmed_request_id: confirmed,
+            idempotency_request_id: id.to_owned(),
+            confirmed_request_id: confirmed.then(|| id.to_owned()),
             database: None,
             schema: None,
         };
@@ -6896,14 +6918,14 @@ mod tests {
             OutputFormat::Json,
             "req-write-1".to_owned(),
             "demo".to_owned(),
-            &write(Some(confirm_id.clone())),
+            &write(&confirm_id, true),
         ));
         assert_eq!(confirmed["ok"], true, "{confirmed}");
         let bare = envelope(run_write_outcome(
             OutputFormat::Json,
             "req-write-2".to_owned(),
             "demo".to_owned(),
-            &write(None),
+            &write(&bare_id, false),
         ));
         assert_eq!(bare["ok"], true, "{bare}");
         let ids = script.request_ids();
@@ -6912,12 +6934,19 @@ mod tests {
             ids[0], confirm_id,
             "the confirmed write reuses its dry run's id"
         );
-        assert_ne!(ids[1], confirm_id, "a bare write gets a fresh id");
+        assert_eq!(ids[1], bare_id, "a bare write submits its ladder's id");
+        assert_ne!(ids[1], confirm_id, "a new write has its own id");
+        assert_eq!(bare["data"]["idempotency_request_id"], bare_id);
+        assert_eq!(bare["data"]["sql_api_request_id"], bare_id);
         let store = local_store::open_store().unwrap();
         assert_eq!(
             local_store::confirmation_consumed_by(&store, &confirm_id).as_deref(),
             confirmed["receipt_hash"].as_str(),
             "the completed confirmed write is recorded against its receipt"
+        );
+        assert_eq!(
+            local_store::confirmation_consumed_by(&store, &bare_id),
+            None
         );
     }
 

@@ -2259,6 +2259,8 @@ fn a_confirmed_write_submits_its_dry_run_id_and_is_single_use() {
     assert_eq!(seen[0].query("requestId"), Some(id.as_str()), "{seen:?}");
     assert_eq!(seen[0].query("retry"), Some("true"), "{seen:?}");
     assert_eq!(seen[0].body_json()["statement"], sql);
+    assert_eq!(confirmed.envelope["data"]["idempotency_request_id"], id);
+    assert_eq!(confirmed.envelope["data"]["sql_api_request_id"], id);
     let ledger = fs::read_to_string(h.dir.join("store").join("query_audit_log.jsonl"))
         .expect("audit ledger");
     assert!(ledger.contains("write_submitted"), "{ledger}");
@@ -2275,6 +2277,118 @@ fn a_confirmed_write_submits_its_dry_run_id_and_is_single_use() {
         1,
         "the replay never reached the server"
     );
+}
+
+/// The audit rung must succeed before a mutation reaches the socket. A
+/// writable data directory alone says nothing about the audit log inside it.
+#[test]
+fn a_write_with_an_unwritable_audit_log_never_submits() {
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_submit() {
+            return inserted_one("01b2c3d4-0000-0000-0000-00000000f114");
+        }
+        not_found()
+    });
+    let h = Harness::new("write-audit-failure", &cert);
+    // A directory in place of the ledger fails on every platform, including
+    // privileged test runners that can write through read-only permissions.
+    fs::create_dir(h.dir.join("store").join("query_audit_log.jsonl"))
+        .expect("plant an unwritable audit log");
+    let args = [
+        "query",
+        "write",
+        "--profile",
+        "sock",
+        "--sql",
+        "insert into t values (1)",
+        "--json",
+    ];
+    let output = h
+        .command(server.port, &args)
+        .env("FRANKEN_SNOWFLAKE_SOCK_WRITE_ENABLED", "true")
+        .output()
+        .expect("spawn");
+    let run = h.finish(&args, output);
+    assert_eq!(run.exit, 7, "{}", run.context());
+    assert_eq!(run.envelope["ok"], false, "{}", run.context());
+    assert_eq!(run.envelope["error"]["code"], "FSNOW-7001");
+    assert!(
+        run.envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("write not submitted")),
+        "{}",
+        run.context()
+    );
+    assert!(run.envelope["receipt_hash"].is_null());
+    assert!(
+        server.seen().is_empty(),
+        "no mutation may reach the server without its required audit record"
+    );
+}
+
+/// A bare write must use its ladder id on the wire and persist that exact id
+/// before sending, so a lost response still leaves a usable submission record.
+#[test]
+fn a_bare_write_records_its_actual_request_id_before_submitting() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f115";
+    let cert = TestCert::mint();
+    let h = Harness::new("write-audit-identity", &cert);
+    let ledger_path = h.dir.join("store").join("query_audit_log.jsonl");
+    let audit_at_submit = Arc::new(Mutex::new(None));
+    let captured_audit = Arc::clone(&audit_at_submit);
+    let server = MockServer::start(&cert, move |request, _| {
+        if request.is_submit() {
+            *captured_audit.lock().expect("audit capture") = fs::read_to_string(&ledger_path).ok();
+            return inserted_one(HANDLE);
+        }
+        not_found()
+    });
+    let args = [
+        "query",
+        "write",
+        "--profile",
+        "sock",
+        "--sql",
+        "insert into t values (1)",
+        "--json",
+    ];
+    let output = h
+        .command(server.port, &args)
+        .env("FRANKEN_SNOWFLAKE_SOCK_WRITE_ENABLED", "true")
+        .output()
+        .expect("spawn");
+    let run = h.finish(&args, output);
+    assert_eq!(run.exit, 0, "{}", run.context());
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let id = seen[0].query("requestId").expect("SQL API requestId");
+    assert_eq!(seen[0].query("retry"), Some("true"));
+    assert_eq!(run.envelope["data"]["idempotency_request_id"], id);
+    assert_eq!(run.envelope["data"]["sql_api_request_id"], id);
+
+    let ledger = audit_at_submit
+        .lock()
+        .expect("audit capture")
+        .clone()
+        .expect("the ledger existed before the server received the write");
+    let event = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("audit record"))
+        .find(|line| line["r"]["event_kind"] == "write_submitted")
+        .expect("submission was recorded before transport");
+    let payload: serde_json::Value =
+        serde_json::from_str(event["r"]["event_json"].as_str().expect("event payload"))
+            .expect("event JSON");
+    assert_eq!(payload["idempotency_request_id"], id);
+    assert_eq!(payload["sql_api_request_id"], id);
+
+    let receipts = fs::read_to_string(h.dir.join("store").join("query_receipts.jsonl"))
+        .expect("persisted receipt");
+    let receipt: serde_json::Value =
+        serde_json::from_str(receipts.lines().next().expect("receipt line")).expect("receipt JSON");
+    assert_eq!(receipt["r"]["request_id"], id);
+    assert_eq!(receipt["r"]["receipt_id"], run.envelope["receipt_hash"]);
 }
 
 /// Key-pair JWT: a 401 on submit re-signs once and resubmits with the same

@@ -21,6 +21,11 @@ unloads `WRITE_ALLOW_EXTERNAL=true`, and `WRITE_ALLOWED_KINDS` restricts kinds;
 `PUT`/`GET`/`USE`/`ALTER SESSION`/transactions/`SET` are refused (FSNOW-3010).
 Every attempt (dry run, refusal, submission, result) is appended to the local
 audit ledger, and a write does not proceed when the ledger cannot be written.
+The submission record must be appended successfully before transport begins;
+an unavailable or unwritable ledger returns `FSNOW-7001` without submitting SQL.
+Bare writes and confirmed writes both send the exact id recorded by the ladder
+and the audit event as the SQL API `requestId`, so the event can identify a
+submission even when its response is lost.
 The allowlist rung is derived from the classified kind unless
 `WRITE_ALLOWED_KINDS` is set. The
 "Non-Goals" and "future" language below describes the original deferral and is
