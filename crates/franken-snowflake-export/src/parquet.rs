@@ -563,13 +563,13 @@ fn emit_snappy_literal(lit: &[u8], out: &mut Vec<u8>) {
     }
     if len <= 60 {
         out.push((len.saturating_sub(1) as u8) << 2);
-    } else if len <= 256 {
-        out.push(0xF0);
-        out.push(len.saturating_sub(1) as u8);
     } else {
-        out.push(0xF4);
-        let val = len.saturating_sub(1) as u16;
-        out.extend_from_slice(&val.to_le_bytes());
+        // Snappy literals encode (length - 1) in 1 to 4 little-endian bytes.
+        // A two-byte prefix alone truncates incompressible pages above 64 KiB.
+        let value = len.saturating_sub(1) as u32;
+        let width = ((32 - value.leading_zeros()).max(1).div_ceil(8)) as usize;
+        out.push(((59 + width) as u8) << 2);
+        out.extend_from_slice(&value.to_le_bytes()[..width]);
     }
     out.extend_from_slice(lit);
 }
@@ -604,17 +604,23 @@ pub fn snappy_decompress(compressed: &[u8]) -> ExportResult<Vec<u8>> {
                 let raw_len = (tag_byte >> 2) as usize;
                 let lit_len = if raw_len < 60 {
                     raw_len.saturating_add(1)
-                } else if raw_len == 60 {
-                    (reader.read_byte()? as usize).saturating_add(1)
-                } else if raw_len == 61 {
-                    let b0 = reader.read_byte()? as usize;
-                    let b1 = reader.read_byte()? as usize;
-                    (b0 | (b1 << 8)).saturating_add(1)
                 } else {
-                    return Err(ExportError::Sink {
-                        message: "large literal lengths not supported".to_owned(),
-                    });
+                    let mut value = 0_u32;
+                    for byte in 0..(raw_len - 59) {
+                        value |= u32::from(reader.read_byte()?) << (byte * 8);
+                    }
+                    usize::try_from(value)
+                        .ok()
+                        .and_then(|value| value.checked_add(1))
+                        .ok_or_else(|| parquet_size_error("Snappy literal length overflow"))?
                 };
+                if lit_len > reader.remaining()
+                    || lit_len > uncompressed_len.saturating_sub(out.len())
+                {
+                    return Err(parquet_size_error(
+                        "Snappy literal exceeds its declared size",
+                    ));
+                }
                 for _ in 0..lit_len {
                     out.push(reader.read_byte()?);
                 }
@@ -659,6 +665,11 @@ pub fn snappy_decompress(compressed: &[u8]) -> ExportResult<Vec<u8>> {
         }
     }
 
+    if out.len() != uncompressed_len || reader.remaining() != 0 {
+        return Err(parquet_size_error(
+            "Snappy block length does not match its declared size",
+        ));
+    }
     Ok(out)
 }
 
@@ -1178,14 +1189,53 @@ impl ColumnStats {
     }
 
     pub fn update_str(&mut self, val: &str) {
-        self.min_str = Some(match &self.min_str {
-            Some(curr) if curr.as_str() <= val => curr.clone(),
-            _ => val.to_owned(),
-        });
-        self.max_str = Some(match &self.max_str {
-            Some(curr) if curr.as_str() >= val => curr.clone(),
-            _ => val.to_owned(),
-        });
+        if self.min_str.as_deref().is_none_or(|current| val < current) {
+            self.min_str = Some(val.to_owned());
+        }
+        if self.max_str.as_deref().is_none_or(|current| val > current) {
+            self.max_str = Some(val.to_owned());
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.null_count += other.null_count;
+        for value in [other.min_i64, other.max_i64].into_iter().flatten() {
+            self.update_i64(value);
+        }
+        for value in [other.min_i32, other.max_i32].into_iter().flatten() {
+            self.update_i32(value);
+        }
+        for value in [other.min_f64, other.max_f64].into_iter().flatten() {
+            self.update_f64(value);
+        }
+        if let Some(value) = other.min_str {
+            if self.min_str.as_ref().is_none_or(|current| &value < current) {
+                self.min_str = Some(value);
+            }
+        }
+        if let Some(value) = other.max_str {
+            if self.max_str.as_ref().is_none_or(|current| &value > current) {
+                self.max_str = Some(value);
+            }
+        }
+    }
+
+    fn bound_metadata(&mut self) {
+        // Statistics are optional. Omit large string bounds rather than
+        // retaining result-sized text in the per-row-group footer metadata.
+        const MAX_STATISTIC_BYTES: usize = 1024;
+        if self
+            .min_str
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_STATISTIC_BYTES)
+            || self
+                .max_str
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_STATISTIC_BYTES)
+        {
+            self.min_str = None;
+            self.max_str = None;
+        }
     }
 }
 
@@ -1213,6 +1263,11 @@ impl ParquetColumnBuilder {
     fn push_cell(&mut self, cell: Option<&str>) -> ExportResult<()> {
         match cell {
             None => {
+                if !self.desc.nullable {
+                    return Err(parquet_size_error(
+                        "a required Parquet column contains null",
+                    ));
+                }
                 self.defs.push(0_u8);
                 self.stats.null_count = self.stats.null_count.saturating_add(1);
             }
@@ -1253,6 +1308,38 @@ impl ParquetColumnBuilder {
             }
         }
         Ok(())
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        self.stats.merge(std::mem::take(&mut other.stats));
+        if self.defs.is_empty() {
+            self.defs = std::mem::take(&mut other.defs);
+        } else {
+            self.defs.append(&mut other.defs);
+        }
+        if self.values.is_empty() {
+            self.values = std::mem::take(&mut other.values);
+        } else {
+            self.values.append(&mut other.values);
+        }
+        if self.bool_bits.is_empty() {
+            self.bool_bits = std::mem::take(&mut other.bool_bits);
+        } else {
+            self.bool_bits.append(&mut other.bool_bits);
+        }
+    }
+
+    fn retained_buffer_capacity(&self) -> usize {
+        self.defs
+            .capacity()
+            .saturating_add(self.values.capacity())
+            .saturating_add(self.bool_bits.capacity())
+    }
+
+    fn release_empty_buffers(&mut self) {
+        self.defs = Vec::new();
+        self.values = Vec::new();
+        self.bool_bits = Vec::new();
     }
 
     fn finish(mut self) -> (Vec<u8>, ColumnStats) {
@@ -1590,27 +1677,39 @@ pub struct WrittenColumnChunk {
     pub stats: ColumnStats,
 }
 
+#[derive(Debug)]
+struct WrittenRowGroup {
+    chunks: Vec<WrittenColumnChunk>,
+    rows: i64,
+    total_uncompressed_size: i64,
+    total_compressed_size: i64,
+}
+
 fn serialize_file_metadata(
-    chunks: &[WrittenColumnChunk],
+    plans: &[ParquetColumnPlan],
+    groups: &[WrittenRowGroup],
     total_rows: i64,
     options: &ParquetWriterOptions,
-) -> Vec<u8> {
+) -> ExportResult<Vec<u8>> {
+    let column_count =
+        i32::try_from(plans.len()).map_err(|_| parquet_size_error("too many Parquet columns"))?;
+    i32::try_from(groups.len()).map_err(|_| parquet_size_error("too many Parquet row groups"))?;
     let mut writer = ThriftCompactWriter::new();
     // 1: required i32 version = 1
     writer.write_i32_field(1, 1);
 
     // 2: required list<SchemaElement> schema
-    writer.write_list_field_begin(2, thrift_type::STRUCT, chunks.len().saturating_add(1));
+    writer.write_list_field_begin(2, thrift_type::STRUCT, plans.len().saturating_add(1));
 
-    // Root SchemaElement (name = "schema", num_children = chunks.len())
+    // Root SchemaElement (name = "schema", num_children = plans.len())
     writer.push_struct();
     writer.write_string_field(4, "schema");
-    writer.write_i32_field(5, chunks.len() as i32);
+    writer.write_i32_field(5, column_count);
     writer.pop_struct();
 
     // Leaf SchemaElements (field ids written in ascending order)
-    for chunk in chunks {
-        let desc = &chunk.desc;
+    for plan in plans {
+        let desc = &plan.desc;
         writer.push_struct();
         // 1: optional Type type
         writer.write_i32_field(1, desc.physical as i32);
@@ -1628,7 +1727,7 @@ fn serialize_file_metadata(
             },
         );
         // 4: required string name
-        writer.write_string_field(4, &chunk.name);
+        writer.write_string_field(4, &plan.name);
 
         // 6: optional ConvertedType converted_type
         if let Some(converted) = desc.converted {
@@ -1653,92 +1752,90 @@ fn serialize_file_metadata(
     // 3: required i64 num_rows
     writer.write_i64_field(3, total_rows);
 
-    // 4: required list<RowGroup> row_groups (single row group)
-    writer.write_list_field_begin(4, thrift_type::STRUCT, 1);
-    writer.push_struct(); // RowGroup
+    // Each flushed group has its own column offsets and row count. The
+    // trailing footer makes this a single-pass write (Apache Parquet format).
+    writer.write_list_field_begin(4, thrift_type::STRUCT, groups.len());
+    for group in groups {
+        writer.push_struct(); // RowGroup
 
-    // RowGroup 1: required list<ColumnChunk> columns
-    writer.write_list_field_begin(1, thrift_type::STRUCT, chunks.len());
-    for chunk in chunks {
-        writer.push_struct(); // ColumnChunk
-        writer.write_i64_field(2, 0); // file_offset = 0
+        // RowGroup 1: required list<ColumnChunk> columns
+        writer.write_list_field_begin(1, thrift_type::STRUCT, group.chunks.len());
+        for chunk in &group.chunks {
+            writer.push_struct(); // ColumnChunk
+            writer.write_i64_field(2, 0); // file_offset = 0
 
-        // ColumnChunk 3: optional ColumnMetaData meta_data
-        writer.write_struct_field_begin(3);
-        // 1: required Type type
-        writer.write_i32_field(1, chunk.desc.physical as i32);
-        // 2: required list<Encoding> encodings [PLAIN, RLE]
-        writer.write_list_field_begin(2, thrift_type::I32, 2);
-        write_zigzag_i32(0, &mut writer.out); // PLAIN = 0
-        write_zigzag_i32(3, &mut writer.out); // RLE = 3
-        // 3: required list<string> path_in_schema [name]
-        writer.write_list_field_begin(3, thrift_type::BINARY, 1);
-        write_varint(chunk.name.len() as u64, &mut writer.out);
-        writer.out.extend_from_slice(chunk.name.as_bytes());
-        // 4: required CompressionCodec codec
-        writer.write_i32_field(4, chunk.codec.thrift_codec_id());
-        // 5: required i64 num_values
-        writer.write_i64_field(5, chunk.num_values);
-        // 6: required i64 total_uncompressed_size
-        writer.write_i64_field(6, chunk.total_uncompressed_size);
-        // 7: required i64 total_compressed_size
-        writer.write_i64_field(7, chunk.total_compressed_size);
-        // 9: required i64 data_page_offset
-        writer.write_i64_field(9, chunk.data_page_offset);
+            // ColumnChunk 3: optional ColumnMetaData meta_data
+            writer.write_struct_field_begin(3);
+            // 1: required Type type
+            writer.write_i32_field(1, chunk.desc.physical as i32);
+            // 2: required list<Encoding> encodings [PLAIN, RLE]
+            writer.write_list_field_begin(2, thrift_type::I32, 2);
+            write_zigzag_i32(0, &mut writer.out); // PLAIN = 0
+            write_zigzag_i32(3, &mut writer.out); // RLE = 3
+            // 3: required list<string> path_in_schema [name]
+            writer.write_list_field_begin(3, thrift_type::BINARY, 1);
+            write_varint(chunk.name.len() as u64, &mut writer.out);
+            writer.out.extend_from_slice(chunk.name.as_bytes());
+            // 4: required CompressionCodec codec
+            writer.write_i32_field(4, chunk.codec.thrift_codec_id());
+            // 5: required i64 num_values
+            writer.write_i64_field(5, chunk.num_values);
+            // 6: required i64 total_uncompressed_size
+            writer.write_i64_field(6, chunk.total_uncompressed_size);
+            // 7: required i64 total_compressed_size
+            writer.write_i64_field(7, chunk.total_compressed_size);
+            // 9: required i64 data_page_offset
+            writer.write_i64_field(9, chunk.data_page_offset);
 
-        // 12: optional Statistics statistics
-        writer.write_struct_field_begin(12);
-        writer.write_i64_field(3, chunk.stats.null_count as i64);
-        match chunk.desc.physical {
-            ParquetType::Int64 => {
-                if let (Some(min), Some(max)) = (chunk.stats.min_i64, chunk.stats.max_i64) {
-                    writer.write_binary_field(5, &max.to_le_bytes());
-                    writer.write_binary_field(6, &min.to_le_bytes());
+            // 12: optional Statistics statistics
+            writer.write_struct_field_begin(12);
+            writer.write_i64_field(3, chunk.stats.null_count as i64);
+            match chunk.desc.physical {
+                ParquetType::Int64 => {
+                    if let (Some(min), Some(max)) = (chunk.stats.min_i64, chunk.stats.max_i64) {
+                        writer.write_binary_field(5, &max.to_le_bytes());
+                        writer.write_binary_field(6, &min.to_le_bytes());
+                    }
                 }
-            }
-            ParquetType::Int32 => {
-                if let (Some(min), Some(max)) = (chunk.stats.min_i32, chunk.stats.max_i32) {
-                    writer.write_binary_field(5, &max.to_le_bytes());
-                    writer.write_binary_field(6, &min.to_le_bytes());
+                ParquetType::Int32 => {
+                    if let (Some(min), Some(max)) = (chunk.stats.min_i32, chunk.stats.max_i32) {
+                        writer.write_binary_field(5, &max.to_le_bytes());
+                        writer.write_binary_field(6, &min.to_le_bytes());
+                    }
                 }
-            }
-            ParquetType::Double => {
-                if let (Some(min), Some(max)) = (chunk.stats.min_f64, chunk.stats.max_f64) {
-                    writer.write_binary_field(5, &max.to_bits().to_le_bytes());
-                    writer.write_binary_field(6, &min.to_bits().to_le_bytes());
+                ParquetType::Double => {
+                    if let (Some(min), Some(max)) = (chunk.stats.min_f64, chunk.stats.max_f64) {
+                        writer.write_binary_field(5, &max.to_bits().to_le_bytes());
+                        writer.write_binary_field(6, &min.to_bits().to_le_bytes());
+                    }
                 }
-            }
-            ParquetType::ByteArray => {
-                if let (Some(min), Some(max)) = (&chunk.stats.min_str, &chunk.stats.max_str) {
-                    writer.write_binary_field(5, max.as_bytes());
-                    writer.write_binary_field(6, min.as_bytes());
+                ParquetType::ByteArray => {
+                    if let (Some(min), Some(max)) = (&chunk.stats.min_str, &chunk.stats.max_str) {
+                        writer.write_binary_field(5, max.as_bytes());
+                        writer.write_binary_field(6, min.as_bytes());
+                    }
                 }
+                ParquetType::Boolean | ParquetType::FixedLenByteArray => {}
             }
-            ParquetType::Boolean | ParquetType::FixedLenByteArray => {}
+            writer.pop_struct(); // end statistics
+
+            writer.pop_struct(); // end ColumnMetaData
+            writer.pop_struct(); // end ColumnChunk
         }
-        writer.pop_struct(); // end statistics
 
-        writer.pop_struct(); // end ColumnMetaData
-        writer.pop_struct(); // end ColumnChunk
+        // RowGroup sizes include the page headers, as ColumnMetaData does.
+        writer.write_i64_field(2, group.total_uncompressed_size);
+        writer.write_i64_field(3, group.rows);
+        writer.write_i64_field(6, group.total_compressed_size);
+        writer.pop_struct(); // end RowGroup
     }
-
-    // RowGroup 2: required i64 total_byte_size
-    let total_uncompressed: i64 = chunks.iter().map(|c| c.total_uncompressed_size).sum();
-    writer.write_i64_field(2, total_uncompressed);
-    // RowGroup 3: required i64 num_rows
-    writer.write_i64_field(3, total_rows);
-    // RowGroup 6: optional i64 total_compressed_size
-    let total_compressed: i64 = chunks.iter().map(|c| c.total_compressed_size).sum();
-    writer.write_i64_field(6, total_compressed);
-
-    writer.pop_struct(); // end RowGroup
 
     // 6: optional string created_by
     writer.write_string_field(6, &options.created_by);
 
     writer.pop_struct(); // end FileMetaData
 
-    writer.into_bytes()
+    Ok(writer.into_bytes())
 }
 
 /// Write one member of the Thrift `LogicalType` union (the caller has opened the
@@ -1789,7 +1886,507 @@ fn write_logical_type(writer: &mut ThriftCompactWriter, logical: ParquetLogicalT
 
 // ─── Public Streaming and In-Memory Exporters ────────────────────────────────
 
-/// Stream Parquet file bytes to a caller-provided byte sink.
+/// Limits for incremental Parquet encoding, independent of transport batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParquetStreamLimits {
+    /// Maximum rows in a row group. Default: 8,192.
+    pub max_rows_per_group: usize,
+    /// Target PLAIN value/definition bytes in a row group. Default: 8 MiB.
+    /// One larger row is emitted alone, subject to `max_row_bytes`.
+    pub target_row_group_bytes: usize,
+    /// Hard maximum for either wire cell bytes or encoded bytes in one row.
+    /// Default: 64 MiB. Larger rows are refused without including cell values.
+    pub max_row_bytes: usize,
+}
+
+impl Default for ParquetStreamLimits {
+    fn default() -> Self {
+        Self {
+            max_rows_per_group: 8192,
+            target_row_group_bytes: 8 * 1024 * 1024,
+            max_row_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+fn parquet_size_error(message: &str) -> ExportError {
+    ExportError::Sink {
+        message: message.to_owned(),
+    }
+}
+
+fn checked_parquet_sum(left: usize, right: usize) -> ExportResult<usize> {
+    left.checked_add(right)
+        .ok_or_else(|| parquet_size_error("Parquet byte count exceeds the supported range"))
+}
+
+/// PLAIN value bytes plus a conservative definition-level allowance. A
+/// nullable value budgets a one-row RLE run and its length prefix (six bytes);
+/// required columns still keep one in-memory definition byte. Boolean
+/// budgeting is conservative (one byte rather than one bit). The schema is flat.
+fn cell_buffer_bytes(desc: &ParquetColumnDescriptor, cell: Option<&str>) -> ExportResult<usize> {
+    let definition_bytes = if desc.nullable { 6 } else { 1 };
+    let Some(value) = cell else {
+        return Ok(definition_bytes);
+    };
+    let bytes = match desc.physical {
+        ParquetType::Boolean => 1,
+        ParquetType::Int32 => 4,
+        ParquetType::Int64 | ParquetType::Double => 8,
+        ParquetType::FixedLenByteArray => usize::try_from(desc.type_length.unwrap_or(16))
+            .map_err(|_| parquet_size_error("invalid Parquet fixed-width column"))?,
+        ParquetType::ByteArray => checked_parquet_sum(
+            4,
+            if desc.codec == CellCodec::HexBytes {
+                value.trim().len() / 2
+            } else {
+                value.len()
+            },
+        )?,
+    };
+    checked_parquet_sum(bytes, definition_bytes)
+}
+
+struct ParquetEncoder {
+    source_columns: usize,
+    source_plans: Vec<Vec<usize>>,
+    plans: Vec<ParquetColumnPlan>,
+    columns: Vec<ParquetColumnBuilder>,
+    pending_row: Vec<ParquetColumnBuilder>,
+    options: ParquetWriterOptions,
+    limits: ParquetStreamLimits,
+    row_bytes: usize,
+    row_input_bytes: usize,
+    group_rows: usize,
+    group_bytes: usize,
+    rows: u64,
+    groups: Vec<WrittenRowGroup>,
+    current_offset: i64,
+    failed: bool,
+}
+
+impl ParquetEncoder {
+    fn new<S: ExportByteSink>(
+        columns: &[ExportColumn],
+        options: ParquetWriterOptions,
+        limits: ParquetStreamLimits,
+        sink: &mut S,
+    ) -> ExportResult<Self> {
+        if columns.is_empty() {
+            return Err(ExportError::EmptySchema);
+        }
+        if limits.max_rows_per_group == 0
+            || limits.target_row_group_bytes == 0
+            || limits.max_row_bytes == 0
+            || limits.target_row_group_bytes > limits.max_row_bytes
+            || i32::try_from(limits.max_rows_per_group).is_err()
+            || i32::try_from(limits.max_row_bytes).is_err()
+        {
+            return Err(parquet_size_error("invalid Parquet streaming limits"));
+        }
+        i32::try_from(options.created_by.len())
+            .map_err(|_| parquet_size_error("Parquet creator metadata is too large"))?;
+        let plans = plan_parquet_columns(columns);
+        i32::try_from(plans.len().saturating_add(1))
+            .map_err(|_| parquet_size_error("too many Parquet columns"))?;
+        let mut seen = std::collections::BTreeSet::new();
+        for plan in &plans {
+            i32::try_from(plan.name.len())
+                .map_err(|_| parquet_size_error("Parquet column name is too large"))?;
+            if !seen.insert(plan.name.as_str()) {
+                return Err(ExportError::DuplicateColumn {
+                    name: plan.name.clone(),
+                });
+            }
+        }
+        let builders = || {
+            plans
+                .iter()
+                .map(|plan| ParquetColumnBuilder::with_capacity(plan.desc, 0))
+                .collect()
+        };
+        let encoded_columns = builders();
+        let pending_row = builders();
+        let mut source_plans = vec![Vec::new(); columns.len()];
+        for (physical, plan) in plans.iter().enumerate() {
+            source_plans[plan.source].push(physical);
+        }
+        sink.write_chunk(PARQUET_MAGIC)?;
+        Ok(Self {
+            source_columns: columns.len(),
+            source_plans,
+            plans,
+            columns: encoded_columns,
+            pending_row,
+            options,
+            limits,
+            row_bytes: 0,
+            row_input_bytes: 0,
+            group_rows: 0,
+            group_bytes: 0,
+            rows: 0,
+            groups: Vec::new(),
+            current_offset: 4,
+            failed: false,
+        })
+    }
+
+    fn ensure_healthy(&self) -> ExportResult<()> {
+        if self.failed {
+            return Err(parquet_size_error(
+                "Parquet export cannot continue or finish after an earlier error",
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_cell(&mut self, column: usize, cell: Option<&str>) -> ExportResult<()> {
+        self.row_input_bytes = checked_parquet_sum(self.row_input_bytes, cell.map_or(0, str::len))?;
+        if self.row_input_bytes > self.limits.max_row_bytes {
+            return Err(parquet_size_error(
+                "Parquet row exceeds the configured maximum row byte budget",
+            ));
+        }
+        for &physical in &self.source_plans[column] {
+            let plan = &self.plans[physical];
+            self.row_bytes =
+                checked_parquet_sum(self.row_bytes, cell_buffer_bytes(&plan.desc, cell)?)?;
+            if self.row_bytes > self.limits.max_row_bytes {
+                return Err(parquet_size_error(
+                    "Parquet row exceeds the configured maximum row byte budget",
+                ));
+            }
+            self.pending_row[physical].push_cell(cell)?;
+        }
+        Ok(())
+    }
+
+    fn complete_row<S: ExportByteSink>(&mut self, sink: &mut S) -> ExportResult<()> {
+        if self.group_rows > 0
+            && checked_parquet_sum(self.group_bytes, self.row_bytes)?
+                > self.limits.target_row_group_bytes
+        {
+            self.flush_group(sink)?;
+        }
+        self.rows = self
+            .rows
+            .checked_add(1)
+            .filter(|rows| i64::try_from(*rows).is_ok())
+            .ok_or_else(|| parquet_size_error("Parquet row count exceeds the supported range"))?;
+        for (column, row) in self.columns.iter_mut().zip(self.pending_row.iter_mut()) {
+            column.append(row);
+        }
+        // Vec::append drains values but keeps their allocations. Without a
+        // global cap, rotating one wide cell across columns would retain the
+        // maximum historical width of every column in the pending row.
+        let retained = self.pending_row.iter().fold(0_usize, |total, column| {
+            total.saturating_add(column.retained_buffer_capacity())
+        });
+        if retained > self.limits.target_row_group_bytes {
+            for column in &mut self.pending_row {
+                column.release_empty_buffers();
+            }
+        }
+        self.group_rows += 1;
+        self.group_bytes = checked_parquet_sum(self.group_bytes, self.row_bytes)?;
+        self.row_bytes = 0;
+        self.row_input_bytes = 0;
+        if self.group_rows >= self.limits.max_rows_per_group
+            || self.group_bytes >= self.limits.target_row_group_bytes
+        {
+            self.flush_group(sink)?;
+        }
+        Ok(())
+    }
+
+    fn write_rows<S: ExportByteSink>(
+        &mut self,
+        rows: &[Vec<Option<String>>],
+        partition_index: u32,
+        sink: &mut S,
+    ) -> ExportResult<()> {
+        self.ensure_healthy()?;
+        let result = (|| {
+            for (row_index, row) in rows.iter().enumerate() {
+                if row.len() != self.source_columns {
+                    return Err(ExportError::RowWidthMismatch {
+                        partition_index,
+                        row_index,
+                        expected: self.source_columns,
+                        actual: row.len(),
+                    });
+                }
+                for (column, cell) in row.iter().enumerate() {
+                    self.push_cell(column, cell.as_deref())?;
+                }
+                self.complete_row(sink)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn write_raw_partition<S: ExportByteSink>(
+        &mut self,
+        bytes: &[u8],
+        partition_index: u32,
+        sink: &mut S,
+    ) -> ExportResult<()> {
+        self.ensure_healthy()?;
+        let mut scanner = franken_snowflake_core::jsonv2_scanner::ZeroCopyJsonv2Scanner::new();
+        let columns = self.source_columns;
+        let result = scanner.scan_rows_with(
+            bytes,
+            partition_index,
+            columns,
+            crate::local::scan_error_to_export,
+            |_row, column, cell| {
+                self.push_cell(column, cell.as_str())?;
+                if column + 1 == columns {
+                    self.complete_row(sink)?;
+                }
+                Ok(())
+            },
+        );
+        if result.is_err() {
+            self.failed = true;
+        }
+        result.map(|_| ())
+    }
+
+    fn flush_group<S: ExportByteSink>(&mut self, sink: &mut S) -> ExportResult<()> {
+        if self.group_rows == 0 {
+            return Ok(());
+        }
+        let num_values = i32::try_from(self.group_rows).map_err(|_| {
+            parquet_size_error("Parquet page row count exceeds the supported range")
+        })?;
+        i32::try_from(self.groups.len().saturating_add(1))
+            .map_err(|_| parquet_size_error("too many Parquet row groups"))?;
+        let replacement = self
+            .plans
+            .iter()
+            .map(|plan| ParquetColumnBuilder::with_capacity(plan.desc, 0))
+            .collect();
+        let builders = std::mem::replace(&mut self.columns, replacement);
+        let mut group = WrittenRowGroup {
+            chunks: Vec::with_capacity(self.plans.len()),
+            rows: i64::from(num_values),
+            total_uncompressed_size: 0,
+            total_compressed_size: 0,
+        };
+        for (plan, builder) in self.plans.iter().zip(builders) {
+            let (page_uncompressed, mut stats) = builder.finish();
+            stats.bound_metadata();
+            let uncompressed_size = i32::try_from(page_uncompressed.len())
+                .map_err(|_| parquet_size_error("Parquet page exceeds the supported byte size"))?;
+            let page_compressed = match self.options.compression {
+                ParquetCompression::Uncompressed => page_uncompressed,
+                ParquetCompression::Snappy => snappy_compress(&page_uncompressed),
+                ParquetCompression::Gzip => gzip_compress(&page_uncompressed)?,
+            };
+            let compressed_size = i32::try_from(page_compressed.len()).map_err(|_| {
+                parquet_size_error("compressed Parquet page exceeds the supported byte size")
+            })?;
+            let header = serialize_page_header(
+                uncompressed_size,
+                compressed_size,
+                num_values,
+                &stats,
+                &plan.desc,
+            );
+            let header_size = i64::try_from(header.len()).map_err(|_| {
+                parquet_size_error("Parquet page header exceeds the supported byte size")
+            })?;
+            let compressed_total = header_size
+                .checked_add(i64::from(compressed_size))
+                .ok_or_else(|| parquet_size_error("Parquet chunk byte count overflow"))?;
+            let uncompressed_total = header_size
+                .checked_add(i64::from(uncompressed_size))
+                .ok_or_else(|| parquet_size_error("Parquet chunk byte count overflow"))?;
+            let next_offset = self
+                .current_offset
+                .checked_add(compressed_total)
+                .ok_or_else(|| parquet_size_error("Parquet file offset overflow"))?;
+            group.total_uncompressed_size = group
+                .total_uncompressed_size
+                .checked_add(uncompressed_total)
+                .ok_or_else(|| parquet_size_error("Parquet row group byte count overflow"))?;
+            group.total_compressed_size = group
+                .total_compressed_size
+                .checked_add(compressed_total)
+                .ok_or_else(|| parquet_size_error("Parquet row group byte count overflow"))?;
+            sink.write_chunk(&header)?;
+            sink.write_chunk(&page_compressed)?;
+            group.chunks.push(WrittenColumnChunk {
+                name: plan.name.clone(),
+                desc: plan.desc,
+                codec: self.options.compression,
+                num_values: i64::from(num_values),
+                total_uncompressed_size: uncompressed_total,
+                total_compressed_size: compressed_total,
+                data_page_offset: self.current_offset,
+                stats,
+            });
+            self.current_offset = next_offset;
+        }
+        self.groups.push(group);
+        self.group_rows = 0;
+        self.group_bytes = 0;
+        Ok(())
+    }
+
+    fn finish<S: ExportByteSink>(&mut self, sink: &mut S) -> ExportResult<u64> {
+        self.ensure_healthy()?;
+        let result = (|| {
+            self.flush_group(sink)?;
+            let total_rows = i64::try_from(self.rows)
+                .map_err(|_| parquet_size_error("Parquet row count exceeds the supported range"))?;
+            let metadata =
+                serialize_file_metadata(&self.plans, &self.groups, total_rows, &self.options)?;
+            let footer_len = u32::try_from(metadata.len()).map_err(|_| {
+                parquet_size_error("Parquet footer exceeds the supported byte size")
+            })?;
+            sink.write_chunk(&metadata)?;
+            sink.write_chunk(&footer_len.to_le_bytes())?;
+            sink.write_chunk(PARQUET_MAGIC)?;
+            Ok(self.rows)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+/// Incremental Parquet export with a content-addressed receipt.
+///
+/// Only the current row group, one pending row, and bounded column-compression
+/// scratch are buffered. Input batches remain borrowed. The footer retains one
+/// small descriptor per column per row group; its size grows with group count,
+/// rather than with all result values. Large optional string statistics are
+/// omitted so they cannot retain an entire text result through the footer.
+/// The raw scanner also uses scratch for one escaped input cell, bounded by
+/// the caller's input partition; the row budget is checked before encoding
+/// copies that cell. Callers must therefore keep transport batches bounded.
+///
+/// An encoding or sink error poisons the writer. `finish` then refuses to produce
+/// a success receipt; callers should publish their temporary artifact only
+/// after a successful finish.
+pub struct StreamingParquetExport<S: ExportByteSink> {
+    columns: Vec<ExportColumn>,
+    sink: crate::local::AddressingSink<S>,
+    encoder: ParquetEncoder,
+    batches: u32,
+}
+
+impl<S: ExportByteSink> StreamingParquetExport<S> {
+    /// Start an export using the default bounded row-group limits.
+    pub fn new(
+        columns: Vec<ExportColumn>,
+        inner: S,
+        options: ParquetWriterOptions,
+    ) -> ExportResult<Self> {
+        Self::with_limits(columns, inner, options, ParquetStreamLimits::default())
+    }
+
+    /// Start an export with explicit row-group and individual-row limits.
+    pub fn with_limits(
+        columns: Vec<ExportColumn>,
+        inner: S,
+        options: ParquetWriterOptions,
+        limits: ParquetStreamLimits,
+    ) -> ExportResult<Self> {
+        let mut sink = crate::local::AddressingSink::new(inner);
+        let encoder = ParquetEncoder::new(&columns, options, limits, &mut sink)?;
+        Ok(Self {
+            columns,
+            sink,
+            encoder,
+            batches: 0,
+        })
+    }
+
+    fn next_batch(&mut self) -> ExportResult<()> {
+        match self.batches.checked_add(1) {
+            Some(next) => {
+                self.batches = next;
+                Ok(())
+            }
+            None => {
+                self.encoder.failed = true;
+                Err(parquet_size_error(
+                    "Parquet batch count exceeds the supported range",
+                ))
+            }
+        }
+    }
+
+    /// Append typed rows in result order without retaining their strings.
+    pub fn write_rows(&mut self, rows: &[Vec<Option<String>>]) -> ExportResult<()> {
+        self.encoder
+            .write_rows(rows, self.batches, &mut self.sink)?;
+        self.next_batch()
+    }
+
+    /// Append an uncompressed `jsonv2` array or response envelope. Cells are
+    /// encoded directly from scanner slices, including escaped/null values.
+    pub fn write_raw_partition(&mut self, bytes: &[u8]) -> ExportResult<()> {
+        self.encoder
+            .write_raw_partition(bytes, self.batches, &mut self.sink)?;
+        self.next_batch()
+    }
+
+    /// Number of complete rows accepted.
+    #[must_use]
+    pub const fn rows_written(&self) -> u64 {
+        self.encoder.rows
+    }
+
+    /// Number of row groups already emitted to the sink.
+    #[must_use]
+    pub fn row_groups_written(&self) -> usize {
+        self.encoder.groups.len()
+    }
+
+    /// Rows currently buffered, excluding already emitted groups.
+    #[must_use]
+    pub const fn buffered_rows(&self) -> usize {
+        self.encoder.group_rows
+    }
+
+    /// Conservatively budgeted PLAIN value/definition bytes currently buffered.
+    #[must_use]
+    pub const fn buffered_value_bytes(&self) -> usize {
+        self.encoder.group_bytes
+    }
+
+    /// Flush the final group and footer, then return the sink and
+    /// content-addressed receipt. A previously failed writer cannot finish.
+    pub fn finish(
+        mut self,
+        target_uri_redacted: impl Into<String>,
+        created_at_ms: u64,
+    ) -> ExportResult<(S, ExportReceipt, String)> {
+        let rows = self.encoder.finish(&mut self.sink)?;
+        let (inner, address) = self.sink.finish();
+        let (receipt, log_line) = parquet_receipt(
+            &self.columns,
+            address,
+            rows,
+            target_uri_redacted,
+            created_at_ms,
+            &self.encoder.options,
+        )?;
+        Ok((inner, receipt, log_line))
+    }
+}
+
+/// Stream Parquet file bytes to a caller-provided byte sink, flushing bounded
+/// row groups while iterating the input partitions.
 pub fn write_parquet_stream<'a, I, S>(
     columns: &[ExportColumn],
     partitions: I,
@@ -1800,66 +2397,28 @@ where
     I: IntoIterator<Item = &'a ResultPartition>,
     S: ExportByteSink,
 {
-    if columns.is_empty() {
-        return Err(ExportError::EmptySchema);
-    }
-
-    // Plan the physical columns (TIMESTAMP_TZ adds an offset column) and
-    // validate name uniqueness over the physical schema.
-    let plans = plan_parquet_columns(columns);
-    let mut seen = std::collections::BTreeSet::new();
-    for plan in &plans {
-        if !seen.insert(plan.name.as_str()) {
-            return Err(ExportError::DuplicateColumn {
-                name: plan.name.clone(),
-            });
-        }
-    }
-
-    let mut column_cells: Vec<Vec<Option<String>>> = vec![Vec::new(); columns.len()];
-    let mut total_rows = 0_u64;
+    let mut encoder = ParquetEncoder::new(
+        columns,
+        options.clone(),
+        ParquetStreamLimits::default(),
+        sink,
+    )?;
     let mut previous_partition = None;
-
     for partition in partitions {
-        if let Some(prev) = previous_partition.filter(|&prev| partition.index <= prev) {
+        if let Some(previous) = previous_partition.filter(|&previous| partition.index <= previous) {
             return Err(ExportError::PartitionOrder {
-                previous: prev,
+                previous,
                 next: partition.index,
             });
         }
         previous_partition = Some(partition.index);
-
-        for (row_idx, row) in partition.rows.iter().enumerate() {
-            if row.len() != columns.len() {
-                return Err(ExportError::RowWidthMismatch {
-                    partition_index: partition.index,
-                    row_index: row_idx,
-                    expected: columns.len(),
-                    actual: row.len(),
-                });
-            }
-            for (col_idx, cell) in row.iter().enumerate() {
-                column_cells[col_idx].push(cell.clone());
-            }
-            total_rows = total_rows.saturating_add(1);
-        }
+        encoder.write_rows(&partition.rows, partition.index, sink)?;
     }
-
-    let mut builders = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        let mut builder =
-            ParquetColumnBuilder::with_capacity(plan.desc, column_cells[plan.source].len());
-        for cell in &column_cells[plan.source] {
-            builder.push_cell(cell.as_deref())?;
-        }
-        builders.push(builder);
-    }
-
-    write_encoded_parquet_chunks(&plans, builders, total_rows, sink, options)
+    encoder.finish(sink)
 }
 
-/// Stream Parquet file bytes directly from raw uncompressed `jsonv2` partition
-/// byte slices without materializing intermediate per-row `Vec<Option<String>>`.
+/// Stream Parquet bytes directly from raw uncompressed `jsonv2` partitions
+/// without materializing intermediate rows or retaining all partition values.
 pub fn write_parquet_raw_stream<'a, I, S>(
     columns: &[ExportColumn],
     partitions: I,
@@ -1870,122 +2429,24 @@ where
     I: IntoIterator<Item = franken_snowflake_core::jsonv2_scanner::RawResultPartition<'a>>,
     S: ExportByteSink,
 {
-    if columns.is_empty() {
-        return Err(ExportError::EmptySchema);
-    }
-
-    let plans = plan_parquet_columns(columns);
-    let mut seen = std::collections::BTreeSet::new();
-    for plan in &plans {
-        if !seen.insert(plan.name.as_str()) {
-            return Err(ExportError::DuplicateColumn {
-                name: plan.name.clone(),
-            });
-        }
-    }
-
-    let mut builders: Vec<ParquetColumnBuilder> = plans
-        .iter()
-        .map(|plan| ParquetColumnBuilder::with_capacity(plan.desc, 0))
-        .collect();
-    let mut scanner = franken_snowflake_core::jsonv2_scanner::ZeroCopyJsonv2Scanner::new();
-    let mut total_rows = 0_u64;
+    let mut encoder = ParquetEncoder::new(
+        columns,
+        options.clone(),
+        ParquetStreamLimits::default(),
+        sink,
+    )?;
     let mut previous_partition = None;
-
     for partition in partitions {
-        if let Some(prev) = previous_partition.filter(|&prev| partition.index <= prev) {
+        if let Some(previous) = previous_partition.filter(|&previous| partition.index <= previous) {
             return Err(ExportError::PartitionOrder {
-                previous: prev,
+                previous,
                 next: partition.index,
             });
         }
         previous_partition = Some(partition.index);
-
-        let rows_in_partition = scanner.scan_rows_with(
-            partition.bytes,
-            partition.index,
-            columns.len(),
-            crate::local::scan_error_to_export,
-            |_row_idx, col_idx, cell| {
-                let cell_str = cell.as_str();
-                for (plan, builder) in plans.iter().zip(builders.iter_mut()) {
-                    if plan.source == col_idx {
-                        builder.push_cell(cell_str)?;
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        total_rows = total_rows.saturating_add(rows_in_partition as u64);
+        encoder.write_raw_partition(partition.bytes, partition.index, sink)?;
     }
-
-    write_encoded_parquet_chunks(&plans, builders, total_rows, sink, options)
-}
-
-fn write_encoded_parquet_chunks<S: ExportByteSink>(
-    plans: &[ParquetColumnPlan],
-    builders: Vec<ParquetColumnBuilder>,
-    total_rows: u64,
-    sink: &mut S,
-    options: &ParquetWriterOptions,
-) -> ExportResult<u64> {
-    // 1. Write PAR1 magic header
-    sink.write_chunk(PARQUET_MAGIC)?;
-    let mut current_offset = 4_i64;
-
-    let mut written_chunks = Vec::with_capacity(plans.len());
-
-    // 2. Compress and write ColumnChunks
-    for (plan, builder) in plans.iter().zip(builders) {
-        let desc = &plan.desc;
-        let (page_uncompressed, stats) = builder.finish();
-
-        let page_compressed = match options.compression {
-            ParquetCompression::Uncompressed => page_uncompressed.clone(),
-            ParquetCompression::Snappy => snappy_compress(&page_uncompressed),
-            ParquetCompression::Gzip => gzip_compress(&page_uncompressed)?,
-        };
-
-        let page_header_bytes = serialize_page_header(
-            page_uncompressed.len() as i32,
-            page_compressed.len() as i32,
-            total_rows as i32,
-            &stats,
-            desc,
-        );
-
-        let data_page_offset = current_offset;
-        let chunk_compressed_size = (page_header_bytes.len() + page_compressed.len()) as i64;
-        let chunk_uncompressed_size = (page_header_bytes.len() + page_uncompressed.len()) as i64;
-
-        sink.write_chunk(&page_header_bytes)?;
-        sink.write_chunk(&page_compressed)?;
-        current_offset = current_offset.saturating_add(chunk_compressed_size);
-
-        written_chunks.push(WrittenColumnChunk {
-            name: plan.name.clone(),
-            desc: *desc,
-            codec: options.compression,
-            num_values: total_rows as i64,
-            total_uncompressed_size: chunk_uncompressed_size,
-            total_compressed_size: chunk_compressed_size,
-            data_page_offset,
-            stats,
-        });
-    }
-
-    // 3. Serialize and write FileMetaData footer
-    let file_meta_bytes = serialize_file_metadata(&written_chunks, total_rows as i64, options);
-    sink.write_chunk(&file_meta_bytes)?;
-
-    // 4. Write 4-byte LE FileMetaData length
-    let footer_len = file_meta_bytes.len() as u32;
-    sink.write_chunk(&footer_len.to_le_bytes())?;
-
-    // 5. Write PAR1 magic footer
-    sink.write_chunk(PARQUET_MAGIC)?;
-
-    Ok(total_rows)
+    encoder.finish(sink)
 }
 
 /// Export result partitions to an in-memory Parquet artifact and content-addressed receipt.
@@ -2051,6 +2512,29 @@ fn parquet_artifact(
     created_at_ms: u64,
     opts: &ParquetWriterOptions,
 ) -> ExportResult<LocalExportArtifact> {
+    let (receipt, log_line) = parquet_receipt(
+        columns,
+        address,
+        row_count,
+        target_uri_redacted,
+        created_at_ms,
+        opts,
+    )?;
+    Ok(LocalExportArtifact {
+        bytes,
+        receipt,
+        log_line,
+    })
+}
+
+fn parquet_receipt(
+    columns: &[ExportColumn],
+    address: crate::ContentAddress,
+    row_count: u64,
+    target_uri_redacted: impl Into<String>,
+    created_at_ms: u64,
+    opts: &ParquetWriterOptions,
+) -> ExportResult<(ExportReceipt, String)> {
     let target = target_uri_redacted.into();
     let schema_digest = blake3::hash(serde_json::to_string(columns)?.as_bytes())
         .to_hex()
@@ -2072,11 +2556,7 @@ fn parquet_artifact(
     );
     let log_line = ExportLogEvent::from_receipt(&receipt)?.to_json_line()?;
 
-    Ok(LocalExportArtifact {
-        bytes,
-        receipt,
-        log_line,
-    })
+    Ok((receipt, log_line))
 }
 
 // ─── Pure Safe Rust Parquet Validator & Reader ───────────────────────────────
@@ -2452,7 +2932,8 @@ pub fn read_parquet_records(bytes: &[u8]) -> ExportResult<LocalExportInput> {
     let mut reader = ThriftCompactReader::new(footer_slice);
     let mut columns = Vec::new();
     let mut descriptors: Vec<ParquetColumnDescriptor> = Vec::new();
-    let mut chunk_offsets: Vec<(i64, i32)> = Vec::new();
+    let mut chunk_offsets: Vec<Vec<(i64, i32)>> = Vec::new();
+    let mut group_row_counts = Vec::new();
 
     loop {
         let (field_opt, type_code) = reader.read_field_header()?;
@@ -2532,6 +3013,8 @@ pub fn read_parquet_records(bytes: &[u8]) -> ExportResult<LocalExportInput> {
                 let (_, rg_len) = reader.read_list_header()?;
                 for _ in 0..rg_len {
                     reader.push_struct();
+                    let mut group_chunks = Vec::new();
+                    let mut group_rows = None;
                     loop {
                         let (rg_field, rg_type) = reader.read_field_header()?;
                         match rg_field {
@@ -2575,14 +3058,27 @@ pub fn read_parquet_records(bytes: &[u8]) -> ExportResult<LocalExportInput> {
                                             }
                                         }
                                     }
-                                    chunk_offsets.push((data_page_offset, codec));
+                                    group_chunks.push((data_page_offset, codec));
                                 }
+                            }
+                            Some(3) => {
+                                group_rows = Some(
+                                    usize::try_from(reader.read_zigzag_i64()?).map_err(|_| {
+                                        parquet_size_error("invalid Parquet row group row count")
+                                    })?,
+                                );
                             }
                             Some(_) => {
                                 reader.skip_field(rg_type)?;
                             }
                         }
                     }
+                    group_row_counts.push(
+                        group_rows.ok_or_else(|| {
+                            parquet_size_error("Parquet row group has no row count")
+                        })?,
+                    );
+                    chunk_offsets.push(group_chunks);
                 }
             }
             Some(_) => {
@@ -2591,73 +3087,108 @@ pub fn read_parquet_records(bytes: &[u8]) -> ExportResult<LocalExportInput> {
         }
     }
 
+    let row_count = usize::try_from(inspection.row_count)
+        .map_err(|_| parquet_size_error("invalid Parquet file row count"))?;
+    let grouped_rows = group_row_counts
+        .iter()
+        .try_fold(0_usize, |total, rows| checked_parquet_sum(total, *rows))?;
+    if grouped_rows != row_count {
+        return Err(parquet_size_error(
+            "Parquet row group counts do not match the file row count",
+        ));
+    }
+
     // Now decode each column chunk
     let mut reconstructed_cols: Vec<Vec<Option<String>>> = vec![Vec::new(); columns.len()];
 
-    for (col_idx, (offset, codec_id)) in chunk_offsets.iter().enumerate() {
-        let desc = descriptors
-            .get(col_idx)
-            .copied()
-            .ok_or_else(|| ExportError::Sink {
-                message: "Parquet row group has more column chunks than the schema".to_owned(),
-            })?;
-        let chunk_slice = bytes
-            .get(*offset as usize..)
-            .ok_or_else(|| ExportError::Sink {
-                message: "column chunk offset exceeds the file".to_owned(),
-            })?;
-        let mut page_reader = ThriftCompactReader::new(chunk_slice);
-        let mut comp_size = 0_i32;
+    for (group_rows, chunks) in group_row_counts.iter().zip(&chunk_offsets) {
+        if chunks.len() != columns.len() {
+            return Err(parquet_size_error(
+                "Parquet row group columns do not match the schema",
+            ));
+        }
+        for (col_idx, (offset, codec_id)) in chunks.iter().enumerate() {
+            let desc = descriptors
+                .get(col_idx)
+                .copied()
+                .ok_or_else(|| ExportError::Sink {
+                    message: "Parquet row group has more column chunks than the schema".to_owned(),
+                })?;
+            let offset = usize::try_from(*offset)
+                .map_err(|_| parquet_size_error("invalid Parquet column chunk offset"))?;
+            if offset < PARQUET_MAGIC.len() || offset >= footer_start {
+                return Err(parquet_size_error(
+                    "Parquet column chunk offset is outside the data",
+                ));
+            }
+            let chunk_slice = bytes
+                .get(offset..footer_start)
+                .ok_or_else(|| ExportError::Sink {
+                    message: "column chunk offset exceeds the file".to_owned(),
+                })?;
+            let mut page_reader = ThriftCompactReader::new(chunk_slice);
+            let mut comp_size = 0_i32;
 
-        loop {
-            let (ph_field, ph_type) = page_reader.read_field_header()?;
-            match ph_field {
-                None => break,
-                Some(3) => {
-                    comp_size = page_reader.read_zigzag_i32()?;
-                }
-                Some(_) => {
-                    page_reader.skip_field(ph_type)?;
+            loop {
+                let (ph_field, ph_type) = page_reader.read_field_header()?;
+                match ph_field {
+                    None => break,
+                    Some(3) => {
+                        comp_size = page_reader.read_zigzag_i32()?;
+                    }
+                    Some(_) => {
+                        page_reader.skip_field(ph_type)?;
+                    }
                 }
             }
-        }
 
-        let header_len = page_reader.position();
-        let payload_slice = chunk_slice
-            .get(header_len..header_len.saturating_add(comp_size.max(0) as usize))
-            .ok_or_else(|| ExportError::Sink {
-                message: "page payload exceeds the file".to_owned(),
-            })?;
+            let header_len = page_reader.position();
+            let comp_size = usize::try_from(comp_size)
+                .map_err(|_| parquet_size_error("invalid compressed Parquet page size"))?;
+            let payload_slice = chunk_slice
+                .get(header_len..checked_parquet_sum(header_len, comp_size)?)
+                .ok_or_else(|| ExportError::Sink {
+                    message: "page payload exceeds the file".to_owned(),
+                })?;
 
-        let decompressed = match ParquetCompression::from_thrift_codec_id(*codec_id)? {
-            ParquetCompression::Uncompressed => payload_slice.to_vec(),
-            ParquetCompression::Snappy => snappy_decompress(payload_slice)?,
-            ParquetCompression::Gzip => gzip_decompress(payload_slice)?,
-        };
-
-        let (defs, data_start) = if desc.nullable {
-            decode_definition_levels(&decompressed, inspection.row_count as usize)?
-        } else {
-            (vec![1_u8; inspection.row_count as usize], 0)
-        };
-
-        let mut values = PlainCursor {
-            bytes: decompressed.get(data_start..).unwrap_or_default(),
-            pos: 0,
-            bool_idx: 0,
-        };
-        for def in defs {
-            let cell = if def == 0 {
-                None
-            } else {
-                Some(values.decode(&desc)?)
+            let decompressed = match ParquetCompression::from_thrift_codec_id(*codec_id)? {
+                ParquetCompression::Uncompressed => payload_slice.to_vec(),
+                ParquetCompression::Snappy => snappy_decompress(payload_slice)?,
+                ParquetCompression::Gzip => gzip_decompress(payload_slice)?,
             };
-            reconstructed_cols[col_idx].push(cell);
+
+            let (defs, data_start) = if desc.nullable {
+                decode_definition_levels(&decompressed, *group_rows)?
+            } else {
+                (vec![1_u8; *group_rows], 0)
+            };
+
+            let mut values = PlainCursor {
+                bytes: decompressed.get(data_start..).unwrap_or_default(),
+                pos: 0,
+                bool_idx: 0,
+            };
+            for def in defs {
+                let cell = if def == 0 {
+                    None
+                } else {
+                    Some(values.decode(&desc)?)
+                };
+                reconstructed_cols[col_idx].push(cell);
+            }
         }
     }
 
+    if reconstructed_cols
+        .iter()
+        .any(|column| column.len() != row_count)
+    {
+        return Err(parquet_size_error(
+            "decoded Parquet column lengths do not match the row count",
+        ));
+    }
+
     // Pivot columns back into rows
-    let row_count = inspection.row_count as usize;
     let mut rows: Vec<Vec<Option<String>>> = (0..row_count)
         .map(|_| Vec::with_capacity(columns.len()))
         .collect();
@@ -2671,4 +3202,53 @@ pub fn read_parquet_records(bytes: &[u8]) -> ExportResult<LocalExportInput> {
         columns,
         vec![ResultPartition::new(0, rows)],
     ))
+}
+
+#[cfg(test)]
+mod streaming_memory_tests {
+    use super::*;
+
+    #[test]
+    fn rotating_wide_cells_do_not_accumulate_pending_row_capacity() -> ExportResult<()> {
+        let columns: Vec<_> = (0..48)
+            .map(|index| ExportColumn::new(format!("column_{index}"), "TEXT"))
+            .collect();
+        let limits = ParquetStreamLimits {
+            max_rows_per_group: 8192,
+            target_row_group_bytes: 1024,
+            max_row_bytes: 8192,
+        };
+        let mut writer = StreamingParquetExport::with_limits(
+            columns,
+            Vec::new(),
+            ParquetWriterOptions {
+                compression: ParquetCompression::Uncompressed,
+                ..ParquetWriterOptions::default()
+            },
+            limits,
+        )?;
+        for column in 0..48 {
+            // Include small rows between wide rows so every iteration also
+            // exercises a partial-group flush at the byte boundary.
+            writer.write_rows(&[vec![Some("x".to_owned()); 48]])?;
+            let mut row = vec![None; 48];
+            row[column] = Some("w".repeat(4096));
+            writer.write_rows(&[row])?;
+            let retained: usize = writer
+                .encoder
+                .pending_row
+                .iter()
+                .map(ParquetColumnBuilder::retained_buffer_capacity)
+                .sum();
+            assert!(
+                retained <= limits.target_row_group_bytes,
+                "pending row retained {retained} bytes after column {column}"
+            );
+            assert_eq!(writer.buffered_rows(), 0);
+        }
+        let (bytes, receipt, _) = writer.finish("@tests/memory.parquet", 7)?;
+        assert_eq!(receipt.row_count, Some(96));
+        assert_eq!(read_parquet_records(&bytes)?.row_count(), 96);
+        Ok(())
+    }
 }

@@ -61,8 +61,7 @@ use franken_snowflake_core::outcome::{DataSource, OutcomeKind};
 use franken_snowflake_core::redact::redact;
 use franken_snowflake_core::typed::{ColumnCodec, JsonRepr, TYPED_ROW_ENCODING, WIRE_ROW_ENCODING};
 use franken_snowflake_export::{
-    CopySource, ExportColumn, ExportReceipt, LocalExportInput, ResultPartition,
-    StreamingTextExport, TextFormat,
+    CopySource, ExportColumn, ExportReceipt, StreamingTextExport, TextFormat,
 };
 use franken_snowflake_http::{
     AuthorizationDescriptor, CancelHttpRequest, SnowflakeAuthTokenType, SnowflakeEndpoint,
@@ -87,6 +86,8 @@ use crate::{
     Body, GraphOutput, Json, OutputFormat, QueryRunOptions, base_envelope, error_info, json_array,
     json_object, json_object_owned, json_string, option_json,
 };
+
+mod parquet_export;
 
 /// Default SQL API statement timeout (seconds) requested per submit; a profile
 /// overrides it with `<PREFIX>_STATEMENT_TIMEOUT_SECONDS`, a run with
@@ -1971,6 +1972,32 @@ pub fn export_run_outcome(
             "format `frame` requires rebuild with --features frankenpandas",
         ));
     }
+    // Refuse unsupported encodings before resolving credentials or submitting SQL.
+    let parquet_options = if export_format == "parquet" {
+        let compression = match spec
+            .compression
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("snappy") => franken_snowflake_export::ParquetCompression::Snappy,
+            Some("gzip") => franken_snowflake_export::ParquetCompression::Gzip,
+            Some("none") | Some("uncompressed") => {
+                franken_snowflake_export::ParquetCompression::Uncompressed
+            }
+            Some(other) => {
+                return fail(&usage(&format!(
+                    "Unknown --compression `{other}`; for parquet use snappy (default), gzip, or none."
+                )));
+            }
+        };
+        Some(franken_snowflake_export::ParquetWriterOptions {
+            compression,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
     let conn = match LiveConn::resolve(&profile, &SessionOverrides::default()) {
         Ok(conn) => conn
             .tagged("export.run", &request_id)
@@ -1988,6 +2015,7 @@ pub fn export_run_outcome(
         "jsonl" => Some(TextFormat::Jsonl),
         _ => None,
     };
+    let streamed = text_format.is_some() || parquet_options.is_some();
     let (rows, receipt, log_line) = if let Some(text_format) = text_format {
         // CSV/JSONL stream to the file as each fetch window completes
         // (reality-check bead E5): peak memory is one window, not the result.
@@ -2021,9 +2049,40 @@ pub fn export_run_outcome(
                 );
             }
         }
+    } else if let Some(options) = parquet_options {
+        let file = match crate::export_path::open_artifact(&target) {
+            Ok(file) => file,
+            Err(message) => {
+                return fail(&SnowflakeError::new(
+                    SnowflakeErrorCode::Internal,
+                    format!("could not open {target_label}: {message}"),
+                ));
+            }
+        };
+        match parquet_export::stream_parquet_export(
+            &conn,
+            &sql,
+            file,
+            options,
+            max_rows,
+            &target_label,
+            created_at_ms,
+        ) {
+            Ok(done) => done,
+            Err(error) => {
+                return with_terminal_receipt(
+                    fail(&error),
+                    "export.run",
+                    &conn,
+                    &request_id,
+                    &sql,
+                    &error,
+                );
+            }
+        }
     } else {
-        // Parquet and frame need the whole result; the row cap stops the fetch
-        // just past --max-rows so an oversized result is refused, not buffered.
+        // Frame materialization needs the complete result. Stop the fetch just
+        // past --max-rows so an oversized result is refused.
         let request_options = QueryRequestOptions {
             row_cap: Some(max_rows.saturating_add(1)),
             ..QueryRequestOptions::default()
@@ -2044,60 +2103,11 @@ pub fn export_run_outcome(
         if rows.rows.len() > max_rows {
             return fail(&max_rows_error(max_rows));
         }
-        let input = LocalExportInput::new(
-            rows.columns
-                .iter()
-                .map(|column| {
-                    ExportColumn::new(column.name.clone(), column.type_name.clone())
-                        .nullable(column.nullable)
-                        .precision_scale(column.precision, column.scale)
-                })
-                .collect(),
-            vec![ResultPartition::new(0, rows.rows.clone())],
-        );
-        let parquet_compression = match spec
-            .compression
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            None | Some("snappy") => franken_snowflake_export::ParquetCompression::Snappy,
-            Some("gzip") => franken_snowflake_export::ParquetCompression::Gzip,
-            Some("none") | Some("uncompressed") => {
-                franken_snowflake_export::ParquetCompression::Uncompressed
-            }
-            Some(other) => {
-                return fail(&usage(&format!(
-                    "Unknown --compression `{other}`; for parquet use snappy (default), gzip, or none."
-                )));
-            }
-        };
-        let parquet_opts = franken_snowflake_export::ParquetWriterOptions {
-            compression: parquet_compression,
-            ..Default::default()
-        };
+        #[cfg(feature = "frankenpandas")]
         let has_complete_raw_partitions = !rows.completed.raw_partitions.is_empty()
             && rows.completed.raw_partitions.len()
                 == usize::try_from(rows.completed.fetched_partitions).unwrap_or(0);
         let artifact = match export_format {
-            "parquet" => {
-                if has_complete_raw_partitions {
-                    franken_snowflake_export::export_parquet_raw(
-                        &input.columns,
-                        rows.completed.raw_partition_slices(),
-                        target_label.clone(),
-                        created_at_ms,
-                        Some(parquet_opts),
-                    )
-                } else {
-                    franken_snowflake_export::export_parquet(
-                        &input,
-                        target_label.clone(),
-                        created_at_ms,
-                        Some(parquet_opts),
-                    )
-                }
-            }
             "frame" => {
                 #[cfg(feature = "frankenpandas")]
                 {
@@ -2206,7 +2216,7 @@ pub fn export_run_outcome(
             "export_id": receipt.export_id,
             "content_hash": receipt.content_address.digest_hex,
             "byte_len": receipt.content_address.byte_len,
-            "streamed": text_format.is_some(),
+            "streamed": streamed,
         }),
     );
     if let (Some(receipt_id), Ok(store)) = (receipt_hash.as_ref(), local_store::open_store()) {
@@ -2255,7 +2265,7 @@ pub fn export_run_outcome(
                 Json::Number(i64::try_from(receipt.content_address.byte_len).unwrap_or(i64::MAX)),
             ),
             ("row_count", Json::Number(rows.total_rows)),
-            ("streamed", Json::Bool(text_format.is_some())),
+            ("streamed", Json::Bool(streamed)),
             (
                 "max_rows",
                 Json::Number(i64::try_from(max_rows).unwrap_or(i64::MAX)),

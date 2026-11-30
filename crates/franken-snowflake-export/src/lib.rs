@@ -1437,12 +1437,12 @@ pub mod parquet;
 #[cfg(feature = "parquet")]
 pub use parquet::{
     CellCodec, PARQUET_MAGIC, ParquetColumnDescriptor, ParquetColumnPlan, ParquetCompression,
-    ParquetInspection, ParquetLogicalType, ParquetType, ParquetWriterOptions, TZ_OFFSET_SUFFIX,
-    ThriftCompactReader, ThriftCompactWriter, TimeUnit, decimal_byte_width,
-    decode_definition_levels, encode_column_plain, encode_definition_levels, export_parquet,
-    export_parquet_raw, gzip_compress, gzip_decompress, plan_parquet_columns, read_parquet_records,
-    snappy_compress, snappy_decompress, validate_parquet, write_parquet_raw_stream,
-    write_parquet_stream,
+    ParquetInspection, ParquetLogicalType, ParquetStreamLimits, ParquetType, ParquetWriterOptions,
+    StreamingParquetExport, TZ_OFFSET_SUFFIX, ThriftCompactReader, ThriftCompactWriter, TimeUnit,
+    decimal_byte_width, decode_definition_levels, encode_column_plain, encode_definition_levels,
+    export_parquet, export_parquet_raw, gzip_compress, gzip_decompress, plan_parquet_columns,
+    read_parquet_records, snappy_compress, snappy_decompress, validate_parquet,
+    write_parquet_raw_stream, write_parquet_stream,
 };
 
 /// Convenient re-exports for callers.
