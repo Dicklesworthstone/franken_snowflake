@@ -197,6 +197,42 @@ single-valued role are errors. Replacing a confirmed or previously overlaid axis
 requires explicitly assigning its old field another role. A refused overlay
 changes neither field roles nor limits or rights policy.
 
+## Catalog Refresh And Saved Dataset IDs
+
+New discovery snapshots record exact optional database, schema, and object bounds
+in `discovery_scope`. Quoted names, periods, case differences, and a literal
+`*` object name remain exact identifiers. Scope is never inferred from a display
+fingerprint. An omitted database uses the session database and cannot establish
+coverage of every database in the account.
+
+`tables_complete` records whether every TABLES partition and row arrived with
+unique identity headers and decodable object identities. Only a complete scan
+of an explicitly matching database can establish that an older object is gone.
+Schema and object filters further narrow that coverage. An empty complete scan
+can retire an old dataset ID; an object scan cannot retire its siblings.
+Failed optional relation sources do not weaken this independent table inventory.
+
+Dataset resolution consults newer snapshots for the same profile. Removed IDs
+are refused by dataset inspection, planning, and execution and omitted from
+suggestions and overlay validation. Historical manifests and snapshots remain
+available for receipts and catalog diffing. When the dataset is present in a
+newer snapshot, its current manifest and columns take precedence over a late
+upsert from an older scan, including when persistence stopped between storing
+the snapshot and updating the manifest index.
+
+`columns_complete` independently records whether COLUMNS returned every
+partition and row with unique required headers, nonempty object and column
+identities and types, and valid positive ordinals. An explicit `false` prevents
+dataset resolution from using that incomplete schema and returns a metadata
+error with a rescan command. It cannot silently remove a competing inferred axis
+or fall back to stale columns. This check also applies to new scans that use the
+session database. A later complete scan can repair the schema even if the
+manifest index still points at the incomplete scan.
+
+Legacy snapshots with no scope cannot establish an object's absence. A missing
+`columns_complete` value remains unknown and retains legacy lookup behavior;
+it is omitted during serialization rather than relabeled as complete.
+
 ## Relations
 
 Schema v2 snapshots carry the relation pass next to the three artifacts:

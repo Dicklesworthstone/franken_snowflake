@@ -1261,6 +1261,7 @@ impl<'a> DatasetResolver<'a> {
                     "dataset `{dataset_id}` changed identity in a newer catalog snapshot; rescan the intended profile before querying"
                 )));
             }
+            ensure_complete_dataset_columns(newer, current)?;
             // A newer scan can finish before every manifest upsert is flushed,
             // or an older upsert can win a persistence race. Resolve directly
             // from the newest snapshot in either case.
@@ -1270,12 +1271,40 @@ impl<'a> DatasetResolver<'a> {
                 snapshot_record: newer_record,
             });
         }
+        ensure_complete_dataset_columns(snapshot, snapshot_manifest)?;
         Ok(ResolvedDataset {
             manifest: snapshot_manifest,
             snapshot,
             snapshot_record,
         })
     }
+}
+
+/// A partial schema must not silently replace complete metadata or make an
+/// ambiguous axis appear unique. Legacy snapshots retain unknown completeness;
+/// every new discovery run records an explicit result, including default-database
+/// scans. Check only the selected snapshot so a later complete scan can repair it.
+fn ensure_complete_dataset_columns(
+    snapshot: &CatalogSnapshot,
+    manifest: &DatasetManifest,
+) -> Result<(), DatasetLookupError> {
+    if snapshot
+        .discovery_scope
+        .as_ref()
+        .is_some_and(|scope| scope.columns_complete == Some(false))
+    {
+        let rescan = format!(
+            "franken-snowflake catalog scan {} --database {} --schema {} --json",
+            crate::shell_argument(&manifest.profile),
+            crate::shell_argument(&manifest.database),
+            crate::shell_argument(&manifest.schema),
+        );
+        return Err(DatasetLookupError::Corrupt(format!(
+            "dataset `{}` comes from snapshot `{}` with an incomplete column listing; rescan before planning or executing: {rescan}",
+            manifest.id, snapshot.provenance.snapshot_id,
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve metadata without overlays or suggestions.
@@ -2960,6 +2989,7 @@ mod dataset_identity_tests {
             schema: schema.map(str::to_owned),
             object: object.map(str::to_owned),
             tables_complete: true,
+            columns_complete: Some(true),
         }
     }
 
@@ -3186,6 +3216,129 @@ mod dataset_identity_tests {
             load_dataset(&store, CURRENT_DATASET),
             Err(DatasetLookupError::NotFound { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_columns_refuse_dataset_queries_including_default_database_scans()
+    -> Result<(), String> {
+        for default_database in [false, true] {
+            let store = memory_store();
+            let mut scope = scan_scope(Some("PUBLIC"), None);
+            scope.columns_complete = Some(false);
+            if default_database {
+                scope.database = None;
+            }
+            persist_inventory(&store, "demo", "partial-columns", 1, Some(scope), true)?;
+            let error = match load_dataset(&store, CURRENT_DATASET) {
+                Ok(_) => return Err("incomplete column schema authorized a dataset".to_owned()),
+                Err(error) => error,
+            };
+            assert!(matches!(&error, DatasetLookupError::Corrupt(detail)
+                    if detail.contains("incomplete column listing")
+                        && detail.contains("franken-snowflake catalog scan")));
+            assert!(known_dataset_ids(&store).is_empty());
+            let outcome = dataset_lookup_error_outcome(
+                OutputFormat::Json,
+                "dataset.inspect",
+                "fsnow.dataset.inspect.v1",
+                "incomplete-columns".to_owned(),
+                error,
+            );
+            assert_eq!(outcome.status.code(), 7);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn newest_column_completeness_wins_over_late_manifest_upserts() -> Result<(), String> {
+        for latest_complete in [false, true] {
+            let store = memory_store();
+            let mut old_scope = scan_scope(Some("PUBLIC"), None);
+            old_scope.columns_complete = Some(!latest_complete);
+            persist_inventory(&store, "demo", "old", 1, Some(old_scope), true)?;
+            let old_record = store
+                .cache
+                .dataset_manifest(CURRENT_DATASET)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "old manifest is missing".to_owned())?;
+            let mut new_scope = scan_scope(Some("PUBLIC"), None);
+            new_scope.columns_complete = Some(latest_complete);
+            let (input, mut snapshot) = inventory("demo", "new", Some(new_scope), true);
+            snapshot.datasets[0].default_limit = 42;
+            persist_snapshot(&*store.cache, &input, &snapshot, 2)
+                .map_err(|error| error.to_string())?;
+            store
+                .cache
+                .upsert_dataset_manifest(old_record)
+                .map_err(|error| error.to_string())?;
+            let loaded = load_dataset(&store, CURRENT_DATASET);
+            if latest_complete {
+                let loaded = loaded.map_err(|_| {
+                    "complete new columns failed to repair the old schema".to_owned()
+                })?;
+                assert_eq!(loaded.snapshot_record.snapshot_id, "new");
+                assert_eq!(loaded.manifest.default_limit, 42);
+            } else {
+                assert!(matches!(loaded, Err(DatasetLookupError::Corrupt(detail))
+                        if detail.contains("incomplete column listing")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_columns_do_not_weaken_complete_table_absence() -> Result<(), String> {
+        let store = memory_store();
+        let mut scope = scan_scope(Some("PUBLIC"), None);
+        persist_inventory(&store, "demo", "old", 1, Some(scope.clone()), true)?;
+        scope.columns_complete = Some(false);
+        persist_inventory(&store, "demo", "new", 2, Some(scope), false)?;
+        assert!(matches!(
+            load_dataset(&store, CURRENT_DATASET),
+            Err(DatasetLookupError::NotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_incomplete_columns_do_not_poison_current_dataset_metadata() -> Result<(), String> {
+        for unrelated_object in [true, false] {
+            let store = memory_store();
+            persist_inventory(
+                &store,
+                "demo",
+                "old",
+                1,
+                Some(scan_scope(Some("PUBLIC"), None)),
+                true,
+            )?;
+            let mut scope = scan_scope(
+                Some("PUBLIC"),
+                if unrelated_object {
+                    Some("OTHER")
+                } else {
+                    None
+                },
+            );
+            scope.columns_complete = Some(false);
+            scope.tables_complete = unrelated_object;
+            persist_inventory(&store, "demo", "new", 2, Some(scope), false)?;
+            let loaded = load_dataset(&store, CURRENT_DATASET).map_err(|_| {
+                "unrelated or partial inventory poisoned current metadata".to_owned()
+            })?;
+            assert_eq!(loaded.snapshot_record.snapshot_id, "old");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_unknown_column_completeness_remains_usable() -> Result<(), String> {
+        let store = memory_store();
+        let mut scope = scan_scope(Some("PUBLIC"), None);
+        scope.columns_complete = None;
+        persist_inventory(&store, "demo", "legacy", 1, Some(scope), true)?;
+        assert!(load_dataset(&store, CURRENT_DATASET).is_ok());
         Ok(())
     }
 

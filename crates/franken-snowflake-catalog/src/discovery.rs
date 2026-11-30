@@ -213,27 +213,27 @@ pub fn build_snapshot_from_information_schema(
         database: input.database.clone(),
         schema: input.schema.clone(),
         object: input.object.clone(),
-        tables_complete: !tables.tables.is_partial()
-            && usize::try_from(tables.tables.result_set.total_rows()).ok()
-                == Some(table_rows.len())
-            && ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"]
-                .iter()
-                .all(|name| {
-                    tables
-                        .tables
-                        .result_set
-                        .result_set_meta_data
-                        .row_type
-                        .iter()
-                        .filter(|column| column.name.eq_ignore_ascii_case(name))
-                        .count()
-                        == 1
-                })
-            && table_rows.iter().all(|row| {
-                ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"]
-                    .iter()
-                    .all(|name| row.get(name).is_some_and(|value| !value.is_empty()))
+        tables_complete: complete_information_schema_listing(
+            &tables.tables,
+            &table_rows,
+            &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
+        ),
+        columns_complete: Some(
+            complete_information_schema_listing(
+                &tables.columns,
+                &column_rows,
+                &[
+                    "TABLE_CATALOG",
+                    "TABLE_SCHEMA",
+                    "TABLE_NAME",
+                    "COLUMN_NAME",
+                    "DATA_TYPE",
+                    "ORDINAL_POSITION",
+                ],
+            ) && column_rows.iter().all(|row| {
+                parse_u32(row.get("ORDINAL_POSITION")).is_some_and(|ordinal| ordinal > 0)
             }),
+        ),
     });
     snapshot.operators = built_in_operator_catalog();
 
@@ -362,6 +362,34 @@ fn verified_payload(canonical: String) -> VerifiedPayload {
 
 fn canonical_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// A complete listing requires every result partition and row, unique required
+/// metadata headers, and nonempty values for those fields in every decoded row.
+/// Capped, streamed or malformed results remain useful for inspection but cannot
+/// establish absence or authorize queries against an incomplete column schema.
+fn complete_information_schema_listing(
+    statement: &CompletedStatement,
+    rows: &[InformationSchemaRow],
+    required_fields: &[&str],
+) -> bool {
+    !statement.is_partial()
+        && usize::try_from(statement.result_set.total_rows()).ok() == Some(rows.len())
+        && required_fields.iter().all(|name| {
+            statement
+                .result_set
+                .result_set_meta_data
+                .row_type
+                .iter()
+                .filter(|column| column.name.eq_ignore_ascii_case(name))
+                .count()
+                == 1
+        })
+        && rows.iter().all(|row| {
+            required_fields
+                .iter()
+                .all(|name| row.get(name).is_some_and(|value| !value.is_empty()))
+        })
 }
 
 pub(crate) fn rows_from_completed(completed: &CompletedStatement) -> Vec<InformationSchemaRow> {
@@ -944,6 +972,7 @@ mod tests {
                 schema: input.schema,
                 object: input.object,
                 tables_complete: true,
+                columns_complete: Some(true),
             })
         );
     }
@@ -998,6 +1027,76 @@ mod tests {
         let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
         assert!(snapshot.datasets.is_empty());
         assert!(matches!(snapshot.discovery_scope, Some(scope) if scope.tables_complete));
+    }
+
+    #[test]
+    fn incomplete_columns_are_marked_without_weakening_table_absence_proof() {
+        for case in 0..9 {
+            let mut tables = fixture_tables();
+            match case {
+                0 => {
+                    tables.columns.rows.pop();
+                }
+                1 => tables.columns.rows.clear(),
+                2 => tables.columns.total_partitions = tables.columns.fetched_partitions + 1,
+                3 => {
+                    tables.columns.result_set.result_set_meta_data.row_type[3].name =
+                        "UNKNOWN".to_owned();
+                }
+                4 => {
+                    let duplicate =
+                        tables.columns.result_set.result_set_meta_data.row_type[3].clone();
+                    tables
+                        .columns
+                        .result_set
+                        .result_set_meta_data
+                        .row_type
+                        .push(duplicate);
+                }
+                5 => tables.columns.rows[0][0] = None,
+                6 => tables.columns.rows[0][3] = Some(String::new()),
+                7 => tables.columns.rows[0][5] = None,
+                _ => tables.columns.rows[0][4] = Some("0".to_owned()),
+            }
+            let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+            assert_eq!(snapshot.datasets.len(), 2);
+            assert!(
+                matches!(snapshot.discovery_scope, Some(scope)
+                    if scope.tables_complete && scope.columns_complete == Some(false)),
+                "case {case} incorrectly authorized a complete column schema"
+            );
+        }
+    }
+
+    #[test]
+    fn default_database_scans_also_record_incomplete_columns() {
+        let mut input = fixture_input();
+        input.database = None;
+        let mut tables = fixture_tables();
+        tables.columns.rows.clear();
+        let snapshot = build_snapshot_from_information_schema(&input, &tables);
+        assert!(matches!(snapshot.discovery_scope, Some(scope)
+                if scope.database.is_none() && scope.columns_complete == Some(false)));
+    }
+
+    #[test]
+    fn empty_complete_column_listing_is_recorded_as_complete() {
+        let mut tables = fixture_tables();
+        tables.columns = completed_statement(
+            "empty-columns",
+            &[
+                "TABLE_CATALOG",
+                "TABLE_SCHEMA",
+                "TABLE_NAME",
+                "COLUMN_NAME",
+                "DATA_TYPE",
+                "ORDINAL_POSITION",
+            ],
+            Vec::new(),
+        );
+        let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+        assert!(matches!(snapshot.discovery_scope, Some(scope)
+                if scope.columns_complete == Some(true)));
     }
 
     #[test]

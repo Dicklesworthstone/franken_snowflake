@@ -123,6 +123,11 @@ pub struct CatalogDiscoveryScope {
     /// Only complete inventories can establish that an older dataset vanished.
     #[serde(default)]
     pub tables_complete: bool,
+    /// Whether every COLUMNS row arrived with usable identity, type and ordinal
+    /// metadata. Explicitly incomplete schemas cannot authorize dataset queries.
+    /// None preserves legacy snapshots whose column completeness was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns_complete: Option<bool>,
 }
 
 /// Exact three-part identity of a catalog object (table, view, stage, file
@@ -788,8 +793,15 @@ mod tests {
                 schema: Some("*".to_owned()),
                 object: Some("*".to_owned()),
                 tables_complete: false,
+                columns_complete: None,
             })
         );
+        let mut value = serde_json::to_value(&round_trip)?;
+        assert!(value["discovery_scope"].get("columns_complete").is_none());
+        value["discovery_scope"]["columns_complete"] = serde_json::json!(false);
+        let round_trip: CatalogSnapshot = serde_json::from_value(value)?;
+        assert!(matches!(round_trip.discovery_scope, Some(scope)
+                if scope.columns_complete == Some(false)));
         Ok(())
     }
 
