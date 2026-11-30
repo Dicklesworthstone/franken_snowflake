@@ -322,6 +322,15 @@ Local cancellation must not turn into an ordinary network error. The caller must
 be able to distinguish user cancellation, deadline exhaustion, cost-budget
 breach, shutdown, and race-loser drain.
 
+When a synchronous read is cancelled before its handle arrives, the driver
+resubmits the same body and SQL API request ID with `retry=true&async=true`
+to learn the handle. This phase has one ten-second deadline across transport
+retries, backoff, and credential refresh; a fresh credential does not restart
+the clock. Both the lookup and its timer are masked during cleanup. Expiry
+preserves the caller's original cancellation reason and leaves the unresolved
+request with the existing bounded detached recovery mechanism. Writes and
+requests without the read-only idempotency contract do not enter this path.
+
 Automatic remote cleanup has a total bound covering all HTTP attempts and retry
 backoff. It is at most ten seconds and honors a shorter configured cancel or
 exchange timeout. Disabling exchange timeouts does not disable this cleanup

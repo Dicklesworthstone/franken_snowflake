@@ -186,6 +186,10 @@ impl<H: RawHttp> StatementTransport for SnowflakeHttpClient<H> {
 
 const DROPPED_SUBMIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A cooperative cancellation must not wait for the normal submit timeout
+/// (which can be several minutes) while asking for the abandoned read's handle.
+const SUBMIT_HANDLE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Learn the handle of an abandoned idempotent read, then cancel it if it is
 /// still running. A completed/failed response needs no cancel, and a malformed
 /// answer must not cause a request to an invented handle.
@@ -962,6 +966,7 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         armed: false,
     };
     let mut learn_handle = false;
+    let mut recovery_deadline: Option<asupersync::Time> = None;
     let submit_response = loop {
         let route = if learn_handle {
             submit_route(&SubmitQueryParams {
@@ -983,6 +988,15 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
             return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
         }
         pending.arm(auth);
+        // One deadline covers the whole handle lookup, including transport
+        // retries/backoff and credential refresh. Re-arming first preserves
+        // the freshest credential for the pending-submit cleanup obligation.
+        let recovery_now = cx.now_for_observability();
+        let recovery_remaining = recovery_deadline
+            .map(|deadline| Duration::from_nanos(deadline.duration_since(recovery_now)));
+        if recovery_remaining.is_some_and(|remaining| remaining.is_zero()) {
+            return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
+        }
         // Once the POST is on the wire Snowflake may accept the statement, and
         // only its answer names the handle to cancel (a synchronous submit is
         // answered within 45 s). So a cancel that arrives meanwhile waits for
@@ -995,9 +1009,24 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         let answer = if answer_early && !learn_handle {
             let Some(answer) = answered_before_cancel(cx, exchange).await else {
                 learn_handle = true;
+                recovery_deadline =
+                    Some(cx.now_for_observability() + SUBMIT_HANDLE_RECOVERY_TIMEOUT);
                 continue;
             };
             answer
+        } else if let Some(remaining) = recovery_remaining {
+            let lookup = asupersync::time::timeout(recovery_now, remaining, exchange);
+            // The timeout's own Sleep is a cancellation point too. Mask the
+            // whole wrapper so the caller's User cancel does not expire this
+            // cleanup timer before its deadline.
+            match run_with_cancellation_mask(cx, lookup).await {
+                Ok(answer) => answer,
+                Err(_elapsed) => {
+                    // Acceptance is still unresolved. Keep the pending guard
+                    // armed so its bounded detached recovery owns the query.
+                    return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
+                }
+            }
         } else {
             exchange.await
         };
@@ -4663,6 +4692,207 @@ mod tests {
         assert!(transport.dropped_submits.borrow().is_empty());
     }
 
+    /// A read whose original response and later handle lookup never arrive.
+    /// An optional delayed 401 exercises the same cleanup phase across reauth.
+    struct StalledSubmitRecovery {
+        submits: Mutex<Vec<SubmitHttpRequest>>,
+        recoveries: Mutex<Vec<SubmitHttpRequest>>,
+        reauth_delay: Option<Duration>,
+    }
+
+    impl StatementTransport for StalledSubmitRecovery {
+        async fn submit_statement(
+            &self,
+            cx: &Cx,
+            request: SubmitHttpRequest,
+        ) -> TransportOutcome<SubmitHttpResponse> {
+            let asynchronous = matches!(
+                &request.route,
+                TransportRoute::SubmitWithQuery { query }
+                    if query.iter().any(|(key, value)| *key == "async" && value == "true")
+            );
+            let attempt = {
+                let mut submits = self.submits.lock().expect("submit log");
+                submits.push(request);
+                submits.len()
+            };
+            if !asynchronous {
+                cx.cancel_with(CancelKind::User, Some("the caller gave up"));
+            } else if attempt == 2
+                && let Some(delay) = self.reauth_delay
+            {
+                asupersync::time::sleep(cx.now_for_observability(), delay).await;
+                return TransportOutcome::ok(SubmitHttpResponse {
+                    status: StatusClass::Unauthorized,
+                    body: Vec::new(),
+                });
+            }
+            std::future::pending().await
+        }
+
+        async fn poll_statement(
+            &self,
+            _cx: &Cx,
+            _request: PollHttpRequest,
+        ) -> TransportOutcome<PollHttpResponse> {
+            TransportOutcome::err(FakeTransport::transport_error())
+        }
+
+        async fn fetch_partition(
+            &self,
+            _cx: &Cx,
+            _request: PartitionHttpRequest,
+        ) -> TransportOutcome<PartitionBody> {
+            TransportOutcome::err(FakeTransport::transport_error())
+        }
+
+        async fn cancel_after_local_cancel(
+            &self,
+            _cx: &Cx,
+            _auth: AuthorizationDescriptor,
+            _handle: StatementHandle,
+            _reason: CancelReason,
+        ) -> TransportOutcome<CancelHttpResponse> {
+            TransportOutcome::err(FakeTransport::transport_error())
+        }
+
+        async fn cancel_orphaned_statement(
+            &self,
+            _cx: &Cx,
+            _auth: AuthorizationDescriptor,
+            _handle: StatementHandle,
+        ) -> TransportOutcome<CancelHttpResponse> {
+            TransportOutcome::err(FakeTransport::transport_error())
+        }
+
+        fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
+            self.recoveries.lock().expect("recovery log").push(request);
+        }
+    }
+
+    #[test]
+    fn cancelled_read_handle_recovery_has_one_total_bound_across_reauth() {
+        use std::sync::Arc;
+
+        for reauth_delay in [None, Some(Duration::from_secs(8))] {
+            let mut lab = LabRuntime::new(LabConfig::new(0x10_401).max_steps(1_000));
+            let region = lab.state.create_root_region(Budget::INFINITE);
+            let transport = Arc::new(StalledSubmitRecovery {
+                submits: Mutex::new(Vec::new()),
+                recoveries: Mutex::new(Vec::new()),
+                reauth_delay,
+            });
+            let runner = Arc::clone(&transport);
+            let slot = Arc::new(Mutex::new(None));
+            let filled = Arc::clone(&slot);
+            let mut request = SubmitStatementRequest::new("select ?");
+            request.timeout = Some(60);
+            request.bindings = Some(BTreeMap::from([(
+                "1".to_owned(),
+                crate::request::Binding::new("TEXT", "original binding"),
+            )]));
+            let expected_body = serde_json::to_vec(&request).expect("serialize request");
+            let params = SubmitQueryParams {
+                nullable: Some(true),
+                ..idempotent_params()
+            };
+            let expected_route = submit_route(&SubmitQueryParams {
+                asynchronous: true,
+                ..params.clone()
+            });
+            let (task, _handle) = lab
+                .state
+                .create_task(region, Budget::INFINITE, async move {
+                    let cx = Cx::current().expect("active lab task");
+                    let mut provider = FakeAuth::resigning();
+                    let (outcome, _) = Box::pin(run_statement_with_auth(
+                        &cx,
+                        runner.as_ref(),
+                        &mut provider,
+                        request,
+                        params,
+                        PollPlan::default(),
+                    ))
+                    .await;
+                    *filled.lock().expect("outcome slot") =
+                        Some((outcome, provider.resigns, cx.now_for_observability()));
+                    // Acknowledge the task's own cancellation after the driver
+                    // has settled its separate pending-submit obligation.
+                    let _ = cx.checkpoint();
+                })
+                .expect("spawn cancelled read");
+            lab.scheduler.lock().schedule(task, 0);
+            lab.run_until_idle();
+            assert!(slot.lock().expect("outcome slot").is_none());
+            assert_eq!(transport.submits.lock().expect("submit log").len(), 2);
+            assert!(
+                transport
+                    .recoveries
+                    .lock()
+                    .expect("recovery log")
+                    .is_empty()
+            );
+
+            let elapsed = if let Some(delay) = reauth_delay {
+                let nanos = u64::try_from(delay.as_nanos()).expect("test duration");
+                lab.advance_time(nanos);
+                lab.run_until_idle();
+                assert_eq!(transport.submits.lock().expect("submit log").len(), 3);
+                nanos
+            } else {
+                0
+            };
+            let bound =
+                u64::try_from(SUBMIT_HANDLE_RECOVERY_TIMEOUT.as_nanos()).expect("test duration");
+            lab.advance_time(bound - elapsed - 1);
+            lab.run_until_idle();
+            assert!(slot.lock().expect("outcome slot").is_none());
+            assert!(
+                transport
+                    .recoveries
+                    .lock()
+                    .expect("recovery log")
+                    .is_empty()
+            );
+
+            lab.advance_time(1);
+            lab.run_until_quiescent();
+            let (outcome, resigns, ended_at) = slot
+                .lock()
+                .expect("outcome slot")
+                .take()
+                .expect("recovery ends at its original deadline");
+            assert!(
+                matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                    if reason.kind == CancelKind::User),
+                "{outcome:?}",
+            );
+            assert_eq!(ended_at, asupersync::Time::from_nanos(bound));
+            assert_eq!(resigns, u32::from(reauth_delay.is_some()));
+            let submits = transport.submits.lock().expect("submit log");
+            for request in submits.iter().skip(1) {
+                assert_eq!(request.route, expected_route);
+                assert_eq!(request.body, expected_body);
+                assert!(request.retry_resubmit);
+            }
+            let recoveries = transport.recoveries.lock().expect("recovery log");
+            assert_eq!(recoveries.len(), 1, "keep the accepted-query obligation");
+            assert_eq!(recoveries[0].route, expected_route);
+            assert_eq!(recoveries[0].body, expected_body);
+            assert!(recoveries[0].retry_resubmit);
+            assert_eq!(
+                recoveries[0].auth.redacted_fingerprint(),
+                if reauth_delay.is_some() {
+                    "cred_gen1"
+                } else {
+                    "cred_gen0"
+                },
+            );
+            assert!(lab.is_quiescent());
+            assert!(lab.check_invariants().is_empty());
+        }
+    }
+
     #[test]
     fn failed_handle_recovery_preserves_the_callers_cancel_outcome() {
         for (scripted, still_pending) in [
@@ -4758,10 +4988,9 @@ mod tests {
                                     && error.message == FakeTransport::transport_error().message),
                             "{outcome:?}"
                         ),
-                        Scripted::Ok(_, _) => assert!(
-                            matches!(&outcome, SnowflakeOutcome::Err(_)),
-                            "{outcome:?}"
-                        ),
+                        Scripted::Ok(_, _) => {
+                            assert!(matches!(&outcome, SnowflakeOutcome::Err(_)), "{outcome:?}")
+                        }
                     }
                     assert_eq!(transport.submit_queries.borrow().len(), 1);
                     let pending = transport.dropped_submits.borrow();
