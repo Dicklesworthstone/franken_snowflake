@@ -446,6 +446,10 @@ pub struct ExportReceipt {
     pub kind: ExportReceiptKind,
     /// Artifact format, when applicable.
     pub format: Option<ExportFormat>,
+    /// Encoding of the artifact bytes, when the whole file is compressed.
+    /// Parquet's page codec is part of the format, not a content encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<String>,
     /// Redacted local path or Snowflake stage URI.
     pub target_uri_redacted: String,
     /// Artifact or plan content address.
@@ -483,6 +487,7 @@ impl ExportReceipt {
             output_contract_id: EXPORT_RECEIPT_CONTRACT_ID.to_owned(),
             kind,
             format,
+            content_encoding: None,
             target_uri_redacted,
             content_address,
             row_count,
@@ -741,6 +746,85 @@ mod local {
         Jsonl,
     }
 
+    /// Whole-file compression for a streaming CSV or JSONL artifact.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TextCompression {
+        /// Write the text bytes unchanged (the default).
+        #[default]
+        None,
+        /// Write a single deterministic gzip member, including its trailer.
+        Gzip,
+    }
+
+    impl TextCompression {
+        /// Stable option and receipt label.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::None => "none",
+                Self::Gzip => "gzip",
+            }
+        }
+    }
+
+    /// Compress before hashing, so the content address covers exactly the
+    /// published bytes. Drain after bounded input chunks rather than retaining
+    /// the compressed result or an entire incompressible partition in memory.
+    struct EncodedTextSink<S> {
+        output: AddressingSink<S>,
+        compressor: Option<asupersync::http::compress::GzipCompressor>,
+        buffer: Vec<u8>,
+    }
+
+    impl<S: ExportByteSink> EncodedTextSink<S> {
+        fn new(inner: S, compression: TextCompression) -> Self {
+            Self {
+                output: AddressingSink::new(inner),
+                compressor: (compression == TextCompression::Gzip)
+                    .then(asupersync::http::compress::GzipCompressor::new),
+                buffer: Vec::new(),
+            }
+        }
+
+        fn finish(mut self) -> ExportResult<(S, ContentAddress)> {
+            use asupersync::http::compress::Compressor;
+            if let Some(compressor) = &mut self.compressor {
+                self.buffer.clear();
+                compressor
+                    .finish(&mut self.buffer)
+                    .map_err(compression_error)?;
+                self.output.write_chunk(&self.buffer)?;
+            }
+            Ok(self.output.finish())
+        }
+    }
+
+    fn compression_error(error: std::io::Error) -> ExportError {
+        ExportError::Sink {
+            message: format!("gzip export failed: {error}"),
+        }
+    }
+
+    impl<S: ExportByteSink> ExportByteSink for EncodedTextSink<S> {
+        fn write_chunk(&mut self, chunk: &[u8]) -> ExportResult<()> {
+            use asupersync::http::compress::Compressor;
+            let Some(compressor) = &mut self.compressor else {
+                return self.output.write_chunk(chunk);
+            };
+            for part in chunk.chunks(64 * 1024) {
+                self.buffer.clear();
+                compressor
+                    .compress(part, &mut self.buffer)
+                    .map_err(compression_error)?;
+                if !self.buffer.is_empty() {
+                    self.output.write_chunk(&self.buffer)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// Writes a CSV or JSONL export incrementally (reality-check bead E5): rows
     /// arrive batch by batch and go straight to the sink, hashed as they pass,
     /// so memory stays bounded by one batch. The bytes are identical to
@@ -748,7 +832,8 @@ mod local {
     pub struct StreamingTextExport<S: ExportByteSink> {
         format: TextFormat,
         columns: Vec<ExportColumn>,
-        sink: AddressingSink<S>,
+        sink: EncodedTextSink<S>,
+        compression: TextCompression,
         rows: u64,
         batches: u32,
     }
@@ -759,8 +844,23 @@ mod local {
         /// # Errors
         /// An empty or duplicated schema, or a sink failure.
         pub fn new(format: TextFormat, columns: Vec<ExportColumn>, inner: S) -> ExportResult<Self> {
+            Self::with_compression(format, columns, inner, TextCompression::None)
+        }
+
+        /// Start a streaming export with explicit whole-file compression.
+        /// The returned receipt hashes the encoded bytes, including the gzip
+        /// trailer, and records `content_encoding` for downstream readers.
+        ///
+        /// # Errors
+        /// An empty or duplicated schema, or an encoding/sink failure.
+        pub fn with_compression(
+            format: TextFormat,
+            columns: Vec<ExportColumn>,
+            inner: S,
+            compression: TextCompression,
+        ) -> ExportResult<Self> {
             validate_columns(&columns)?;
-            let mut sink = AddressingSink::new(inner);
+            let mut sink = EncodedTextSink::new(inner, compression);
             if format == TextFormat::Csv {
                 let header = csv_record(columns.iter().map(|column| Some(column.name.as_str())));
                 sink.write_chunk(header.as_bytes())?;
@@ -769,6 +869,7 @@ mod local {
                 format,
                 columns,
                 sink,
+                compression,
                 rows: 0,
                 batches: 0,
             })
@@ -839,20 +940,20 @@ mod local {
         /// Finish: the inner sink, the content-addressed receipt, and its log line.
         ///
         /// # Errors
-        /// Serialization of the schema hash or the log line.
+        /// Serialization of the schema hash/log line or final encoding/sink I/O.
         pub fn finish(
             self,
             target_uri_redacted: impl Into<String>,
             created_at_ms: u64,
         ) -> ExportResult<(S, ExportReceipt, String)> {
             let schema = schema_hash(&self.columns)?;
-            let (inner, address) = self.sink.finish();
+            let (inner, address) = self.sink.finish()?;
             let (kind, format) = match self.format {
                 TextFormat::Csv => (ExportReceiptKind::LocalCsv, ExportFormat::Csv),
                 TextFormat::Jsonl => (ExportReceiptKind::LocalJsonl, ExportFormat::Jsonl),
             };
             let target = target_uri_redacted.into();
-            let receipt = ExportReceipt::new(
+            let mut receipt = ExportReceipt::new(
                 kind,
                 Some(format),
                 redact_to_owned(&target),
@@ -863,6 +964,9 @@ mod local {
                 created_at_ms,
                 Vec::new(),
             );
+            if self.compression == TextCompression::Gzip {
+                receipt.content_encoding = Some("gzip".to_owned());
+            }
             let log_line = ExportLogEvent::from_receipt(&receipt)?.to_json_line()?;
             Ok((inner, receipt, log_line))
         }
@@ -1427,8 +1531,9 @@ pub use local::{
 
 #[cfg(feature = "export")]
 pub use local::{
-    StreamingTextExport, TextFormat, export_csv, export_csv_raw, export_jsonl, export_jsonl_raw,
-    write_csv_raw_stream, write_csv_stream, write_jsonl_raw_stream, write_jsonl_stream,
+    StreamingTextExport, TextCompression, TextFormat, export_csv, export_csv_raw, export_jsonl,
+    export_jsonl_raw, write_csv_raw_stream, write_csv_stream, write_jsonl_raw_stream,
+    write_jsonl_stream,
 };
 
 #[cfg(feature = "parquet")]
@@ -1462,8 +1567,9 @@ pub mod prelude {
 
     #[cfg(feature = "export")]
     pub use super::{
-        export_csv, export_csv_raw, export_jsonl, export_jsonl_raw, write_csv_raw_stream,
-        write_csv_stream, write_jsonl_raw_stream, write_jsonl_stream,
+        StreamingTextExport, TextCompression, TextFormat, export_csv, export_csv_raw, export_jsonl,
+        export_jsonl_raw, write_csv_raw_stream, write_csv_stream, write_jsonl_raw_stream,
+        write_jsonl_stream,
     };
 
     #[cfg(feature = "parquet")]
