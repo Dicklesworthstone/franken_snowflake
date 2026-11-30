@@ -2118,7 +2118,9 @@ pub fn export_run_outcome(
         let has_complete_raw_partitions = !rows.completed.raw_partitions.is_empty()
             && rows.completed.raw_partitions.len()
                 == usize::try_from(rows.completed.fetched_partitions).unwrap_or(0);
-        let artifact = match export_format {
+        let artifact: franken_snowflake_export::ExportResult<
+            franken_snowflake_export::LocalExportArtifact,
+        > = match export_format {
             "frame" => {
                 #[cfg(feature = "frankenpandas")]
                 {
