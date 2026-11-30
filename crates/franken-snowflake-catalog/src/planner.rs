@@ -682,7 +682,12 @@ fn validate_axis(
     role_name: &str,
     refusals: &mut Vec<PlanRefusal>,
 ) {
-    let Some(field) = manifest.field_by_role(role) else {
+    let fields = manifest
+        .fields
+        .iter()
+        .filter(|field| field.role == role)
+        .collect::<Vec<_>>();
+    let Some(field) = fields.first() else {
         refusals.push(PlanRefusal {
             code: "FSNOW_COLUMN_UNKNOWN".to_owned(),
             message: format!("dataset has no {role_name} field"),
@@ -690,6 +695,26 @@ fn validate_axis(
         });
         return;
     };
+    // Discovery can infer several candidates (for example ACCOUNT_ID and
+    // CUSTOMER_ID, or CREATED_AT and UPDATED_AT). Their catalog order is not
+    // authority to choose the meaning of --entity/--from/--to. An overlay can
+    // select the intended axis; explicit column predicates need no such choice.
+    if fields.len() != 1 {
+        let mut candidates = fields
+            .iter()
+            .map(|field| field.column.clone())
+            .collect::<Vec<_>>();
+        candidates.sort();
+        candidates.dedup();
+        refusals.push(PlanRefusal {
+            code: "FSNOW_AXIS_AMBIGUOUS".to_owned(),
+            message: format!(
+                "dataset has multiple {role_name} fields; assign that role to one column in the manifest overlay, or use --filter with exact column names instead of this axis shortcut"
+            ),
+            did_you_mean: candidates,
+        });
+        return;
+    }
     if let Err(mut refusal) = find_column_in_refs(&field.column, columns) {
         refusal.message = format!("{role_name} field: {}", refusal.message);
         refusals.push(refusal);
@@ -1531,6 +1556,186 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn ambiguous_axis_shortcuts_never_choose_by_catalog_order() -> Result<(), String> {
+        for confidence in [
+            RoleConfidence::Inferred,
+            RoleConfidence::Confirmed,
+            RoleConfidence::Overlay,
+        ] {
+            for reversed in [false, true] {
+                for shortcut in ["entity", "from", "to"] {
+                    let (mut manifest, mut columns) = multi_axis_fixture();
+                    for field in &mut manifest.fields {
+                        field.role_confidence = confidence;
+                    }
+                    if reversed {
+                        manifest.fields.reverse();
+                        columns.reverse();
+                    }
+                    let mut request = base_dataset_request(Some(100));
+                    request.select = vec!["VALUE".to_owned()];
+                    let (role, candidates) = match shortcut {
+                        "entity" => {
+                            request.entity = Some("42".to_owned());
+                            ("entity_key", vec!["ACCOUNT_ID", "CUSTOMER_ID"])
+                        }
+                        "from" => {
+                            request.from = Some("2026-01-01".to_owned());
+                            ("time_index", vec!["CREATED_AT", "UPDATED_AT"])
+                        }
+                        _ => {
+                            request.to = Some("2026-12-31".to_owned());
+                            ("time_index", vec!["CREATED_AT", "UPDATED_AT"])
+                        }
+                    };
+                    let refusals = plan_dataset_query(
+                        &manifest,
+                        &columns,
+                        &built_in_operator_catalog(),
+                        &request,
+                    )
+                    .err()
+                    .ok_or_else(|| {
+                        format!("{shortcut} silently chose an axis: {confidence:?}, {reversed}")
+                    })?;
+                    let refusal = refusals
+                        .iter()
+                        .find(|refusal| refusal.code == "FSNOW_AXIS_AMBIGUOUS")
+                        .ok_or_else(|| format!("missing axis refusal: {refusals:?}"))?;
+                    assert_eq!(refusal.did_you_mean, candidates);
+                    assert!(refusal.message.contains(role));
+                    assert!(refusal.message.contains("manifest overlay"));
+                    assert!(refusal.message.contains("--filter"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_predicates_remain_available_for_multi_axis_datasets() -> Result<(), String> {
+        let (manifest, columns) = multi_axis_fixture();
+        let mut request = base_dataset_request(Some(100));
+        request.select = vec!["VALUE".to_owned()];
+        request.filter = Some(
+            serde_json::from_str(
+                r#"{"and":[{"column":"CUSTOMER_ID","op":"eq","value":42},{"column":"UPDATED_AT","op":"between","value":["2026-01-01","2026-12-31"]}]}"#,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let plan = plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+            .map_err(|refusals| format!("explicit columns were refused: {refusals:?}"))?;
+        assert_eq!(
+            plan.sql,
+            "SELECT \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" WHERE (\"CUSTOMER_ID\" = ? AND \"UPDATED_AT\" BETWEEN ? AND ?) LIMIT ?"
+        );
+        assert_eq!(plan.pushdown.axis_filters, 0);
+        assert_eq!(plan.pushdown.predicate_filters, 2);
+        assert!(plan.pushdown.all_predicates_pushed_down);
+        assert_eq!(
+            plan.bindings
+                .values()
+                .map(|binding| (binding.binding_type.as_str(), binding.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("FIXED", "42"),
+                ("TEXT", "2026-01-01"),
+                ("TEXT", "2026-12-31"),
+                ("FIXED", "100"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_overlay_resolves_axis_ambiguity_for_planned_sql() -> Result<(), String> {
+        use crate::overlay::{apply_dataset_overlay, overlay_for, parse_overlay};
+
+        let overlay = parse_overlay(
+            r#"
+[[datasets]]
+id = "events_daily"
+
+[[datasets.fields]]
+column = "CUSTOMER_ID"
+role = "entity_key"
+
+[[datasets.fields]]
+column = "UPDATED_AT"
+role = "time_index"
+"#,
+        )
+        .map_err(|error| error.message())?;
+        let (mut manifest, columns) = multi_axis_fixture();
+        let mut request = base_dataset_request(Some(100));
+        request.select = vec!["VALUE".to_owned()];
+        request.entity = Some("42".to_owned());
+        request.from = Some("2026-01-01".to_owned());
+        request.to = Some("2026-12-31".to_owned());
+        assert!(
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request).is_err()
+        );
+
+        let entry = overlay_for(&overlay, &manifest)
+            .ok_or_else(|| "the overlay did not select the dataset".to_owned())?;
+        apply_dataset_overlay(&mut manifest, entry).map_err(|error| error.message())?;
+        let plan = plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+            .map_err(|refusals| format!("resolved axes were refused: {refusals:?}"))?;
+        assert_eq!(
+            plan.sql,
+            "SELECT \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" WHERE \"CUSTOMER_ID\" = ? AND \"UPDATED_AT\" >= ? AND \"UPDATED_AT\" <= ? LIMIT ?"
+        );
+        assert_eq!(plan.pushdown.axis_filters, 3);
+        assert_eq!(
+            plan.bindings
+                .values()
+                .map(|binding| (binding.binding_type.as_str(), binding.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("FIXED", "42"),
+                ("TEXT", "2026-01-01"),
+                ("TEXT", "2026-12-31"),
+                ("FIXED", "100"),
+            ]
+        );
+        Ok(())
+    }
+
+    fn multi_axis_fixture() -> (DatasetManifest, Vec<ColumnCatalogEntry>) {
+        let mut manifest = fixture_manifest("events_daily");
+        manifest.fields = vec![
+            field("ACCOUNT_ID", FieldRole::EntityKey, DtypeClass::String),
+            field("CUSTOMER_ID", FieldRole::EntityKey, DtypeClass::Number),
+            field("CREATED_AT", FieldRole::TimeIndex, DtypeClass::Timestamp),
+            field("UPDATED_AT", FieldRole::TimeIndex, DtypeClass::Timestamp),
+            field("VALUE", FieldRole::Feature, DtypeClass::Number),
+        ];
+        for field in &mut manifest.fields {
+            field.role_confidence = RoleConfidence::Inferred;
+        }
+        let columns = vec![
+            column("events_daily", "ACCOUNT_ID", 1, "TEXT", DtypeClass::String),
+            column("events_daily", "CUSTOMER_ID", 2, "NUMBER", DtypeClass::Number),
+            column(
+                "events_daily",
+                "CREATED_AT",
+                3,
+                "TIMESTAMP_NTZ",
+                DtypeClass::Timestamp,
+            ),
+            column(
+                "events_daily",
+                "UPDATED_AT",
+                4,
+                "TIMESTAMP_NTZ",
+                DtypeClass::Timestamp,
+            ),
+            column("events_daily", "VALUE", 5, "NUMBER", DtypeClass::Number),
+        ];
+        (manifest, columns)
     }
 
     #[test]
