@@ -116,6 +116,32 @@ pub enum OverlayError {
         /// Close column names.
         did_you_mean: Vec<String>,
     },
+    /// An inexact field name matches more than one exact catalog column, or
+    /// the manifest contains duplicate entries for the exact name.
+    AmbiguousColumn {
+        /// The dataset.
+        dataset_id: String,
+        /// The column as written.
+        column: String,
+        /// Exact matching names.
+        did_you_mean: Vec<String>,
+    },
+    /// The same manifest field is assigned more than once in one overlay.
+    DuplicateColumn {
+        /// The dataset.
+        dataset_id: String,
+        /// Exact catalog name.
+        column: String,
+    },
+    /// An overlay would leave multiple fields with a role it explicitly assigns.
+    AmbiguousRole {
+        /// The dataset.
+        dataset_id: String,
+        /// The single-valued role.
+        role: FieldRole,
+        /// Exact columns sharing that role.
+        columns: Vec<String>,
+    },
 }
 
 impl OverlayError {
@@ -140,6 +166,20 @@ impl OverlayError {
             Self::UnknownColumn {
                 dataset_id, column, ..
             } => format!("dataset `{dataset_id}` has no column `{column}`"),
+            Self::AmbiguousColumn {
+                dataset_id, column, ..
+            } => format!(
+                "column `{column}` is ambiguous in dataset `{dataset_id}`; use an exact catalog column name or refresh inconsistent metadata"
+            ),
+            Self::DuplicateColumn { dataset_id, column } => format!(
+                "column `{column}` is assigned more than once in the overlay for dataset `{dataset_id}`"
+            ),
+            Self::AmbiguousRole {
+                dataset_id, role, ..
+            } => format!(
+                "overlay leaves multiple {} fields in dataset `{dataset_id}`; assign the role to exactly one column and demote the others explicitly",
+                role_name(*role)
+            ),
         }
     }
 
@@ -147,9 +187,22 @@ impl OverlayError {
     #[must_use]
     pub fn did_you_mean(&self) -> Vec<String> {
         match self {
-            Self::UnknownColumn { did_you_mean, .. } => did_you_mean.clone(),
+            Self::UnknownColumn { did_you_mean, .. }
+            | Self::AmbiguousColumn { did_you_mean, .. } => did_you_mean.clone(),
+            Self::AmbiguousRole { columns, .. } => columns.clone(),
             _ => Vec::new(),
         }
+    }
+}
+
+fn role_name(role: FieldRole) -> &'static str {
+    match role {
+        FieldRole::EntityKey => "entity_key",
+        FieldRole::TimeIndex => "time_index",
+        FieldRole::KnownAt => "known_at",
+        FieldRole::Feature => "feature",
+        FieldRole::Label => "label",
+        FieldRole::Metadata => "metadata",
     }
 }
 
@@ -258,24 +311,35 @@ fn same_part(wanted: Option<&str>, actual: &str) -> bool {
 ///
 /// # Errors
 /// [`OverlayError::UnknownColumn`] when a field names a column the dataset
-/// does not have; the manifest is left unchanged.
+/// does not have; ambiguous names, duplicate assignments, and conflicting
+/// single-valued roles are refused. Every refusal leaves the manifest unchanged.
 pub fn apply_dataset_overlay(
     manifest: &mut DatasetManifest,
     entry: &DatasetOverlay,
 ) -> Result<(), OverlayError> {
     let mut assignments = Vec::with_capacity(entry.fields.len());
     for field in &entry.fields {
-        let index = manifest
+        let exact = manifest
             .fields
             .iter()
-            .position(|existing| existing.column == field.column)
-            .or_else(|| {
-                manifest
-                    .fields
-                    .iter()
-                    .position(|existing| existing.column.eq_ignore_ascii_case(&field.column))
-            });
-        let Some(index) = index else {
+            .enumerate()
+            .filter(|(_, existing)| existing.column == field.column)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let matches = if exact.is_empty() {
+            manifest
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, existing)| existing.column.eq_ignore_ascii_case(&field.column))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        } else {
+            exact
+        };
+        let index = if let [index] = matches.as_slice() {
+            *index
+        } else if matches.is_empty() {
             let wanted = normalize_identifier(&field.column);
             let mut did_you_mean: Vec<String> = manifest
                 .fields
@@ -286,21 +350,42 @@ pub fn apply_dataset_overlay(
                 })
                 .map(|existing| existing.column.clone())
                 .collect();
+            did_you_mean.sort();
+            did_you_mean.dedup();
             did_you_mean.truncate(3);
             return Err(OverlayError::UnknownColumn {
                 dataset_id: manifest.id.clone(),
                 column: field.column.clone(),
                 did_you_mean,
             });
+        } else {
+            let mut did_you_mean = matches
+                .iter()
+                .map(|index| manifest.fields[*index].column.clone())
+                .collect::<Vec<_>>();
+            did_you_mean.sort();
+            did_you_mean.dedup();
+            return Err(OverlayError::AmbiguousColumn {
+                dataset_id: manifest.id.clone(),
+                column: field.column.clone(),
+                did_you_mean,
+            });
         };
+        if assignments.iter().any(|(existing, _)| *existing == index) {
+            return Err(OverlayError::DuplicateColumn {
+                dataset_id: manifest.id.clone(),
+                column: manifest.fields[index].column.clone(),
+            });
+        }
         assignments.push((index, field));
     }
+    let mut updated = manifest.clone();
     for (index, field) in assignments {
         if matches!(
             field.role,
             FieldRole::EntityKey | FieldRole::TimeIndex | FieldRole::KnownAt
         ) {
-            for (other, existing) in manifest.fields.iter_mut().enumerate() {
+            for (other, existing) in updated.fields.iter_mut().enumerate() {
                 if other != index
                     && existing.role == field.role
                     && existing.role_confidence == RoleConfidence::Inferred
@@ -310,7 +395,7 @@ pub fn apply_dataset_overlay(
                 }
             }
         }
-        if let Some(target) = manifest.fields.get_mut(index) {
+        if let Some(target) = updated.fields.get_mut(index) {
             target.role = field.role;
             target.required = field.required.unwrap_or(matches!(
                 field.role,
@@ -319,18 +404,43 @@ pub fn apply_dataset_overlay(
             target.role_confidence = RoleConfidence::Overlay;
         }
     }
+    for role in [
+        FieldRole::EntityKey,
+        FieldRole::TimeIndex,
+        FieldRole::KnownAt,
+    ] {
+        if !entry.fields.iter().any(|field| field.role == role) {
+            continue;
+        }
+        let mut columns = updated
+            .fields
+            .iter()
+            .filter(|field| field.role == role)
+            .map(|field| field.column.clone())
+            .collect::<Vec<_>>();
+        if columns.len() > 1 {
+            columns.sort();
+            columns.dedup();
+            return Err(OverlayError::AmbiguousRole {
+                dataset_id: manifest.id.clone(),
+                role,
+                columns,
+            });
+        }
+    }
     if let Some(rights_class) = entry.rights_class {
-        manifest.rights_class = rights_class;
+        updated.rights_class = rights_class;
     }
     if let Some(limit) = entry.default_limit {
-        manifest.default_limit = limit;
+        updated.default_limit = limit;
     }
     if let Some(ceiling) = entry.max_rows_without_export {
-        manifest.max_rows_without_export = ceiling;
+        updated.max_rows_without_export = ceiling;
     }
     if let Some(description) = &entry.description {
-        manifest.description = Some(description.clone());
+        updated.description = Some(description.clone());
     }
+    *manifest = updated;
     Ok(())
 }
 
@@ -454,6 +564,170 @@ role = "known_at"
         );
         assert_eq!(error.did_you_mean(), vec!["ACCOUNT_REF".to_owned()]);
         assert_eq!(manifest, before);
+    }
+
+    #[test]
+    fn exact_overlay_columns_win_and_ambiguous_shorthand_changes_nothing() {
+        let mut base = manifest();
+        let mut mixed_case = base.fields[2].clone();
+        mixed_case.column = "Account_Ref".to_owned();
+        base.fields.push(mixed_case);
+        for reversed in [false, true] {
+            let mut base = base.clone();
+            if reversed {
+                base.fields.reverse();
+            }
+            for exact in ["ACCOUNT_REF", "Account_Ref"] {
+                let mut manifest = base.clone();
+                let entry = DatasetOverlay {
+                    fields: vec![FieldOverlay {
+                        column: exact.to_owned(),
+                        role: FieldRole::EntityKey,
+                        required: None,
+                    }],
+                    ..DatasetOverlay::default()
+                };
+                apply_dataset_overlay(&mut manifest, &entry).expect("exact name applies");
+                assert_eq!(
+                    manifest
+                        .field_by_role(FieldRole::EntityKey)
+                        .map(|field| field.column.as_str()),
+                    Some(exact)
+                );
+            }
+            let mut manifest = base.clone();
+            let entry = DatasetOverlay {
+                rights_class: Some(RightsClass::Public),
+                default_limit: Some(5),
+                fields: vec![
+                    FieldOverlay {
+                        column: "VALID_FROM".to_owned(),
+                        role: FieldRole::KnownAt,
+                        required: None,
+                    },
+                    FieldOverlay {
+                        column: "account_ref".to_owned(),
+                        role: FieldRole::EntityKey,
+                        required: None,
+                    },
+                ],
+                ..DatasetOverlay::default()
+            };
+            let error = apply_dataset_overlay(&mut manifest, &entry)
+                .expect_err("case-insensitive lookup must not select the first match");
+            assert!(matches!(error, OverlayError::AmbiguousColumn { .. }));
+            assert_eq!(error.did_you_mean(), vec!["ACCOUNT_REF", "Account_Ref"]);
+            assert_eq!(
+                manifest, base,
+                "no earlier assignment or policy change applies"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_column_assignments_and_duplicate_metadata_are_refused_atomically() {
+        let mut manifest = manifest();
+        let before = manifest.clone();
+        let entry = DatasetOverlay {
+            fields: vec![
+                FieldOverlay {
+                    column: "ACCOUNT_REF".to_owned(),
+                    role: FieldRole::EntityKey,
+                    required: None,
+                },
+                FieldOverlay {
+                    column: "account_ref".to_owned(),
+                    role: FieldRole::Feature,
+                    required: None,
+                },
+            ],
+            ..DatasetOverlay::default()
+        };
+        let error = apply_dataset_overlay(&mut manifest, &entry).expect_err("duplicate target");
+        assert!(matches!(error, OverlayError::DuplicateColumn { .. }));
+        assert_eq!(manifest, before);
+
+        manifest.fields.push(manifest.fields[2].clone());
+        let before = manifest.clone();
+        let mut single = entry;
+        single.fields.truncate(1);
+        let error = apply_dataset_overlay(&mut manifest, &single)
+            .expect_err("duplicate exact catalog entries cannot choose a target");
+        assert!(matches!(error, OverlayError::AmbiguousColumn { .. }));
+        assert_eq!(manifest, before);
+    }
+
+    #[test]
+    fn conflicting_explicit_axis_roles_are_refused_without_partial_changes() {
+        for role in [
+            FieldRole::EntityKey,
+            FieldRole::TimeIndex,
+            FieldRole::KnownAt,
+        ] {
+            let mut manifest = manifest();
+            let before = manifest.clone();
+            let entry = DatasetOverlay {
+                description: Some("must not apply".to_owned()),
+                fields: vec![
+                    FieldOverlay {
+                        column: "ACCOUNT_REF".to_owned(),
+                        role,
+                        required: None,
+                    },
+                    FieldOverlay {
+                        column: "VALID_FROM".to_owned(),
+                        role,
+                        required: None,
+                    },
+                ],
+                ..DatasetOverlay::default()
+            };
+            let error = apply_dataset_overlay(&mut manifest, &entry)
+                .expect_err("two explicit fields cannot share an axis");
+            assert!(
+                matches!(error, OverlayError::AmbiguousRole { role: found, .. } if found == role)
+            );
+            assert_eq!(error.did_you_mean(), vec!["ACCOUNT_REF", "VALID_FROM"]);
+            assert_eq!(manifest, before);
+        }
+    }
+
+    #[test]
+    fn replacing_a_confirmed_axis_requires_an_explicit_demotion() {
+        let mut manifest = manifest();
+        manifest.fields[1].role_confidence = RoleConfidence::Confirmed;
+        let before = manifest.clone();
+        let mut entry = DatasetOverlay {
+            fields: vec![FieldOverlay {
+                column: "ACCOUNT_REF".to_owned(),
+                role: FieldRole::EntityKey,
+                required: None,
+            }],
+            ..DatasetOverlay::default()
+        };
+        let error = apply_dataset_overlay(&mut manifest, &entry)
+            .expect_err("a confirmed axis is not silently overridden");
+        assert!(matches!(error, OverlayError::AmbiguousRole { .. }));
+        assert_eq!(manifest, before);
+        entry.fields.push(FieldOverlay {
+            column: "ENTITY_ID".to_owned(),
+            role: FieldRole::Feature,
+            required: Some(false),
+        });
+        for reversed in [false, true] {
+            let mut manifest = before.clone();
+            let mut entry = entry.clone();
+            if reversed {
+                entry.fields.reverse();
+            }
+            apply_dataset_overlay(&mut manifest, &entry).expect("explicit role replacement");
+            assert_eq!(
+                manifest
+                    .field_by_role(FieldRole::EntityKey)
+                    .map(|field| field.column.as_str()),
+                Some("ACCOUNT_REF")
+            );
+        }
     }
 
     #[test]

@@ -164,6 +164,14 @@ Field roles are drawn from a fixed enum:
 `role_confidence` is one of `confirmed`, `inferred`, or `overlay`. Inference
 never bypasses rights, cost, or dtype validation.
 
+An axis filter must resolve to exactly one field with that role. If discovery
+infers multiple `entity_key` fields (such as `ACCOUNT_ID` and `CUSTOMER_ID`) or
+multiple `time_index` fields (such as `CREATED_AT` and `UPDATED_AT`), `--entity`
+or `--from`/`--to` is refused with `FSNOW_AXIS_AMBIGUOUS` and the exact candidate
+columns. Field order never chooses the axis. Confirm one field with an overlay,
+or use `--filter` with an exact column name. Queries that do not use an ambiguous
+axis remain available.
+
 ## Overlay
 
 The hand-edited overlay (`FRANKEN_SNOWFLAKE_MANIFEST`, or
@@ -180,6 +188,14 @@ lacks is a usage error with suggestions; an unknown rights label is the most
 restrictive class; credential-like keys (`password`, `token`, `secret`,
 `*_key`, ...) are refused before the file is read further. `dataset
 validate-manifest` reports each entry and the datasets it matches.
+
+Field assignments prefer an exact column name. A case-insensitive shorthand
+must identify exactly one field; quoted columns such as `ACCOUNT_REF` and
+`Account_Ref` require their exact names. Duplicate assignments, duplicate exact
+metadata entries, and overlays leaving multiple explicit fields with the same
+single-valued role are errors. Replacing a confirmed or previously overlaid axis
+requires explicitly assigning its old field another role. A refused overlay
+changes neither field roles nor limits or rights policy.
 
 ## Relations
 
