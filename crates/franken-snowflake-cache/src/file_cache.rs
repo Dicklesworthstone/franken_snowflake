@@ -4,7 +4,7 @@
 //! A write appends exactly one JSON line; a read folds the log through the
 //! same [`InMemoryCache`] semantics used by the no-account tests (first-write-
 //! wins on append tables, upsert on profiles/manifests/plans, newest-first
-//! orderings). Because nothing in this backend can rewrite or delete a line, the
+//! orderings). Compaction and retention may rewrite the other tables, but the
 //! audit log is append-only by construction, not by lint.
 //!
 //! This is the default local store for the CLI on every platform. The
@@ -13,15 +13,17 @@
 //! [`CacheBackend`] contract and the record types, so callers do not care which
 //! one is underneath.
 //!
-//! Concurrency note: each append is a single `write_all` of one line on a file
-//! opened in append mode. That is sufficient for one agent per machine; if
-//! several CLI processes race on the same data dir, lines may interleave only
-//! at line granularity, and a malformed line is skipped on load (reported through
-//! [`FileCache::skipped_lines`]) rather than poisoning the whole store.
+//! Each operation holds an OS file lock across cache refresh, reads, appends,
+//! compaction, and retention. A never-replaced lock file also records a monotonic
+//! generation as its length: one byte is appended and synced before each
+//! mutation. Other handles invalidate stale tables when that length changes;
+//! a handle retains its own cache after successful writes. The lock file must
+//! not be deleted or replaced while any process uses the store. All concurrent
+//! writers must use this protocol; older binaries and direct file edits do not.
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -36,6 +38,9 @@ use crate::{
 
 /// Log-line format version. Bump only with a migration path.
 const LINE_VERSION: u32 = 1;
+
+/// Stable lock identity and append-only generation. Never compact or rename it.
+const STORE_LOCK_FILE: &str = "store.lock";
 
 /// Automatic lazy compaction triggers when an upsert table accumulates at least
 /// this many superseded lines and its on-disk line count is at least `2x` canonical entries.
@@ -121,6 +126,20 @@ pub struct FileCache {
     skipped_lines: Cell<u64>,
     loaded_tables: Cell<u16>,
     table_line_counts: [Cell<u64>; 10],
+    generation: Cell<Option<u64>>,
+}
+
+struct MutationGuard<'a> {
+    cache: &'a FileCache,
+    succeeded: bool,
+}
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.cache.invalidate();
+        }
+    }
 }
 
 impl FileCache {
@@ -136,7 +155,92 @@ impl FileCache {
             skipped_lines: Cell::new(0),
             loaded_tables: Cell::new(0),
             table_line_counts: std::array::from_fn(|_| Cell::new(0)),
+            generation: Cell::new(None),
         })
+    }
+
+    fn invalidate(&self) {
+        self.generation.set(None);
+        self.loaded_tables.set(0);
+        self.skipped_lines.set(0);
+        for count in &self.table_line_counts {
+            count.set(0);
+        }
+        self.inner.profiles.borrow_mut().clear();
+        self.inner.catalog_snapshots.borrow_mut().clear();
+        self.inner.dataset_manifests.borrow_mut().clear();
+        self.inner.query_plans.borrow_mut().clear();
+        self.inner.query_receipts.borrow_mut().clear();
+        self.inner.partition_metadata.borrow_mut().clear();
+        self.inner.exports.borrow_mut().clear();
+        self.inner.cost_history.borrow_mut().clear();
+        self.inner.replay_bundles.borrow_mut().clear();
+        self.inner.audit_events.borrow_mut().clear();
+    }
+
+    /// A fresh descriptor per operation avoids recursive/duplicated-handle
+    /// locking. Dropping it releases the OS lock, including on unwinding.
+    fn lock_and_refresh(&self) -> CacheResult<File> {
+        let path = self.dir.join(STORE_LOCK_FILE);
+        // read + append is required for File::lock on Windows. See
+        // https://doc.rust-lang.org/std/fs/struct.File.html#method.lock
+        // (consulted 2026-11-29).
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| io_error("open store lock", &path, &error))?;
+        lock.lock()
+            .map_err(|error| io_error("lock store", &path, &error))?;
+        let generation = lock
+            .metadata()
+            .map_err(|error| io_error("read store generation", &path, &error))?
+            .len();
+        if self.generation.get() != Some(generation) {
+            self.invalidate();
+            self.generation.set(Some(generation));
+        }
+        Ok(lock)
+    }
+
+    fn with_read<T>(&self, read: impl FnOnce() -> CacheResult<T>) -> CacheResult<T> {
+        let _lock = self.lock_and_refresh()?;
+        read()
+    }
+
+    fn with_mutation<T>(&self, mutate: impl FnOnce() -> CacheResult<T>) -> CacheResult<T> {
+        let mut lock = self.lock_and_refresh()?;
+        // Declared after the file so invalidation also happens under the lock
+        // on any error or unwind, before the OS releases the descriptor.
+        let mut cache_guard = MutationGuard {
+            cache: self,
+            succeeded: false,
+        };
+        let path = self.dir.join(STORE_LOCK_FILE);
+        let result = (|| {
+            let next = self
+                .generation
+                .get()
+                .and_then(|generation| generation.checked_add(1))
+                .ok_or_else(|| CacheError::InvalidRow {
+                    field: STORE_LOCK_FILE,
+                    message: "store generation exhausted".to_owned(),
+                })?;
+            // Publish invalidation before touching data. A failed or interrupted
+            // mutation must also invalidate other handles, including when the
+            // table append or compaction only partly reached the filesystem.
+            lock.write_all(&[0])
+                .map_err(|error| io_error("advance store generation", &path, &error))?;
+            lock.sync_all()
+                .map_err(|error| io_error("sync store generation", &path, &error))?;
+            self.generation.set(Some(next));
+            mutate()
+        })();
+        // Repository methods validate/update memory before appending. Never
+        // let a failed append, rewrite, or retention leave phantom records.
+        cache_guard.succeeded = result.is_ok();
+        result
     }
 
     /// The data directory backing this store.
@@ -156,7 +260,7 @@ impl FileCache {
     /// complete store status.
     #[must_use]
     pub fn skipped_lines(&self) -> u64 {
-        let _ = self.ensure_all_loaded();
+        let _ = self.with_read(|| self.ensure_all_loaded());
         self.skipped_lines.get()
     }
 
@@ -171,33 +275,42 @@ impl FileCache {
     /// # Errors
     /// An unreadable table log.
     pub fn replay_into(&self, target: &dyn CacheBackend) -> CacheResult<u64> {
-        let before = self.skipped_lines.get();
-        let replayed = self.replay_logs(target);
-        let not_replayed = self.skipped_lines.get().saturating_sub(before);
-        self.skipped_lines.set(before);
-        replayed.map(|()| not_replayed)
+        // Snapshot every log under one lock, then release it before invoking
+        // target. It may be another FileCache for this same directory.
+        let logs = self.with_read(|| {
+            Table::ALL
+                .into_iter()
+                .map(|table| self.read_table(table).map(|content| (table, content)))
+                .collect::<CacheResult<Vec<_>>>()
+        })?;
+        Ok(logs
+            .into_iter()
+            .map(|(table, content)| Self::apply_table(table, &content, target).1)
+            .sum())
     }
 
     /// Atomically compact upsert tables (`profiles.jsonl`, `dataset_manifests.jsonl`,
     /// `query_plans.jsonl`) by writing canonical deduplicated lines to a temporary
     /// file and renaming over the table log. Never touches `query_audit_log.jsonl`.
     pub fn compact_upsert_tables(&self) -> CacheResult<CompactionReport> {
-        self.ensure_table_loaded(Table::Profiles)?;
-        self.ensure_table_loaded(Table::DatasetManifests)?;
-        self.ensure_table_loaded(Table::QueryPlans)?;
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::Profiles)?;
+            self.ensure_table_loaded(Table::DatasetManifests)?;
+            self.ensure_table_loaded(Table::QueryPlans)?;
 
-        let mut report = CompactionReport::default();
+            let mut report = CompactionReport::default();
 
-        let profiles = self.inner.profiles()?;
-        self.compact_single_table(Table::Profiles, &profiles, &mut report)?;
+            let profiles = self.inner.profiles()?;
+            self.compact_single_table(Table::Profiles, &profiles, &mut report)?;
 
-        let manifests = self.inner.all_dataset_manifests();
-        self.compact_single_table(Table::DatasetManifests, &manifests, &mut report)?;
+            let manifests = self.inner.all_dataset_manifests();
+            self.compact_single_table(Table::DatasetManifests, &manifests, &mut report)?;
 
-        let plans = self.inner.all_query_plans();
-        self.compact_single_table(Table::QueryPlans, &plans, &mut report)?;
+            let plans = self.inner.all_query_plans();
+            self.compact_single_table(Table::QueryPlans, &plans, &mut report)?;
 
-        Ok(report)
+            Ok(report)
+        })
     }
 
     fn compact_single_table<T: Serialize>(
@@ -276,111 +389,79 @@ impl FileCache {
     }
 
     fn ensure_table_loaded(&self, table: Table) -> CacheResult<()> {
-        let mask = self.loaded_tables.get();
         let bit = table.bit();
-        if (mask & bit) != 0 {
+        if (self.loaded_tables.get() & bit) != 0 {
             return Ok(());
         }
-        let target = &self.inner;
-        let lines = match table {
-            Table::Profiles => {
-                self.load_table(table, |record: ProfileRecord| target.upsert_profile(record))?
-            }
-            Table::CatalogSnapshots => self
-                .load_table(table, |record: CatalogSnapshotRecord| {
-                    target.insert_catalog_snapshot(record)
-                })?,
-            Table::DatasetManifests => self
-                .load_table(table, |record: DatasetManifestRecord| {
-                    target.upsert_dataset_manifest(record)
-                })?,
-            Table::QueryPlans => self.load_table(table, |record: QueryPlanRecord| {
-                target.upsert_query_plan(record)
-            })?,
-            Table::QueryReceipts => self.load_table(table, |record: QueryReceiptRecord| {
-                target.append_query_receipt(record)
-            })?,
-            Table::PartitionMetadata => self
-                .load_table(table, |record: PartitionMetadataRecord| {
-                    target.append_partition_metadata(record)
-                })?,
-            Table::Exports => {
-                self.load_table(table, |record: ExportRecord| target.append_export(record))?
-            }
-            Table::CostHistory => self.load_table(table, |record: CostHistoryRecord| {
-                target.append_cost_history(record)
-            })?,
-            Table::ReplayBundles => self
-                .load_table(table, |record: OfflineReplayBundleRecord| {
-                    target.append_replay_bundle(record)
-                })?,
-            Table::AuditLog => self.load_table(table, |record: AuditEventRecord| {
-                target.append_audit_event(record)
-            })?,
-        };
+        let content = self.read_table(table)?;
+        let (lines, skipped) = Self::apply_table(table, &content, &self.inner);
+        self.skipped_lines.set(self.skipped_lines.get() + skipped);
         self.table_line_counts[table.index()].set(lines);
         self.loaded_tables.set(self.loaded_tables.get() | bit);
         Ok(())
     }
 
-    fn replay_logs(&self, target: &dyn CacheBackend) -> CacheResult<()> {
-        self.load_table(Table::Profiles, |record: ProfileRecord| {
-            target.upsert_profile(record)
-        })?;
-        self.load_table(Table::CatalogSnapshots, |record: CatalogSnapshotRecord| {
-            target.insert_catalog_snapshot(record)
-        })?;
-        self.load_table(Table::DatasetManifests, |record: DatasetManifestRecord| {
-            target.upsert_dataset_manifest(record)
-        })?;
-        self.load_table(Table::QueryPlans, |record: QueryPlanRecord| {
-            target.upsert_query_plan(record)
-        })?;
-        self.load_table(Table::QueryReceipts, |record: QueryReceiptRecord| {
-            target.append_query_receipt(record)
-        })?;
-        self.load_table(
-            Table::PartitionMetadata,
-            |record: PartitionMetadataRecord| target.append_partition_metadata(record),
-        )?;
-        self.load_table(Table::Exports, |record: ExportRecord| {
-            target.append_export(record)
-        })?;
-        self.load_table(Table::CostHistory, |record: CostHistoryRecord| {
-            target.append_cost_history(record)
-        })?;
-        self.load_table(Table::ReplayBundles, |record: OfflineReplayBundleRecord| {
-            target.append_replay_bundle(record)
-        })?;
-        self.load_table(Table::AuditLog, |record: AuditEventRecord| {
-            target.append_audit_event(record)
-        })?;
-        Ok(())
+    fn apply_table(table: Table, content: &str, target: &dyn CacheBackend) -> (u64, u64) {
+        match table {
+            Table::Profiles => Self::fold_lines(content, |record: ProfileRecord| {
+                target.upsert_profile(record)
+            }),
+            Table::CatalogSnapshots => Self::fold_lines(content, |record: CatalogSnapshotRecord| {
+                target.insert_catalog_snapshot(record)
+            }),
+            Table::DatasetManifests => Self::fold_lines(content, |record: DatasetManifestRecord| {
+                target.upsert_dataset_manifest(record)
+            }),
+            Table::QueryPlans => Self::fold_lines(content, |record: QueryPlanRecord| {
+                target.upsert_query_plan(record)
+            }),
+            Table::QueryReceipts => Self::fold_lines(content, |record: QueryReceiptRecord| {
+                target.append_query_receipt(record)
+            }),
+            Table::PartitionMetadata => Self::fold_lines(content, |record: PartitionMetadataRecord| {
+                target.append_partition_metadata(record)
+            }),
+            Table::Exports => Self::fold_lines(content, |record: ExportRecord| {
+                target.append_export(record)
+            }),
+            Table::CostHistory => Self::fold_lines(content, |record: CostHistoryRecord| {
+                target.append_cost_history(record)
+            }),
+            Table::ReplayBundles => Self::fold_lines(content, |record: OfflineReplayBundleRecord| {
+                target.append_replay_bundle(record)
+            }),
+            Table::AuditLog => Self::fold_lines(content, |record: AuditEventRecord| {
+                target.append_audit_event(record)
+            }),
+        }
     }
 
-    fn load_table<T: DeserializeOwned>(
-        &self,
-        table: Table,
-        mut apply: impl FnMut(T) -> CacheResult<()>,
-    ) -> CacheResult<u64> {
+    fn read_table(&self, table: Table) -> CacheResult<String> {
         let path = self.dir.join(table.file_name());
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
             Err(error) => return Err(io_error("open table log", &path, &error)),
         };
         let mut content = String::new();
         BufReader::new(file)
             .read_to_string(&mut content)
             .map_err(|error| io_error("read table log", &path, &error))?;
-        // A concurrent writer may be mid-append: the final unterminated fragment
-        // is in flight, not corruption, so it is ignored without counting as a
-        // skipped line. Only newline-terminated records are complete.
+        Ok(content)
+    }
+
+    fn fold_lines<T: DeserializeOwned>(
+        content: &str,
+        mut apply: impl FnMut(T) -> CacheResult<()>,
+    ) -> (u64, u64) {
+        // Ignore an unterminated tail left by an interrupted append. A later
+        // append isolates that tail with a newline before its own record.
         let complete = match content.rfind('\n') {
             Some(last_newline) => &content[..=last_newline],
             None => "",
         };
         let mut valid_lines = 0_u64;
+        let mut skipped_lines = 0_u64;
         for line in complete.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -388,15 +469,15 @@ impl FileCache {
             match serde_json::from_str::<Line<T>>(line) {
                 Ok(parsed) if parsed.v == LINE_VERSION => {
                     if apply(parsed.r).is_err() {
-                        self.skipped_lines.set(self.skipped_lines.get() + 1);
+                        skipped_lines += 1;
                     } else {
                         valid_lines += 1;
                     }
                 }
-                _ => self.skipped_lines.set(self.skipped_lines.get() + 1),
+                _ => skipped_lines += 1,
             }
         }
-        Ok(valid_lines)
+        (valid_lines, skipped_lines)
     }
 
     fn append_line<T: Serialize>(&self, table: Table, record: &T) -> CacheResult<()> {
@@ -412,13 +493,45 @@ impl FileCache {
         encoded.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(|error| io_error("open table log for append", &path, &error))?;
+        let mut incomplete_tail = false;
+        if file
+            .metadata()
+            .map_err(|error| io_error("read table log size", &path, &error))?
+            .len()
+            > 0
+        {
+            file.seek(SeekFrom::End(-1))
+                .map_err(|error| io_error("seek table log tail", &path, &error))?;
+            let mut last = [0];
+            file.read_exact(&mut last)
+                .map_err(|error| io_error("read table log tail", &path, &error))?;
+            if last != [b'\n'] {
+                incomplete_tail = true;
+                // Preserve an interrupted record as evidence, but never join
+                // the next acknowledged record to its malformed tail.
+                file.write_all(b"\n")
+                    .map_err(|error| io_error("terminate incomplete log line", &path, &error))?;
+            }
+        }
         file.write_all(encoded.as_bytes())
             .map_err(|error| io_error("append table log", &path, &error))?;
+        if table == Table::AuditLog {
+            // An authorized write relies on this record before its remote SQL
+            // submission. Surface delayed write errors before reporting success.
+            file.sync_all()
+                .map_err(|error| io_error("sync audit log", &path, &error))?;
+        }
         let idx = table.index();
         self.table_line_counts[idx].set(self.table_line_counts[idx].get().saturating_add(1));
+        if incomplete_tail {
+            // The preceding tail may itself become a valid record after its
+            // terminating newline. Reload it rather than keeping an old fold.
+            self.invalidate();
+        }
         Ok(())
     }
 }
@@ -443,63 +556,75 @@ impl CacheBackend for FileCache {
     }
 
     fn apply_retention(&self, policy: &RetentionPolicy) -> CacheResult<u64> {
-        if policy.max_receipts_per_profile.is_some() {
-            self.ensure_table_loaded(Table::QueryReceipts)?;
-            self.ensure_table_loaded(Table::PartitionMetadata)?;
-        }
-        if policy.max_snapshots_per_scope.is_some() {
-            self.ensure_table_loaded(Table::CatalogSnapshots)?;
-        }
-        let evicted = self.inner.apply_retention_in_memory(policy);
-        if evicted > 0 {
+        self.with_mutation(|| {
             if policy.max_receipts_per_profile.is_some() {
-                let receipts = self.inner.all_query_receipts();
-                self.rewrite_table_atomic(Table::QueryReceipts, &receipts)?;
-                self.table_line_counts[Table::QueryReceipts.index()]
-                    .set(u64::try_from(receipts.len()).unwrap_or(u64::MAX));
-                let partitions = self.inner.all_partition_metadata();
-                self.rewrite_table_atomic(Table::PartitionMetadata, &partitions)?;
-                self.table_line_counts[Table::PartitionMetadata.index()]
-                    .set(u64::try_from(partitions.len()).unwrap_or(u64::MAX));
+                self.ensure_table_loaded(Table::QueryReceipts)?;
+                self.ensure_table_loaded(Table::PartitionMetadata)?;
             }
             if policy.max_snapshots_per_scope.is_some() {
-                let snapshots = self.inner.all_catalog_snapshots();
-                self.rewrite_table_atomic(Table::CatalogSnapshots, &snapshots)?;
-                self.table_line_counts[Table::CatalogSnapshots.index()]
-                    .set(u64::try_from(snapshots.len()).unwrap_or(u64::MAX));
+                self.ensure_table_loaded(Table::CatalogSnapshots)?;
             }
-        }
-        Ok(evicted)
+            let evicted = self.inner.apply_retention_in_memory(policy);
+            if evicted > 0 {
+                if policy.max_receipts_per_profile.is_some() {
+                    let receipts = self.inner.all_query_receipts();
+                    self.rewrite_table_atomic(Table::QueryReceipts, &receipts)?;
+                    self.table_line_counts[Table::QueryReceipts.index()]
+                        .set(u64::try_from(receipts.len()).unwrap_or(u64::MAX));
+                    let partitions = self.inner.all_partition_metadata();
+                    self.rewrite_table_atomic(Table::PartitionMetadata, &partitions)?;
+                    self.table_line_counts[Table::PartitionMetadata.index()]
+                        .set(u64::try_from(partitions.len()).unwrap_or(u64::MAX));
+                }
+                if policy.max_snapshots_per_scope.is_some() {
+                    let snapshots = self.inner.all_catalog_snapshots();
+                    self.rewrite_table_atomic(Table::CatalogSnapshots, &snapshots)?;
+                    self.table_line_counts[Table::CatalogSnapshots.index()]
+                        .set(u64::try_from(snapshots.len()).unwrap_or(u64::MAX));
+                }
+            }
+            Ok(evicted)
+        })
     }
 
     fn upsert_profile(&self, record: ProfileRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::Profiles)?;
-        self.inner.upsert_profile(record.clone())?;
-        self.append_line(Table::Profiles, &record)?;
-        self.maybe_lazy_compact_upsert(Table::Profiles, |inner| {
-            inner.profiles().unwrap_or_default()
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::Profiles)?;
+            self.inner.upsert_profile(record.clone())?;
+            self.append_line(Table::Profiles, &record)?;
+            self.maybe_lazy_compact_upsert(Table::Profiles, |inner| {
+                inner.profiles().unwrap_or_default()
+            })
         })
     }
 
     fn profile(&self, profile_id: &str) -> CacheResult<Option<ProfileRecord>> {
-        self.ensure_table_loaded(Table::Profiles)?;
-        self.inner.profile(profile_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::Profiles)?;
+            self.inner.profile(profile_id)
+        })
     }
 
     fn profiles(&self) -> CacheResult<Vec<ProfileRecord>> {
-        self.ensure_table_loaded(Table::Profiles)?;
-        self.inner.profiles()
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::Profiles)?;
+            self.inner.profiles()
+        })
     }
 
     fn insert_catalog_snapshot(&self, record: CatalogSnapshotRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::CatalogSnapshots)?;
-        self.inner.insert_catalog_snapshot(record.clone())?;
-        self.append_line(Table::CatalogSnapshots, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::CatalogSnapshots)?;
+            self.inner.insert_catalog_snapshot(record.clone())?;
+            self.append_line(Table::CatalogSnapshots, &record)
+        })
     }
 
     fn catalog_snapshot(&self, snapshot_id: &str) -> CacheResult<Option<CatalogSnapshotRecord>> {
-        self.ensure_table_loaded(Table::CatalogSnapshots)?;
-        self.inner.catalog_snapshot(snapshot_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::CatalogSnapshots)?;
+            self.inner.catalog_snapshot(snapshot_id)
+        })
     }
 
     fn latest_catalog_snapshot(
@@ -508,9 +633,11 @@ impl CacheBackend for FileCache {
         database_name: Option<&str>,
         schema_name: Option<&str>,
     ) -> CacheResult<Option<CatalogSnapshotRecord>> {
-        self.ensure_table_loaded(Table::CatalogSnapshots)?;
-        self.inner
-            .latest_catalog_snapshot(profile_id, database_name, schema_name)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::CatalogSnapshots)?;
+            self.inner
+                .latest_catalog_snapshot(profile_id, database_name, schema_name)
+        })
     }
 
     fn catalog_snapshots(
@@ -519,57 +646,75 @@ impl CacheBackend for FileCache {
         database_name: Option<&str>,
         schema_name: Option<&str>,
     ) -> CacheResult<Vec<CatalogSnapshotRecord>> {
-        self.ensure_table_loaded(Table::CatalogSnapshots)?;
-        self.inner
-            .catalog_snapshots(profile_id, database_name, schema_name)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::CatalogSnapshots)?;
+            self.inner
+                .catalog_snapshots(profile_id, database_name, schema_name)
+        })
     }
 
     fn upsert_dataset_manifest(&self, record: DatasetManifestRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::DatasetManifests)?;
-        self.inner.upsert_dataset_manifest(record.clone())?;
-        self.append_line(Table::DatasetManifests, &record)?;
-        self.maybe_lazy_compact_upsert(
-            Table::DatasetManifests,
-            InMemoryCache::all_dataset_manifests,
-        )
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::DatasetManifests)?;
+            self.inner.upsert_dataset_manifest(record.clone())?;
+            self.append_line(Table::DatasetManifests, &record)?;
+            self.maybe_lazy_compact_upsert(
+                Table::DatasetManifests,
+                InMemoryCache::all_dataset_manifests,
+            )
+        })
     }
 
     fn dataset_manifest(&self, dataset_id: &str) -> CacheResult<Option<DatasetManifestRecord>> {
-        self.ensure_table_loaded(Table::DatasetManifests)?;
-        self.inner.dataset_manifest(dataset_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::DatasetManifests)?;
+            self.inner.dataset_manifest(dataset_id)
+        })
     }
 
     fn dataset_ids(&self) -> CacheResult<Vec<String>> {
-        self.ensure_table_loaded(Table::DatasetManifests)?;
-        self.inner.dataset_ids()
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::DatasetManifests)?;
+            self.inner.dataset_ids()
+        })
     }
 
     fn upsert_query_plan(&self, record: QueryPlanRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::QueryPlans)?;
-        self.inner.upsert_query_plan(record.clone())?;
-        self.append_line(Table::QueryPlans, &record)?;
-        self.maybe_lazy_compact_upsert(Table::QueryPlans, InMemoryCache::all_query_plans)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::QueryPlans)?;
+            self.inner.upsert_query_plan(record.clone())?;
+            self.append_line(Table::QueryPlans, &record)?;
+            self.maybe_lazy_compact_upsert(Table::QueryPlans, InMemoryCache::all_query_plans)
+        })
     }
 
     fn query_plan(&self, plan_id: &str) -> CacheResult<Option<QueryPlanRecord>> {
-        self.ensure_table_loaded(Table::QueryPlans)?;
-        self.inner.query_plan(plan_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::QueryPlans)?;
+            self.inner.query_plan(plan_id)
+        })
     }
 
     fn append_query_receipt(&self, record: QueryReceiptRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::QueryReceipts)?;
-        self.inner.append_query_receipt(record.clone())?;
-        self.append_line(Table::QueryReceipts, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::QueryReceipts)?;
+            self.inner.append_query_receipt(record.clone())?;
+            self.append_line(Table::QueryReceipts, &record)
+        })
     }
 
     fn query_receipt(&self, receipt_id: &str) -> CacheResult<Option<QueryReceiptRecord>> {
-        self.ensure_table_loaded(Table::QueryReceipts)?;
-        self.inner.query_receipt(receipt_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::QueryReceipts)?;
+            self.inner.query_receipt(receipt_id)
+        })
     }
 
     fn latest_successful_receipt(&self, plan_id: &str) -> CacheResult<Option<QueryReceiptRecord>> {
-        self.ensure_table_loaded(Table::QueryReceipts)?;
-        self.inner.latest_successful_receipt(plan_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::QueryReceipts)?;
+            self.inner.latest_successful_receipt(plan_id)
+        })
     }
 
     fn receipt_by_snowflake_query_id(
@@ -577,67 +722,89 @@ impl CacheBackend for FileCache {
         profile_id: &str,
         snowflake_query_id: &str,
     ) -> CacheResult<Option<QueryReceiptRecord>> {
-        self.ensure_table_loaded(Table::QueryReceipts)?;
-        self.inner
-            .receipt_by_snowflake_query_id(profile_id, snowflake_query_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::QueryReceipts)?;
+            self.inner
+                .receipt_by_snowflake_query_id(profile_id, snowflake_query_id)
+        })
     }
 
     fn append_partition_metadata(&self, record: PartitionMetadataRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::PartitionMetadata)?;
-        self.inner.append_partition_metadata(record.clone())?;
-        self.append_line(Table::PartitionMetadata, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::PartitionMetadata)?;
+            self.inner.append_partition_metadata(record.clone())?;
+            self.append_line(Table::PartitionMetadata, &record)
+        })
     }
 
     fn partitions_for_receipt(
         &self,
         receipt_id: &str,
     ) -> CacheResult<Vec<PartitionMetadataRecord>> {
-        self.ensure_table_loaded(Table::PartitionMetadata)?;
-        self.inner.partitions_for_receipt(receipt_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::PartitionMetadata)?;
+            self.inner.partitions_for_receipt(receipt_id)
+        })
     }
 
     fn append_export(&self, record: ExportRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::Exports)?;
-        self.inner.append_export(record.clone())?;
-        self.append_line(Table::Exports, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::Exports)?;
+            self.inner.append_export(record.clone())?;
+            self.append_line(Table::Exports, &record)
+        })
     }
 
     fn exports_for_receipt(&self, receipt_id: &str) -> CacheResult<Vec<ExportRecord>> {
-        self.ensure_table_loaded(Table::Exports)?;
-        self.inner.exports_for_receipt(receipt_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::Exports)?;
+            self.inner.exports_for_receipt(receipt_id)
+        })
     }
 
     fn export(&self, export_id: &str) -> CacheResult<Option<ExportRecord>> {
-        self.ensure_table_loaded(Table::Exports)?;
-        self.inner.export(export_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::Exports)?;
+            self.inner.export(export_id)
+        })
     }
 
     fn append_cost_history(&self, record: CostHistoryRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::CostHistory)?;
-        self.inner.append_cost_history(record.clone())?;
-        self.append_line(Table::CostHistory, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::CostHistory)?;
+            self.inner.append_cost_history(record.clone())?;
+            self.append_line(Table::CostHistory, &record)
+        })
     }
 
     fn cost_history_for_profile(&self, profile_id: &str) -> CacheResult<Vec<CostHistoryRecord>> {
-        self.ensure_table_loaded(Table::CostHistory)?;
-        self.inner.cost_history_for_profile(profile_id)
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::CostHistory)?;
+            self.inner.cost_history_for_profile(profile_id)
+        })
     }
 
     fn append_replay_bundle(&self, record: OfflineReplayBundleRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::ReplayBundles)?;
-        self.inner.append_replay_bundle(record.clone())?;
-        self.append_line(Table::ReplayBundles, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::ReplayBundles)?;
+            self.inner.append_replay_bundle(record.clone())?;
+            self.append_line(Table::ReplayBundles, &record)
+        })
     }
 
     fn append_audit_event(&self, record: AuditEventRecord) -> CacheResult<()> {
-        self.ensure_table_loaded(Table::AuditLog)?;
-        self.inner.append_audit_event(record.clone())?;
-        self.append_line(Table::AuditLog, &record)
+        self.with_mutation(|| {
+            self.ensure_table_loaded(Table::AuditLog)?;
+            self.inner.append_audit_event(record.clone())?;
+            self.append_line(Table::AuditLog, &record)
+        })
     }
 
     fn audit_events(&self) -> CacheResult<Vec<AuditEventRecord>> {
-        self.ensure_table_loaded(Table::AuditLog)?;
-        self.inner.audit_events()
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::AuditLog)?;
+            self.inner.audit_events()
+        })
     }
 }
 
@@ -692,6 +859,46 @@ mod tests {
             event_kind: "statement_executed".to_owned(),
             event_json: "{}".to_owned(),
             created_at_ms,
+        }
+    }
+
+    fn plan(id: &str, version: u64) -> QueryPlanRecord {
+        QueryPlanRecord {
+            plan_id: id.to_owned(),
+            profile_id: "demo".to_owned(),
+            dataset_id: None,
+            mode: "raw_sql".to_owned(),
+            normalized_sql_hash: format!("hash-{version}"),
+            normalized_sql_redacted: format!("select {version}"),
+            bindings_shape_json: "{}".to_owned(),
+            safety_class: "read".to_owned(),
+            estimated_row_limit: Some(10),
+            requires_export: false,
+            created_at_ms: version,
+        }
+    }
+
+    fn snapshot(id: &str, captured_at_ms: u64) -> CatalogSnapshotRecord {
+        CatalogSnapshotRecord {
+            snapshot_id: id.to_owned(),
+            profile_id: "demo".to_owned(),
+            source_kind: "information_schema".to_owned(),
+            database_name: Some("DB".to_owned()),
+            schema_name: Some("PUBLIC".to_owned()),
+            captured_at_ms,
+            payload: payload(&format!("{{\"snapshot\":\"{id}\"}}")),
+        }
+    }
+
+    fn partition(receipt_id: &str) -> PartitionMetadataRecord {
+        PartitionMetadataRecord {
+            receipt_id: receipt_id.to_owned(),
+            partition_index: 0,
+            row_count: 3,
+            compressed_bytes: None,
+            uncompressed_bytes: None,
+            payload_hash: None,
+            content_encoding: None,
         }
     }
 
@@ -1070,6 +1277,240 @@ mod tests {
         let snap_ids: Vec<_> = snaps.into_iter().map(|s| s.snapshot_id).collect();
         assert_eq!(snap_ids, vec!["s5", "s4"]);
         assert_eq!(reopened.audit_events()?.len(), 1);
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_compaction_preserves_other_handles_writes() -> CacheResult<()> {
+        let dir = temp_dir("multi-handle-compact");
+        let first = FileCache::open(&dir)?;
+        let second = FileCache::open(&dir)?;
+        first.upsert_query_plan(plan("a", 0))?;
+        first.upsert_query_plan(plan("a", 1))?;
+        second.upsert_query_plan(plan("b", 0))?;
+
+        // first loaded its table before b existed. Manual compaction must
+        // refresh before replacing the log, not discard the other handle's row.
+        assert_eq!(first.compact()?.tables_rewritten, 1);
+        assert_eq!(first.query_plan("b")?, Some(plan("b", 0)));
+        second.upsert_query_plan(plan("a", 2))?;
+        assert_eq!(first.query_plan("a")?, Some(plan("a", 2)));
+
+        for version in 3..80 {
+            if version == 30 {
+                second.upsert_query_plan(plan("c", 1))?;
+            }
+            first.upsert_query_plan(plan("a", version))?;
+        }
+        let lines = fs::read_to_string(dir.join("query_plans.jsonl"))
+            .map_err(|error| io_error("read compacted plans", &dir, &error))?
+            .lines()
+            .count();
+        assert!(lines < 30, "lazy compaction must have run, got {lines} lines");
+        let reopened = FileCache::open(&dir)?;
+        for cache in [&first, &second, &reopened] {
+            assert_eq!(cache.query_plan("a")?, Some(plan("a", 79)));
+            assert_eq!(cache.query_plan("b")?, Some(plan("b", 0)));
+            assert_eq!(cache.query_plan("c")?, Some(plan("c", 1)));
+        }
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_retention_refreshes_and_invalidates_other_handles() -> CacheResult<()> {
+        let dir = temp_dir("multi-handle-retention");
+        let first = FileCache::open(&dir)?;
+        let second = FileCache::open(&dir)?;
+        for (id, time) in [("old", 1), ("middle", 2)] {
+            first.append_query_receipt(receipt(id, "plan-a", "ok", time))?;
+            first.append_partition_metadata(partition(id))?;
+            first.insert_catalog_snapshot(snapshot(id, time))?;
+        }
+        first.append_audit_event(audit("first", 1))?;
+        second.append_query_receipt(receipt("new", "plan-a", "ok", 3))?;
+        second.append_partition_metadata(partition("new"))?;
+        second.insert_catalog_snapshot(snapshot("new", 3))?;
+        second.append_audit_event(audit("second", 2))?;
+        let audit_path = dir.join("query_audit_log.jsonl");
+        let audit_before = fs::read(&audit_path)
+            .map_err(|error| io_error("read audit log", &audit_path, &error))?;
+        assert_eq!(
+            first.apply_retention(&RetentionPolicy {
+                max_receipts_per_profile: Some(1),
+                max_snapshots_per_scope: Some(1),
+            })?,
+            4
+        );
+        let reopened = FileCache::open(&dir)?;
+        for cache in [&first, &second, &reopened] {
+            assert!(cache.query_receipt("old")?.is_none());
+            assert!(cache.query_receipt("middle")?.is_none());
+            assert_eq!(
+                cache.query_receipt("new")?,
+                Some(receipt("new", "plan-a", "ok", 3))
+            );
+            assert!(cache.partitions_for_receipt("old")?.is_empty());
+            assert_eq!(cache.partitions_for_receipt("new")?, vec![partition("new")]);
+            assert_eq!(
+                cache.catalog_snapshots("demo", None, None)?,
+                vec![snapshot("new", 3)]
+            );
+            assert_eq!(
+                cache.audit_events()?,
+                vec![audit("first", 1), audit("second", 2)]
+            );
+        }
+        assert_eq!(
+            fs::read(&audit_path)
+                .map_err(|error| io_error("read audit log", &audit_path, &error))?,
+            audit_before
+        );
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_failed_mutations_reload_actual_persisted_state() -> CacheResult<()> {
+        let dir = temp_dir("failed-mutation");
+        let cache = FileCache::open(&dir)?;
+        cache.upsert_query_plan(plan("saved", 1))?;
+        let path = dir.join("query_plans.jsonl");
+        let backup = dir.join("query_plans.backup");
+        fs::rename(&path, &backup)
+            .map_err(|error| io_error("park plans", &path, &error))?;
+        fs::create_dir(&path)
+            .map_err(|error| io_error("block plans append", &path, &error))?;
+        assert!(cache.upsert_query_plan(plan("unsaved", 2)).is_err());
+        fs::rename(&path, dir.join("blocked-plans"))
+            .map_err(|error| io_error("park blocked plans", &path, &error))?;
+        fs::rename(&backup, &path)
+            .map_err(|error| io_error("restore plans", &path, &error))?;
+        assert_eq!(cache.query_plan("saved")?, Some(plan("saved", 1)));
+        assert!(
+            cache.query_plan("unsaved")?.is_none(),
+            "failed append must not publish an in-memory row"
+        );
+
+        cache.append_query_receipt(receipt("old", "plan-a", "ok", 1))?;
+        cache.append_query_receipt(receipt("new", "plan-a", "ok", 2))?;
+        let blocked_temp = dir.join("query_receipts.jsonl.tmp");
+        fs::create_dir(&blocked_temp)
+            .map_err(|error| io_error("block retention rewrite", &blocked_temp, &error))?;
+        assert!(
+            cache
+                .apply_retention(&RetentionPolicy {
+                    max_receipts_per_profile: Some(1),
+                    max_snapshots_per_scope: None,
+                })
+                .is_err()
+        );
+        assert!(
+            cache.query_receipt("old")?.is_some(),
+            "failed retention must restore the on-disk view"
+        );
+        assert!(cache.query_receipt("new")?.is_some());
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_isolates_an_interrupted_append_before_the_next_record() -> CacheResult<()> {
+        let dir = temp_dir("append-tail");
+        let cache = FileCache::open(&dir)?;
+        let path = dir.join("query_audit_log.jsonl");
+        fs::write(&path, b"{\"v\":1,\"r\":")
+            .map_err(|error| io_error("plant interrupted append", &path, &error))?;
+        cache.append_audit_event(audit("complete", 1))?;
+        assert_eq!(cache.audit_events()?, vec![audit("complete", 1)]);
+        let reopened = FileCache::open(&dir)?;
+        assert_eq!(reopened.audit_events()?, vec![audit("complete", 1)]);
+        assert_eq!(reopened.skipped_lines(), 1);
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_replay_releases_its_lock_before_calling_another_handle() -> CacheResult<()> {
+        let dir = temp_dir("same-store-replay");
+        let source = FileCache::open(&dir)?;
+        source.upsert_query_plan(plan("a", 1))?;
+        source.append_audit_event(audit("event", 1))?;
+        let replay_dir = dir.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let replay = std::thread::spawn(move || {
+            let result = (|| {
+                let from = FileCache::open(&replay_dir)?;
+                let to = FileCache::open(&replay_dir)?;
+                from.replay_into(&to)
+            })();
+            let _ = done_tx.send(result);
+        });
+        let skipped = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|error| CacheError::Io {
+                message: format!("replay deadlocked or failed to report: {error}"),
+            })??;
+        replay.join().map_err(|_| CacheError::Io {
+            message: "replay thread panicked".to_owned(),
+        })?;
+        assert_eq!(skipped, 0);
+        assert_eq!(source.query_plan("a")?, Some(plan("a", 1)));
+        assert_eq!(source.audit_events()?, vec![audit("event", 1)]);
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_serializes_large_concurrent_appends() -> CacheResult<()> {
+        const WRITERS: u64 = 4;
+        const RECORDS: u64 = 6;
+        let dir = temp_dir("concurrent-appends");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS as usize));
+        let mut writers = Vec::new();
+        for writer in 0..WRITERS {
+            let dir = dir.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            writers.push(std::thread::spawn(move || -> CacheResult<()> {
+                barrier.wait();
+                let cache = FileCache::open(&dir)?;
+                for row in 0..RECORDS {
+                    let mut event =
+                        audit(&format!("writer-{writer}-{row}"), writer * RECORDS + row);
+                    // Larger than normal I/O buffers: write_all may need
+                    // several writes, all of which must hold the same lock.
+                    event.event_json = format!("{{\"text\":\"{}\"}}", "x".repeat(65_536));
+                    cache.append_audit_event(event)?;
+                }
+                Ok(())
+            }));
+        }
+        for writer in writers {
+            writer.join().map_err(|_| CacheError::Io {
+                message: "cache writer panicked".to_owned(),
+            })??;
+        }
+        let reopened = FileCache::open(&dir)?;
+        let events = reopened.audit_events()?;
+        assert_eq!(events.len() as u64, WRITERS * RECORDS);
+        for writer in 0..WRITERS {
+            for row in 0..RECORDS {
+                let expected = format!("writer-{writer}-{row}");
+                let found = events
+                    .iter()
+                    .find(|event| event.event_id == expected)
+                    .ok_or_else(|| CacheError::NotFound {
+                        entity: "audit_event",
+                        id: expected,
+                    })?;
+                assert_eq!(
+                    found.event_json,
+                    format!("{{\"text\":\"{}\"}}", "x".repeat(65_536))
+                );
+            }
+        }
+        assert_eq!(reopened.skipped_lines(), 0);
         fs::remove_dir_all(&dir).ok();
         Ok(())
     }
