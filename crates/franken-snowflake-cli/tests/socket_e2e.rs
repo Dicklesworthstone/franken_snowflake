@@ -1096,6 +1096,18 @@ fn sigint_mid_submit_cancels_a_read_without_waiting_for_the_answer() {
 /// run on its own runtime, learn the handle, and cancel it.
 #[test]
 fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
+    assert_abandoned_read_submit_cleanup(false);
+}
+
+/// An exchange deadline can return normally after the POST reached Snowflake.
+/// That still leaves an unknown running statement; cleanup must survive the
+/// caller's timeout outcome and runtime shutdown just as it survives drop.
+#[test]
+fn timed_out_read_submit_recovers_and_cancels_after_its_runtime_stops() {
+    assert_abandoned_read_submit_cleanup(true);
+}
+
+fn assert_abandoned_read_submit_cleanup(await_timeout: bool) {
     use franken_snowflake_http::{
         AuthorizationDescriptor, SnowflakeAuthTokenType, SnowflakeEndpoint, SnowflakeHttpClient,
         TlsRootPolicy, TransportConfig,
@@ -1134,6 +1146,9 @@ fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
         .expect("loopback endpoint");
         let mut config = TransportConfig::new(endpoint);
         config.tls_roots = TlsRootPolicy::ExplicitPemBundle(h.ca_bundle.clone());
+        if await_timeout {
+            config.attempt_timeout = Some(Duration::from_secs(2));
+        }
         let client = SnowflakeHttpClient::for_runtime(config).expect("trusted TLS client");
         let auth = AuthorizationDescriptor::bearer(
             SnowflakeAuthTokenType::ProgrammaticAccessToken,
@@ -1171,7 +1186,19 @@ fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
             !cx.is_cancel_requested(),
             "this is Future::drop, not Cx cancellation"
         );
-        drop(submitted);
+        if await_timeout {
+            let (outcome, _) = submitted.await;
+            assert!(
+                matches!(
+                    outcome,
+                    asupersync::Outcome::Cancelled(reason)
+                        if reason.kind == asupersync::CancelKind::Deadline
+                ),
+                "the original exchange must report its deadline"
+            );
+        } else {
+            drop(submitted);
+        }
     });
     drop(runtime);
     server.wait_for("the recovered statement's cancel", |seen| {
@@ -1188,6 +1215,13 @@ fn dropped_read_submit_recovers_and_cancels_after_its_runtime_stops() {
     assert_eq!(submits[0].query("requestId"), Some(REQUEST_ID));
     assert_eq!(submits[1].query("requestId"), Some(REQUEST_ID));
     assert_eq!(submits[0].body, submits[1].body);
+    assert_eq!(
+        seen.iter()
+            .filter(|request| request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel"))
+            .count(),
+        1,
+        "the unresolved submission is recovered and cancelled once: {seen:?}"
+    );
 }
 
 /// Ctrl-C on Windows (reality-check bead E1, w0i.14): the binary runs in a
@@ -2339,7 +2373,8 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
     let captured_audit = Arc::clone(&audit_at_submit);
     let server = MockServer::start(&cert, move |request, _| {
         if request.is_submit() {
-            *captured_audit.lock().expect("audit capture") = fs::read_to_string(&ledger_path).ok();
+            *captured_audit.lock().expect("audit capture") =
+                fs::read_to_string(&ledger_path).ok();
             return inserted_one(HANDLE);
         }
         not_found()

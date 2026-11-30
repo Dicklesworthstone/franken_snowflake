@@ -93,11 +93,12 @@ pub trait StatementTransport {
     fn cancel_on_drop(&self, auth: AuthorizationDescriptor, statement_handle: StatementHandle) {
         let _ = (auth, statement_handle);
     }
-    /// Recover an unanswered read submission whose driver future was dropped.
+    /// Recover a read submission abandoned without a definitive server answer,
+    /// including a dropped driver future or an ambiguous transport failure.
     /// The request keeps the original body and requestId and uses
     /// `retry=true&async=true`; only a side-effect-free read with that retry
     /// contract may enter this path. Implementations must bound the entire
-    /// recovery and cancellation and must not depend on the dropping runtime.
+    /// recovery and cancellation and must not depend on the caller's runtime.
     /// The default sends nothing.
     fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
         let _ = request;
@@ -943,7 +944,8 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     let answer_early = !params.asynchronous && recoverable_read;
     // A cancellation mask protects cooperative cancellation, not Future::drop.
     // Hold a separate cleanup obligation before waiting for the POST response:
-    // a disconnect can destroy this whole future before a handle is available.
+    // a disconnect can destroy this whole future before a handle is available,
+    // and a failed exchange cannot prove that Snowflake did not accept it.
     // Snowflake's resubmit contract (consulted 2026-11-29):
     // https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests#resubmitting-a-request-to-execute-sql-statements
     let mut pending = PendingSubmitGuard {
@@ -999,9 +1001,6 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         } else {
             exchange.await
         };
-        // This exchange has an answer. Normal/cooperative handling now owns it;
-        // a later retry re-arms with its fresh credential before its await.
-        pending.armed = false;
         match answer {
             SnowflakeOutcome::Ok(response) if response.status == StatusClass::Unauthorized => {
                 // This response did not issue a handle. Retrying with the same
@@ -1018,7 +1017,22 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
                     }
                 }
             }
-            SnowflakeOutcome::Ok(response) => break response,
+            SnowflakeOutcome::Ok(response) => {
+                // These statuses establish that execution ended even if the
+                // result/failure body cannot be decoded. All other outcomes
+                // leave acceptance unresolved until a running handle is parsed.
+                // In particular, a timeout or connection reset after sending
+                // the POST must not discard the pending cleanup obligation.
+                if matches!(
+                    response.status,
+                    StatusClass::Completed
+                        | StatusClass::StatementTimeout
+                        | StatusClass::QueryFailure
+                ) {
+                    pending.armed = false;
+                }
+                break response;
+            }
             SnowflakeOutcome::Err(error) => {
                 return failed_submit_outcome(cx, learn_handle, SnowflakeOutcome::err(error));
             }
@@ -1043,7 +1057,12 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         response_class(submit_response.status),
         &submit_response.body,
     ) {
-        Ok(progress) => SnowflakeOutcome::ok((progress, submit_response.body.len())),
+        Ok(progress) => {
+            // The lifecycle now knows the handle (or a terminal outcome), so
+            // its normal guard takes over without a duplicate recovery submit.
+            pending.armed = false;
+            SnowflakeOutcome::ok((progress, submit_response.body.len()))
+        }
         Err(error) => failed_submit_outcome(
             cx,
             learn_handle,
@@ -1052,7 +1071,9 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     }
 }
 
-/// Cleanup for the interval before a submitted read has a known handle.
+/// Cleanup until a submitted read has a known handle or terminal server status.
+/// Transport errors, deadlines and malformed running answers leave the
+/// obligation armed: none establishes that the statement stopped running.
 /// Arming occurs only after the pre-submit checkpoint; dropping an unpolled or
 /// already-cancelled driver must not start a new statement.
 struct PendingSubmitGuard<'t, T: StatementTransport> {
@@ -1974,6 +1995,7 @@ mod tests {
     enum Scripted {
         Ok(StatusClass, Vec<u8>),
         Err,
+        Cancelled(CancelReason),
         Panicked(&'static str),
     }
 
@@ -2003,7 +2025,7 @@ mod tests {
         yield_once: Cell<bool>,
         /// Every statement whose driver future was dropped mid-flight.
         dropped_cancels: RefCell<Vec<StatementHandle>>,
-        /// Recovery requests scheduled when an unanswered submit is dropped.
+        /// Recovery requests scheduled when a submit is abandoned without a handle.
         dropped_submits: RefCell<Vec<SubmitHttpRequest>>,
         /// Leave the submit unanswered for one turn, without cancelling its Cx.
         yield_submit_once: Cell<bool>,
@@ -2105,6 +2127,7 @@ mod tests {
                     TransportOutcome::ok(SubmitHttpResponse { status, body })
                 }
                 Scripted::Err => TransportOutcome::err(Self::transport_error()),
+                Scripted::Cancelled(reason) => TransportOutcome::cancelled(reason),
                 Scripted::Panicked(message) => {
                     TransportOutcome::panicked(PanicPayload::new(message))
                 }
@@ -2128,6 +2151,7 @@ mod tests {
                     TransportOutcome::ok(PollHttpResponse { status, body })
                 }
                 Scripted::Err => TransportOutcome::err(Self::transport_error()),
+                Scripted::Cancelled(reason) => TransportOutcome::cancelled(reason),
                 Scripted::Panicked(message) => {
                     TransportOutcome::panicked(PanicPayload::new(message))
                 }
@@ -2167,6 +2191,7 @@ mod tests {
                     body,
                 }),
                 Some(Scripted::Err) | None => TransportOutcome::err(Self::transport_error()),
+                Some(Scripted::Cancelled(reason)) => TransportOutcome::cancelled(reason),
                 Some(Scripted::Panicked(message)) => {
                     TransportOutcome::panicked(PanicPayload::new(message))
                 }
@@ -2206,6 +2231,7 @@ mod tests {
                     body: body.clone(),
                 }),
                 Scripted::Err => TransportOutcome::err(Self::transport_error()),
+                Scripted::Cancelled(reason) => TransportOutcome::cancelled(reason.clone()),
                 Scripted::Panicked(message) => {
                     TransportOutcome::panicked(PanicPayload::new(*message))
                 }
@@ -4639,11 +4665,13 @@ mod tests {
 
     #[test]
     fn failed_handle_recovery_preserves_the_callers_cancel_outcome() {
-        for scripted in [
-            Scripted::Err,
-            Scripted::Panicked("recovery failed"),
-            Scripted::Ok(StatusClass::Unauthorized, Vec::new()),
-            Scripted::Ok(StatusClass::Completed, b"{}".to_vec()),
+        for (scripted, still_pending) in [
+            (Scripted::Err, true),
+            (Scripted::Cancelled(CancelReason::deadline()), true),
+            (Scripted::Panicked("recovery failed"), true),
+            (Scripted::Ok(StatusClass::Unauthorized, Vec::new()), true),
+            (Scripted::Ok(StatusClass::Running, b"{}".to_vec()), true),
+            (Scripted::Ok(StatusClass::Completed, b"{}".to_vec()), false),
         ] {
             asupersync::test_utils::run_test(move || async move {
                 let transport = FakeTransport::new(scripted);
@@ -4671,22 +4699,100 @@ mod tests {
                 assert!(transport.cancels_after_local.borrow().is_empty());
                 assert!(transport.orphan_cancels.borrow().is_empty());
                 assert!(transport.dropped_cancels.borrow().is_empty());
-                assert!(transport.dropped_submits.borrow().is_empty());
+                assert_eq!(
+                    transport.dropped_submits.borrow().len(),
+                    usize::from(still_pending),
+                    "only a terminal answer resolves the pending submission"
+                );
                 assert!(transport.polled.borrow().is_empty());
             });
         }
     }
 
     #[test]
-    fn an_uncancelled_submit_preserves_its_failure_outcome() {
-        for (scripted, panicked) in [
-            (Scripted::Err, false),
-            (Scripted::Panicked("submit failed"), true),
-            (Scripted::Ok(StatusClass::Unauthorized, Vec::new()), false),
-            (Scripted::Ok(StatusClass::Completed, b"{}".to_vec()), false),
+    fn an_ambiguous_submit_failure_recovers_once_and_preserves_the_failure() {
+        for asynchronous in [false, true] {
+            for scripted in [
+                Scripted::Err,
+                Scripted::Cancelled(CancelReason::deadline()),
+                Scripted::Panicked("submit failed"),
+                Scripted::Ok(StatusClass::Unauthorized, Vec::new()),
+                Scripted::Ok(StatusClass::Running, b"{}".to_vec()),
+                Scripted::Ok(StatusClass::ServerErrorRetryable, Vec::new()),
+            ] {
+                asupersync::test_utils::run_test(move || async move {
+                    let transport = FakeTransport::new(scripted.clone());
+                    let params = SubmitQueryParams {
+                        asynchronous,
+                        nullable: Some(true),
+                        ..idempotent_params()
+                    };
+                    let mut request = SubmitStatementRequest::new("select ?");
+                    request.timeout = Some(60);
+                    request.bindings = Some(BTreeMap::from([(
+                        "1".to_owned(),
+                        crate::request::Binding::new("TEXT", "the original value"),
+                    )]));
+                    let body = serde_json::to_vec(&request).expect("serialize original request");
+                    let (outcome, _) = run_statement_with_stats(
+                        &Cx::for_testing(),
+                        &transport,
+                        fake_auth(),
+                        request,
+                        params.clone(),
+                        PollPlan::default(),
+                    )
+                    .await;
+                    match scripted {
+                        Scripted::Panicked(message) => assert!(
+                            matches!(&outcome, SnowflakeOutcome::Panicked(payload) if payload.message() == message),
+                            "{outcome:?}"
+                        ),
+                        Scripted::Cancelled(expected) => assert!(
+                            matches!(&outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == expected.kind),
+                            "{outcome:?}"
+                        ),
+                        Scripted::Err => assert!(
+                            matches!(&outcome, SnowflakeOutcome::Err(error)
+                                if error.code == FakeTransport::transport_error().code
+                                    && error.message == FakeTransport::transport_error().message),
+                            "{outcome:?}"
+                        ),
+                        Scripted::Ok(_, _) => assert!(
+                            matches!(&outcome, SnowflakeOutcome::Err(_)),
+                            "{outcome:?}"
+                        ),
+                    }
+                    assert_eq!(transport.submit_queries.borrow().len(), 1);
+                    let pending = transport.dropped_submits.borrow();
+                    assert_eq!(pending.len(), 1, "recover the unresolved submission once");
+                    assert_eq!(pending[0].body, body);
+                    assert_eq!(pending[0].auth, fake_auth());
+                    assert!(pending[0].retry_resubmit);
+                    assert_eq!(
+                        pending[0].route,
+                        submit_route(&SubmitQueryParams {
+                            asynchronous: true,
+                            ..params
+                        })
+                    );
+                    assert!(transport.cancels_after_local.borrow().is_empty());
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_submit_answer_never_schedules_recovery_even_if_its_body_is_invalid() {
+        for status in [
+            StatusClass::Completed,
+            StatusClass::StatementTimeout,
+            StatusClass::QueryFailure,
         ] {
             asupersync::test_utils::run_test(move || async move {
-                let transport = FakeTransport::new(scripted);
+                let transport = FakeTransport::new(Scripted::Ok(status, b"{}".to_vec()));
                 let (outcome, _) = run_statement_with_stats(
                     &Cx::for_testing(),
                     &transport,
@@ -4696,19 +4802,89 @@ mod tests {
                     PollPlan::default(),
                 )
                 .await;
-                assert!(
-                    if panicked {
-                        matches!(outcome, SnowflakeOutcome::Panicked(_))
-                    } else {
-                        matches!(outcome, SnowflakeOutcome::Err(_))
-                    },
-                    "{outcome:?}"
-                );
+                assert!(matches!(outcome, SnowflakeOutcome::Err(_)), "{outcome:?}");
                 assert_eq!(transport.submit_queries.borrow().len(), 1);
-                assert!(transport.cancels_after_local.borrow().is_empty());
-                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
             });
         }
+    }
+
+    #[test]
+    fn failed_write_and_non_idempotent_submits_never_schedule_recovery() {
+        for (sql, params) in [
+            ("insert into t values (1)", idempotent_params()),
+            ("select 1; delete from t", idempotent_params()),
+            ("select 1", SubmitQueryParams::default()),
+            (
+                "select 1",
+                SubmitQueryParams {
+                    retry: false,
+                    ..idempotent_params()
+                },
+            ),
+            (
+                "select 1",
+                SubmitQueryParams {
+                    request_id: Some(String::new()),
+                    ..idempotent_params()
+                },
+            ),
+        ] {
+            for scripted in [
+                Scripted::Err,
+                Scripted::Cancelled(CancelReason::deadline()),
+                Scripted::Panicked("submit failed"),
+                Scripted::Ok(StatusClass::Running, b"{}".to_vec()),
+            ] {
+                let params = params.clone();
+                asupersync::test_utils::run_test(move || async move {
+                    let transport = FakeTransport::new(scripted);
+                    let (outcome, _) = run_statement_with_stats(
+                        &Cx::for_testing(),
+                        &transport,
+                        fake_auth(),
+                        SubmitStatementRequest::new(sql),
+                        params,
+                        PollPlan::default(),
+                    )
+                    .await;
+                    assert!(!matches!(outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                    assert_eq!(transport.submit_queries.borrow().len(), 1);
+                    assert!(transport.dropped_submits.borrow().is_empty(), "{sql}");
+                    assert!(transport.dropped_cancels.borrow().is_empty(), "{sql}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn failed_submit_recovery_keeps_the_latest_authorization() {
+        asupersync::test_utils::run_test(|| async {
+            let transport = FakeTransport::new(Scripted::Err);
+            *transport.submit_first.borrow_mut() = Some(unauthorized());
+            let mut auth = FakeAuth::resigning();
+            let (outcome, _) = run_statement_with_auth(
+                &Cx::for_testing(),
+                &transport,
+                &mut auth,
+                SubmitStatementRequest::new("select 1"),
+                idempotent_params(),
+                PollPlan::default(),
+            )
+            .await;
+            assert!(
+                matches!(&outcome, SnowflakeOutcome::Err(error)
+                    if error.code == FakeTransport::transport_error().code
+                        && error.message == FakeTransport::transport_error().message),
+                "{outcome:?}"
+            );
+            assert_eq!(auth.resigns, 1);
+            assert_eq!(*transport.auth_seen.borrow(), ["cred_gen0", "cred_gen1"]);
+            let pending = transport.dropped_submits.borrow();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].auth.redacted_fingerprint(), "cred_gen1");
+        });
     }
 
     #[test]
