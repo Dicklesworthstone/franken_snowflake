@@ -380,6 +380,9 @@ pub struct StatementMachine {
     poll_plan: PollPlan,
     polls_done: u32,
     phase: Phase,
+    /// A statement keeps the same identity throughout its status and result
+    /// responses. Never switch poll/partition targets based on another body.
+    expected_handle: Option<StatementHandle>,
     /// Rows handed out by [`StatementMachine::drain_rows`] (streaming); they
     /// still count toward the row cap and the final `numRows` check.
     drained_rows: usize,
@@ -393,8 +396,24 @@ impl StatementMachine {
             poll_plan,
             polls_done: 0,
             phase: Phase::Pending,
+            expected_handle: None,
             drained_rows: 0,
         }
+    }
+
+    /// Resume a statement whose handle was obtained earlier (for example, a
+    /// multi-statement child's handle). Its first response must identify that
+    /// exact statement rather than establish a different identity.
+    ///
+    /// # Errors
+    /// [`LifecycleErrorCode::UnexpectedStatus`] if `handle` is empty.
+    pub fn from_handle(
+        poll_plan: PollPlan,
+        handle: StatementHandle,
+    ) -> Result<Self, LifecycleError> {
+        let mut machine = Self::new(poll_plan);
+        machine.observe_handle(&handle)?;
+        Ok(machine)
     }
 
     /// Streaming (reality-check bead E5): take the rows assembled so far, in
@@ -504,6 +523,7 @@ impl StatementMachine {
         match class {
             ResponseClass::Completed => {
                 let result_set = parse_result_set(body)?;
+                self.observe_handle(&result_set.statement_handle)?;
                 let inline_raw =
                     franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body)
                         .map(<[u8]>::to_vec)
@@ -512,10 +532,17 @@ impl StatementMachine {
             }
             ResponseClass::Running => {
                 let status = parse_query_status(body)?;
+                self.observe_handle(&status.statement_handle)?;
                 Ok(Progress::PollAgain(status.statement_handle))
             }
-            ResponseClass::StatementTimeout => self.enter_terminal_timeout(parse_failure(body)?),
-            ResponseClass::StatementFailed => self.enter_terminal_failure(parse_failure(body)?),
+            ResponseClass::StatementTimeout => {
+                let failure = self.checked_failure(body)?;
+                self.enter_terminal_timeout(failure)
+            }
+            ResponseClass::StatementFailed => {
+                let failure = self.checked_failure(body)?;
+                self.enter_terminal_failure(failure)
+            }
             ResponseClass::RateLimited | ResponseClass::Other(_) => Err(LifecycleError::new(
                 LifecycleErrorCode::UnexpectedStatus,
                 "submit returned a non-terminal, non-running status",
@@ -538,14 +565,21 @@ impl StatementMachine {
         match class {
             ResponseClass::Completed => {
                 let result_set = parse_result_set(body)?;
+                self.observe_handle(&result_set.statement_handle)?;
                 let inline_raw =
                     franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body)
                         .map(<[u8]>::to_vec)
                         .unwrap_or_default();
                 self.enter_terminal_result(result_set, inline_raw)
             }
-            ResponseClass::StatementTimeout => self.enter_terminal_timeout(parse_failure(body)?),
-            ResponseClass::StatementFailed => self.enter_terminal_failure(parse_failure(body)?),
+            ResponseClass::StatementTimeout => {
+                let failure = self.checked_failure(body)?;
+                self.enter_terminal_timeout(failure)
+            }
+            ResponseClass::StatementFailed => {
+                let failure = self.checked_failure(body)?;
+                self.enter_terminal_failure(failure)
+            }
             // Still running, or a transient 429 the transport will have backed off
             // on: keep polling unless the quota is spent.
             ResponseClass::Running | ResponseClass::RateLimited => {
@@ -559,6 +593,7 @@ impl StatementMachine {
                     ));
                 }
                 let status = parse_query_status(body)?;
+                self.observe_handle(&status.statement_handle)?;
                 Ok(Progress::PollAgain(status.statement_handle))
             }
             ResponseClass::Other(_) => Err(LifecycleError::new(
@@ -672,6 +707,45 @@ impl StatementMachine {
             ));
         }
         Ok(())
+    }
+
+    /// The response identity must match the handle requested in every later
+    /// GET. A mismatched result is not evidence that the original query ended;
+    /// the driver must retain/cancel its original handle and expose no rows.
+    /// Snowflake's status/results contract, consulted 2026-11-30:
+    /// <https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses>
+    /// <https://docs.snowflake.com/en/developer-guide/sql-api/reference>
+    fn observe_handle(&mut self, handle: &StatementHandle) -> Result<(), LifecycleError> {
+        let message = if handle.as_str().is_empty() {
+            Some("SQL API response contains an empty statementHandle")
+        } else if self
+            .expected_handle
+            .as_ref()
+            .is_some_and(|expected| expected != handle)
+        {
+            Some("SQL API response statementHandle does not match the requested statement")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            self.phase = Phase::Done;
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::UnexpectedStatus,
+                message,
+            ));
+        }
+        if self.expected_handle.is_none() {
+            self.expected_handle = Some(handle.clone());
+        }
+        Ok(())
+    }
+
+    fn checked_failure(&mut self, body: &[u8]) -> Result<QueryFailureStatus, LifecycleError> {
+        let failure = parse_failure(body)?;
+        if let Some(handle) = &failure.statement_handle {
+            self.observe_handle(handle)?;
+        }
+        Ok(failure)
     }
 
     fn enter_terminal_timeout(
@@ -1024,6 +1098,116 @@ mod tests {
         match machine.on_poll(ResponseClass::Completed, completed) {
             Ok(Progress::Complete(_)) => Ok(()),
             other => Err(format!("expected Complete, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn poll_responses_cannot_change_the_statement_identity() {
+        let running = br#"{"code":"333334","statementHandle":"original"}"#;
+        let other_running = br#"{"code":"333334","statementHandle":"other"}"#;
+        let other_single = br#"{"resultSetMetaData":{"numRows":1,"format":"jsonv2",
+            "rowType":[{"name":"A","type":"TEXT","nullable":false}]},
+            "data":[["private-other-row"]],"code":"090001","statementHandle":"other"}"#;
+        let other_partitioned = br#"{"resultSetMetaData":{"numRows":2,"format":"jsonv2",
+            "rowType":[{"name":"A","type":"TEXT","nullable":false}],
+            "partitionInfo":[{"rowCount":1},{"rowCount":1}]},
+            "data":[["private-other-row"]],"code":"090001","statementHandle":"other"}"#;
+        let other_failure = br#"{"code":"001003","message":"private-other-error",
+            "statementHandle":"other"}"#;
+        for (class, body) in [
+            (ResponseClass::Running, other_running.as_slice()),
+            (ResponseClass::RateLimited, other_running.as_slice()),
+            (ResponseClass::Completed, other_single.as_slice()),
+            (ResponseClass::Completed, other_partitioned.as_slice()),
+            (ResponseClass::StatementTimeout, other_failure.as_slice()),
+            (ResponseClass::StatementFailed, other_failure.as_slice()),
+        ] {
+            let mut machine = StatementMachine::new(PollPlan::default());
+            assert!(matches!(
+                machine.on_submit(ResponseClass::Running, running),
+                Ok(Progress::PollAgain(handle)) if handle.as_str() == "original"
+            ));
+            let error = machine.on_poll(class, body).unwrap_err();
+            assert_eq!(error.code, LifecycleErrorCode::UnexpectedStatus);
+            assert!(error.message.contains("does not match"));
+            assert!(!error.message.contains("private-other"));
+            assert!(machine.drain_rows().is_empty());
+            assert!(machine.drain_raw_partitions().is_empty());
+            assert!(machine.result_set().is_none());
+            assert!(machine.assembling_window().is_none());
+            assert!(machine.complete_early().is_err());
+            assert_eq!(
+                machine
+                    .on_poll(ResponseClass::Running, running)
+                    .unwrap_err()
+                    .code,
+                LifecycleErrorCode::UnexpectedStatus,
+                "a mismatched response must close the machine"
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_statements_validate_the_first_response_handle() {
+        let running = br#"{"code":"333334","statementHandle":"resumed"}"#;
+        let other = br#"{"code":"333334","statementHandle":"other"}"#;
+        let mut machine =
+            StatementMachine::from_handle(PollPlan::default(), StatementHandle::new("resumed"))
+                .unwrap();
+        assert!(matches!(
+            machine.on_poll(ResponseClass::Running, running),
+            Ok(Progress::PollAgain(handle)) if handle.as_str() == "resumed"
+        ));
+        let mut machine =
+            StatementMachine::from_handle(PollPlan::default(), StatementHandle::new("resumed"))
+                .unwrap();
+        assert_eq!(
+            machine
+                .on_poll(ResponseClass::Running, other)
+                .unwrap_err()
+                .code,
+            LifecycleErrorCode::UnexpectedStatus
+        );
+    }
+
+    #[test]
+    fn empty_response_and_resume_handles_are_rejected() {
+        let running = br#"{"code":"333334","statementHandle":""}"#;
+        let completed = br#"{"resultSetMetaData":{"numRows":0,"format":"jsonv2","rowType":[]},
+            "data":[],"code":"090001","statementHandle":""}"#;
+        let failure = br#"{"code":"001003","message":"bad sql","statementHandle":""}"#;
+        for (class, body) in [
+            (ResponseClass::Running, running.as_slice()),
+            (ResponseClass::Completed, completed.as_slice()),
+            (ResponseClass::StatementTimeout, failure.as_slice()),
+            (ResponseClass::StatementFailed, failure.as_slice()),
+        ] {
+            let mut machine = StatementMachine::new(PollPlan::default());
+            let error = machine.on_submit(class, body).unwrap_err();
+            assert_eq!(error.code, LifecycleErrorCode::UnexpectedStatus);
+            assert!(error.message.contains("empty statementHandle"));
+            assert!(machine.drain_rows().is_empty());
+            assert!(machine.drain_raw_partitions().is_empty());
+        }
+        assert!(
+            StatementMachine::from_handle(PollPlan::default(), StatementHandle::new("")).is_err()
+        );
+    }
+
+    #[test]
+    fn failures_may_omit_the_optional_statement_handle() {
+        let running = br#"{"code":"333334","statementHandle":"original"}"#;
+        let failure = br#"{"code":"001003","message":"bad sql"}"#;
+        for class in [
+            ResponseClass::StatementTimeout,
+            ResponseClass::StatementFailed,
+        ] {
+            let mut machine = StatementMachine::new(PollPlan::default());
+            machine.on_submit(ResponseClass::Running, running).unwrap();
+            assert!(matches!(
+                machine.on_poll(class, failure),
+                Ok(Progress::TimedOut(_) | Progress::Failed(_))
+            ));
         }
     }
 

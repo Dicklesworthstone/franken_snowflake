@@ -72,6 +72,38 @@ pub const PARTITION_BARE_ARRAY_FALLBACK: &[u8] = br#"[["5","epsilon"]]"#;
 /// The handle issued by [`default_async_lifecycle`] — matches the `202` golden.
 pub const DEFAULT_HANDLE: &str = "01b2c3d4-0000-0000-0000-000000000002";
 
+/// Bind a canned JSON response to the statement used by a composed scenario.
+///
+/// The independent protocol goldens use distinct example handles. A lifecycle
+/// must retain one handle across its running and terminal responses, so bind
+/// those fixtures explicitly instead of modifying the canonical fixture bytes.
+/// Other response fields and headers are preserved. Malformed JSON and
+/// responses without a `statementHandle` are kept intact so negative scenarios
+/// retain their original wire errors.
+#[must_use]
+pub fn for_statement(mut response: MockHttpResponse, handle: &str) -> MockHttpResponse {
+    let Ok(Value::Object(mut body)) = serde_json::from_slice::<Value>(&response.body) else {
+        return response;
+    };
+    let Some(statement_handle) = body.get_mut("statementHandle") else {
+        return response;
+    };
+    *statement_handle = Value::String(handle.to_owned());
+    if let Some(status_url) = body.get_mut("statementStatusUrl") {
+        *status_url = Value::String(format!("/api/v2/statements/{handle}"));
+    }
+    let Ok(encoded) = serde_json::to_vec(&body) else {
+        return response;
+    };
+    response.body = encoded;
+    for (name, value) in &mut response.headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            *value = response.body.len().to_string();
+        }
+    }
+    response
+}
+
 /// `200` completed, single inline partition.
 #[must_use]
 pub fn ok_single_partition() -> MockHttpResponse {
@@ -130,16 +162,25 @@ pub fn cancel() -> MockHttpResponse {
 /// polls then the single-partition `200`, and answers a cancel.
 #[must_use]
 pub fn default_async_lifecycle() -> MockSqlApi {
-    MockSqlApi::new(DEFAULT_HANDLE, running(), ok_single_partition(), cancel())
-        .with_polls_before_complete(2)
-        .with_partition(1, gzip_partition())
+    MockSqlApi::new(
+        DEFAULT_HANDLE,
+        running(),
+        for_statement(ok_single_partition(), DEFAULT_HANDLE),
+        cancel(),
+    )
+    .with_polls_before_complete(2)
+    .with_partition(1, gzip_partition())
 }
 
 /// The scripted reply sequence for a single connection driving a `202 → 202 →
 /// 200` poll progression — what the codec lane replays over a `VirtualTcpStream`.
 #[must_use]
 pub fn poll_progression() -> Vec<MockHttpResponse> {
-    vec![running(), running(), ok_single_partition()]
+    vec![
+        running(),
+        running(),
+        for_statement(ok_single_partition(), DEFAULT_HANDLE),
+    ]
 }
 
 /// Parse the single-partition `200` body into its typed schema.
@@ -202,6 +243,24 @@ mod tests {
         assert_eq!(statement_timeout().class(), ResponseClass::StatementTimeout);
         assert_eq!(statement_failed().class(), ResponseClass::StatementFailed);
         assert_eq!(rate_limited().class(), ResponseClass::RateLimited);
+    }
+
+    #[test]
+    fn composed_lifecycles_bind_handles_without_rewriting_protocol_goldens() -> Result<(), String> {
+        let original = ok_single_partition_typed().map_err(|error| error.to_string())?;
+        assert_ne!(original["statementHandle"], DEFAULT_HANDLE);
+        for response in poll_progression() {
+            let body: Value =
+                serde_json::from_slice(&response.body).map_err(|error| error.to_string())?;
+            assert_eq!(body["statementHandle"], DEFAULT_HANDLE);
+        }
+        let unchanged = ok_single_partition_typed().map_err(|error| error.to_string())?;
+        assert_eq!(unchanged, original);
+        let malformed = MockHttpResponse::json(200, b"{invalid".to_vec());
+        assert_eq!(for_statement(malformed.clone(), DEFAULT_HANDLE), malformed);
+        let missing = rate_limited();
+        assert_eq!(for_statement(missing.clone(), DEFAULT_HANDLE), missing);
+        Ok(())
     }
 
     #[test]

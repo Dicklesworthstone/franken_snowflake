@@ -1423,7 +1423,7 @@ impl RaceServerState {
                 scenarios::rate_limited(),
                 scenarios::rate_limited(),
                 scenarios::running(),
-                scenarios::ok_single_partition(),
+                scenarios::for_statement(scenarios::ok_single_partition(), handle),
             ]),
         );
         Self {
@@ -1451,7 +1451,7 @@ impl RaceServerState {
         Self {
             mock: MockSqlApi::new(
                 handle,
-                scenarios::running(),
+                scenarios::for_statement(scenarios::running(), handle),
                 scenarios::ok_multi_partition(),
                 scenarios::cancel(),
             )

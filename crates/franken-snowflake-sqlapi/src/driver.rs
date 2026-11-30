@@ -1206,6 +1206,10 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     let mut submit_interruption = None;
     let mut progress = match start {
         Start::Handle(handle) => {
+            machine = match StatementMachine::from_handle(poll_plan, handle.clone()) {
+                Ok(machine) => machine,
+                Err(error) => return SnowflakeOutcome::err(error.into_snowflake_error()),
+            };
             poll_now = true;
             Progress::PollAgain(handle)
         }
@@ -1395,25 +1399,14 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 };
                 // Asupersync's timeout prefers ready work at the exact timer
-                // boundary. The execution cap still applies to that response:
-                // preserve cancellation instead of accepting its late rows.
-                // A terminal status already proves the server stopped, even
-                // if its body has not been decoded; otherwise cancel the known
-                // handle before returning.
-                if let Some(reason) = bounds.passed() {
-                    notify(&mut observer, DriverEvent::Polled { polls: stats.polls });
-                    if matches!(
-                        response.status,
-                        StatusClass::Completed
-                            | StatusClass::StatementTimeout
-                            | StatusClass::QueryFailure
-                    ) {
-                        guard.finish();
-                        return SnowflakeOutcome::cancelled(reason);
-                    }
-                    return cancel_locally(cx, client, &auth, &handle, reason).await;
-                }
+                // boundary. Keep that boundary result until its identity is
+                // validated below: a terminal body for another handle does not
+                // prove that our original statement ended.
+                let response_bound = bounds.passed();
                 if response.status == StatusClass::Unauthorized {
+                    if let Some(reason) = response_bound {
+                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                    }
                     match refresh_after_unauthorized(provider, &mut reauth_left, "poll") {
                         Ok(fresh) => {
                             auth = fresh;
@@ -1430,6 +1423,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 progress = match machine.on_poll(response_class(response.status), &response.body) {
                     Ok(progress) => progress,
                     Err(error) => {
+                        if let Some(reason) = response_bound {
+                            return cancel_locally(cx, client, &auth, &handle, reason).await;
+                        }
                         return abandon_with_error(
                             cx,
                             client,
@@ -1441,6 +1437,13 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 };
                 notify(&mut observer, DriverEvent::Polled { polls: stats.polls });
+                if let Some(reason) = response_bound {
+                    if matches!(progress, Progress::PollAgain(_)) {
+                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                    }
+                    guard.finish();
+                    return SnowflakeOutcome::cancelled(reason);
+                }
                 notify_inline_partition(&mut observer, &progress, &machine, response.body.len());
             }
             Progress::FetchPartition { handle, partition } => {
@@ -2125,6 +2128,18 @@ mod tests {
     const RESP_200_SINGLE: &[u8] =
         include_bytes!("../tests/fixtures/resp_200_resultset_single_partition.json");
 
+    /// The standalone protocol fixtures describe different statements. Bind a
+    /// terminal fixture explicitly when composing one running lifecycle.
+    fn response_for_handle(body: &[u8], handle: &StatementHandle) -> Vec<u8> {
+        let mut body: serde_json::Value = serde_json::from_slice(body).expect("JSON fixture");
+        body["statementHandle"] = serde_json::json!(handle.as_str());
+        if body.get("statementStatusUrl").is_some() {
+            body["statementStatusUrl"] =
+                serde_json::json!(format!("/api/v2/statements/{}", handle.as_str()));
+        }
+        serde_json::to_vec(&body).expect("JSON fixture")
+    }
+
     /// What the fake answers on each route. `Panicked` is a caught outcome,
     /// not an unwind of the driver future.
     #[derive(Clone)]
@@ -2582,6 +2597,49 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_statement_child_cannot_return_another_childs_results() {
+        asupersync::test_utils::run_test(|| async {
+            const FIRST: &str = "01b2c3d4-0000-0000-0000-0000000000a1";
+            const SECOND: &str = "01b2c3d4-0000-0000-0000-0000000000a2";
+            let transport = FakeTransport::new(Scripted::Ok(
+                StatusClass::Completed,
+                multi_parent(&[FIRST, SECOND]),
+            ));
+            transport
+                .polls
+                .borrow_mut()
+                .push(one_value_result(SECOND, "private-other-child-row"));
+            let (outcome, stats) = run_multi_statement_hooked(
+                &Cx::for_testing(),
+                &transport,
+                &mut fake_auth(),
+                SubmitStatementRequest::new("select 'first'; select 'second'"),
+                SubmitQueryParams::default(),
+                fast_poll_plan(5),
+                None,
+            )
+            .await;
+            let error = match outcome {
+                SnowflakeOutcome::Err(error) => error,
+                other => panic!("expected a child identity error, got {other:?}"),
+            };
+            assert_eq!(error.code, SnowflakeErrorCode::UpstreamError);
+            assert!(error.message.contains("does not match"));
+            assert!(!error.message.contains("private-other-child-row"));
+            assert_eq!(transport.polled.borrow().as_slice(), [FIRST]);
+            assert_eq!(stats.polls, 1);
+            assert_eq!(
+                transport.orphan_cancels.borrow().as_slice(),
+                [StatementHandle::new(FIRST)],
+                "only the requested child remains our cleanup obligation"
+            );
+            assert!(transport.orphan_cleanup_finished.get());
+            assert!(transport.events().is_empty());
+            assert!(transport.dropped_cancels.borrow().is_empty());
+        });
+    }
+
+    #[test]
     fn a_failing_statement_fails_the_multi_statement_request_before_any_fetch() {
         asupersync::test_utils::run_test(|| async {
             let failure = serde_json::json!({
@@ -2981,7 +3039,7 @@ mod tests {
                 .push(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
             transport.polls.borrow_mut().push(Scripted::Ok(
                 StatusClass::Completed,
-                RESP_200_SINGLE.to_vec(),
+                response_for_handle(RESP_200_SINGLE, &fixture_handle()),
             ));
             let mut auth = FakeAuth::resigning();
             let cx = Cx::for_testing();
@@ -3015,7 +3073,7 @@ mod tests {
             *transport.submit_first.borrow_mut() = Some(unauthorized());
             transport.polls.borrow_mut().push(Scripted::Ok(
                 StatusClass::Completed,
-                RESP_200_SINGLE.to_vec(),
+                response_for_handle(RESP_200_SINGLE, &fixture_handle()),
             ));
             let mut auth = FakeAuth::resigning();
             let cx = Cx::for_testing();
@@ -3152,7 +3210,7 @@ mod tests {
                 FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
             transport.polls.borrow_mut().push(Scripted::Ok(
                 StatusClass::Completed,
-                RESP_200_MULTI.to_vec(),
+                response_for_handle(RESP_200_MULTI, &fixture_handle()),
             ));
             let multi: serde_json::Value =
                 serde_json::from_slice(RESP_200_MULTI).unwrap_or_default();
@@ -3943,6 +4001,94 @@ mod tests {
         });
     }
 
+    #[test]
+    fn mismatched_poll_handles_never_retarget_fetches_or_publish_rows() {
+        asupersync::test_utils::run_test(|| async {
+            let wrong = StatementHandle::new("private-other-statement");
+            let failure = serde_json::json!({
+                "code": "001003",
+                "message": "private-other-query-error",
+                "statementHandle": wrong.as_str(),
+            });
+            let failure = serde_json::to_vec(&failure).expect("failure fixture");
+            for (status, body) in [
+                (StatusClass::Running, response_for_handle(RESP_202, &wrong)),
+                (
+                    StatusClass::Completed,
+                    response_for_handle(RESP_200_SINGLE, &wrong),
+                ),
+                (
+                    StatusClass::Completed,
+                    response_for_handle(RESP_200_MULTI, &wrong),
+                ),
+                (StatusClass::StatementTimeout, failure.clone()),
+                (StatusClass::QueryFailure, failure),
+            ] {
+                for raw in [false, true] {
+                    let transport =
+                        FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                    transport
+                        .polls
+                        .borrow_mut()
+                        .push(Scripted::Ok(status, body.clone()));
+                    let mut sink = IntegritySink {
+                        batches: Vec::new(),
+                        raw,
+                    };
+                    let mut observer = CollectingObserver::default();
+                    let plan = fast_poll_plan(5).with_row_cap(Some(1));
+                    let (outcome, stats) = run_statement_hooked(
+                        &Cx::for_testing(),
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        plan,
+                        StatementHooks {
+                            sink: Some(&mut sink),
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    let error = match outcome {
+                        SnowflakeOutcome::Err(error) => error,
+                        other => panic!("expected a response identity error, got {other:?}"),
+                    };
+                    assert_eq!(error.code, SnowflakeErrorCode::UpstreamError);
+                    assert!(error.message.contains("does not match"));
+                    assert!(!error.message.contains("private-other"));
+                    assert_eq!(
+                        transport.polled.borrow().as_slice(),
+                        [fixture_handle().as_str()]
+                    );
+                    assert_eq!(
+                        transport.orphan_cancels.borrow().as_slice(),
+                        [fixture_handle()]
+                    );
+                    assert!(
+                        transport.orphan_cleanup_finished.get(),
+                        "cleanup was awaited"
+                    );
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                    assert!(
+                        transport.events().is_empty(),
+                        "no partition from another query"
+                    );
+                    assert!(
+                        sink.batches.is_empty(),
+                        "neither decoded nor raw rows may escape"
+                    );
+                    assert_eq!(stats.polls, 1);
+                    assert_eq!(stats.partitions_fetched, 0);
+                    assert!(observer.0.iter().all(|event| !matches!(
+                        event,
+                        DriverEvent::PartitionFetched { .. } | DriverEvent::Completed { .. }
+                    )));
+                }
+            }
+        });
+    }
+
     /// Counts what reaches both the decoded and zero-copy streaming paths.
     struct IntegritySink {
         batches: Vec<usize>,
@@ -4246,6 +4392,7 @@ mod tests {
         recovery_delay: Option<Duration>,
         recovery_answer: Scripted,
         poll_delay: Option<Duration>,
+        poll_body_override: Option<Vec<u8>>,
         partition_delay: Duration,
         submits: Mutex<Vec<SubmitHttpRequest>>,
         polls: Mutex<Vec<StatementHandle>>,
@@ -4261,6 +4408,7 @@ mod tests {
                 recovery_delay: Some(Duration::ZERO),
                 recovery_answer: Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
                 poll_delay: None,
+                poll_body_override: None,
                 partition_delay: Duration::ZERO,
                 submits: Mutex::new(Vec::new()),
                 polls: Mutex::new(Vec::new()),
@@ -4315,6 +4463,10 @@ mod tests {
             cx: &Cx,
             request: PollHttpRequest,
         ) -> TransportOutcome<PollHttpResponse> {
+            let body = self
+                .poll_body_override
+                .clone()
+                .unwrap_or_else(|| response_for_handle(RESP_200_SINGLE, &request.statement_handle));
             self.polls
                 .lock()
                 .expect("poll log")
@@ -4322,7 +4474,7 @@ mod tests {
             Self::wait(cx, self.poll_delay).await;
             TransportOutcome::ok(PollHttpResponse {
                 status: StatusClass::Completed,
-                body: RESP_200_SINGLE.to_vec(),
+                body,
             })
         }
 
@@ -4571,6 +4723,44 @@ mod tests {
                 );
                 assert!(lab.check_invariants().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn mismatched_terminal_at_execution_bound_cancels_original_handle() {
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            let mut transport = ExecutionBoundTransport::new(
+                Some(Duration::ZERO),
+                Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+            );
+            transport.poll_delay = Some(Duration::from_millis(1_950));
+            transport.poll_body_override = Some(response_for_handle(
+                RESP_200_SINGLE,
+                &StatementHandle::new("another-statement"),
+            ));
+            let transport = std::sync::Arc::new(transport);
+            let (mut lab, slot) = start_bounded_statement(
+                &transport,
+                "select 1",
+                idempotent_params(),
+                execution_bound_plan(kind),
+            );
+            lab.advance_time(50_000_000);
+            lab.run_until_idle();
+            lab.advance_time(1_950_000_000);
+            lab.run_until_quiescent();
+            let (outcome, stats, _) = slot.lock().expect("outcome slot").take().expect("finished");
+            assert!(
+                matches!(&outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                *transport.cancels.lock().expect("cancel log"),
+                [(fixture_handle(), kind)],
+                "a terminal response for another query cannot discharge our live handle"
+            );
+            assert_eq!(stats.partitions_fetched, 0);
+            assert!(lab.check_invariants().is_empty());
         }
     }
 
@@ -4834,7 +5024,7 @@ mod tests {
                 FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
             completed.polls.borrow_mut().push(Scripted::Ok(
                 StatusClass::Completed,
-                RESP_200_SINGLE.to_vec(),
+                response_for_handle(RESP_200_SINGLE, &fixture_handle()),
             ));
             let failed = FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
             failed.polls.borrow_mut().push(Scripted::Err);
@@ -6037,7 +6227,7 @@ mod tests {
                 .push(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
             transport.polls.borrow_mut().push(Scripted::Ok(
                 StatusClass::Completed,
-                RESP_200_MULTI.to_vec(),
+                response_for_handle(RESP_200_MULTI, &fixture_handle()),
             ));
             let multi: serde_json::Value =
                 serde_json::from_slice(RESP_200_MULTI).unwrap_or_default();

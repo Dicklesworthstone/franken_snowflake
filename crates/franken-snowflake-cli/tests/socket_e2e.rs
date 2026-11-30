@@ -1928,7 +1928,7 @@ fn statement_timeout_on_poll_is_typed() {
             return running(HANDLE);
         }
         if request.is_poll_of(HANDLE) {
-            return scenarios::statement_timeout();
+            return scenarios::for_statement(scenarios::statement_timeout(), HANDLE);
         }
         if request.path().ends_with("/cancel") {
             return scenarios::cancel();
@@ -2142,6 +2142,118 @@ fn a_credit_cap_cancels_a_statement_that_would_exceed_it() {
         elapsed >= Duration::from_millis(3_600) && elapsed < Duration::from_secs(30),
         "{elapsed:?}"
     );
+}
+
+/// Budget expiry must wake an unanswered exchange, recover an unknown read
+/// handle if necessary, and preserve the cancellation in a durable receipt.
+#[test]
+fn a_credit_cap_interrupts_unanswered_submit_and_poll_with_a_terminal_receipt() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f1b8";
+    for pending_submit in [true, false] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_submit() {
+                return if pending_submit && request.query("async") != Some("true") {
+                    unanswered()
+                } else {
+                    running(HANDLE)
+                };
+            }
+            if request.is_poll_of(HANDLE) {
+                return unanswered();
+            }
+            if request.method == "POST"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            {
+                return scenarios::cancel();
+            }
+            not_found()
+        });
+        let h = Harness::new("pending-creditcap", &cert);
+        let args = [
+            "query",
+            "run",
+            "--profile",
+            "sock",
+            "--sql",
+            "select 1",
+            "--json",
+        ];
+        let mut child = h
+            .command(server.port, &args)
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "0.001")
+            .env("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE_CREDITS_PER_HOUR", "1.8")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn bounded query");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().expect("query status").is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().expect("reap unbounded query");
+                panic!(
+                    "pending query exceeded its two-second cap: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let run = h.finish(&args, child.wait_with_output().expect("query output"));
+        assert_eq!(run.exit, 2, "{}", run.context());
+        assert_eq!(
+            run.envelope["outcome_kind"],
+            "cancelled",
+            "{}",
+            run.context()
+        );
+        assert!(
+            run.envelope.to_string().contains("CostBudget"),
+            "{}",
+            run.context()
+        );
+        let seen = server.seen();
+        let submits: Vec<_> = seen.iter().filter(|request| request.is_submit()).collect();
+        assert_eq!(
+            submits.len(),
+            if pending_submit { 2 } else { 1 },
+            "{seen:?}"
+        );
+        let request_id = submits[0].query("requestId").expect("SQL API request ID");
+        assert!(
+            submits
+                .iter()
+                .all(|request| request.query("requestId") == Some(request_id))
+        );
+        if pending_submit {
+            assert_eq!(submits[1].query("retry"), Some("true"));
+            assert_eq!(submits[1].query("async"), Some("true"));
+        } else {
+            assert!(seen.iter().any(|request| request.is_poll_of(HANDLE)));
+        }
+        assert_eq!(
+            seen.iter()
+                .filter(|request| request.path().ends_with("/cancel"))
+                .count(),
+            1,
+            "{seen:?}"
+        );
+        let hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("terminal receipt");
+        let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+        let receipt = &shown.envelope["data"]["receipt"];
+        assert_eq!(receipt["outcome_kind"], "cancelled", "{}", shown.context());
+        assert_eq!(
+            receipt["sql_api_request_id"],
+            request_id,
+            "{}",
+            shown.context()
+        );
+        assert_eq!(receipt["statement_handle"], HANDLE);
+        assert_eq!(receipt["extra"]["accepted_by_snowflake"], true);
+        assert_eq!(receipt["extra"]["remote_cancel"]["acknowledged"], true);
+    }
 }
 
 /// Reality-check bead E3: a cap below what resuming a suspended warehouse is
@@ -4245,6 +4357,87 @@ fn export_run_streams_csv_and_max_rows_refuses_without_a_file() {
         "the oversized statement was cancelled: {:?}",
         server.seen()
     );
+}
+
+#[test]
+fn export_run_streams_gzip_text_and_records_its_content_encoding() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f141";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_submit() {
+            return completed_multi(HANDLE);
+        }
+        match request.query("partition") {
+            Some("1") => scenarios::gzip_partition(),
+            Some("2") => MockHttpResponse::json(200, br#"{"data":[["5","epsilon"]]}"#.to_vec()),
+            _ => not_found(),
+        }
+    });
+    let h = Harness::new("gzip-export", &cert);
+    for format in ["csv", "jsonl"] {
+        let out = h.dir.join(format!("events.{format}.gz"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let run = h.run(
+            server.port,
+            &[
+                "export",
+                "run",
+                "--profile",
+                "sock",
+                "--sql",
+                "select event_date, entity_id from events",
+                "--format",
+                format,
+                "--compression",
+                "gzip",
+                "--out",
+                &out_arg,
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit, 0, "{}", run.context());
+        assert_eq!(run.envelope["data"]["compression"], "gzip");
+        assert_eq!(run.envelope["data"]["streamed"], true);
+        let bytes = fs::read(&out).expect("gzip artifact");
+        let decoded =
+            franken_snowflake_export::gzip_decompress(&bytes).expect("complete gzip stream");
+        let receipt: franken_snowflake_export::ExportReceipt =
+            serde_json::from_value(run.envelope["data"]["export_receipt"].clone())
+                .expect("export receipt");
+        receipt
+            .content_address
+            .verify(&bytes)
+            .expect("encoded-byte hash");
+        assert_eq!(receipt.content_encoding.as_deref(), Some("gzip"));
+        assert_eq!(receipt.row_count, Some(5));
+        assert_eq!(run.envelope["data"]["bytes_written"], bytes.len());
+        if format == "csv" {
+            assert_eq!(decoded, b"EVENT_DATE,ENTITY_ID\n2020-01-01,ENTITY123\n2020-01-02,ENTITY124\n1970-01-04,gamma\n1970-01-05,delta\n1970-01-06,epsilon\n");
+        } else {
+            let rows: Vec<serde_json::Value> = String::from_utf8(decoded)
+                .expect("utf8")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON row"))
+                .collect();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[0]["EVENT_DATE"], "2020-01-01");
+            assert_eq!(rows[4]["ENTITY_ID"], "epsilon");
+        }
+        use franken_snowflake_core::adapter::SnowflakeDataLakeAdapter;
+        let adapter = franken_snowflake_cli::adapter::LocalStoreAdapter::open_at(
+            &h.dir.join("store"),
+            Box::new(|_| None),
+        )
+        .expect("reopen store");
+        let contract = adapter
+            .content_export(&receipt.export_id)
+            .expect("persisted export");
+        assert_eq!(contract.data.content_encoding.as_deref(), Some("gzip"));
+        assert_eq!(
+            contract.data.content_address.digest_hex,
+            receipt.content_address.digest_hex
+        );
+    }
 }
 
 /// `--progress` (reality-check bead E5): one JSON object per statement event
