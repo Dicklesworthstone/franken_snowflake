@@ -18,8 +18,9 @@ use franken_snowflake_sqlapi::response::ColumnType;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    CatalogSnapshot, ColumnCatalogEntry, DataSourceClass, DatasetField, DatasetKind, DtypeClass,
-    FieldRole, Provenance, ProvenanceSource, RightsClass, RoleConfidence, normalize_identifier,
+    CatalogDiscoveryScope, CatalogSnapshot, ColumnCatalogEntry, DataSourceClass, DatasetField,
+    DatasetKind, DtypeClass, FieldRole, Provenance, ProvenanceSource, RightsClass, RoleConfidence,
+    normalize_identifier,
 };
 use crate::operator::built_in_operator_catalog;
 
@@ -208,6 +209,32 @@ pub fn build_snapshot_from_information_schema(
 
     let provenance = input.provenance();
     let mut snapshot = CatalogSnapshot::empty(provenance.clone());
+    snapshot.discovery_scope = Some(CatalogDiscoveryScope {
+        database: input.database.clone(),
+        schema: input.schema.clone(),
+        object: input.object.clone(),
+        tables_complete: !tables.tables.is_partial()
+            && usize::try_from(tables.tables.result_set.total_rows()).ok()
+                == Some(table_rows.len())
+            && ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"]
+                .iter()
+                .all(|name| {
+                    tables
+                        .tables
+                        .result_set
+                        .result_set_meta_data
+                        .row_type
+                        .iter()
+                        .filter(|column| column.name.eq_ignore_ascii_case(name))
+                        .count()
+                        == 1
+                })
+            && table_rows.iter().all(|row| {
+                ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"]
+                    .iter()
+                    .all(|name| row.get(name).is_some_and(|value| !value.is_empty()))
+            }),
+    });
     snapshot.operators = built_in_operator_catalog();
 
     for table in table_rows {
@@ -901,6 +928,76 @@ mod tests {
             assert!(record.manifest.verify("dataset_manifest").is_ok());
             assert!(record.manifest.canonical.contains("\"object\":\"EVENTS\""));
         }
+    }
+
+    #[test]
+    fn discovery_scope_records_exact_bounds_and_complete_table_inventory() {
+        let mut input = fixture_input();
+        input.database = Some("database.with.dots".to_owned());
+        input.schema = Some("*".to_owned());
+        input.object = Some("*".to_owned());
+        let snapshot = build_snapshot_from_information_schema(&input, &fixture_tables());
+        assert_eq!(
+            snapshot.discovery_scope,
+            Some(CatalogDiscoveryScope {
+                database: input.database,
+                schema: input.schema,
+                object: input.object,
+                tables_complete: true,
+            })
+        );
+    }
+
+    #[test]
+    fn incomplete_or_malformed_tables_cannot_prove_dataset_absence() {
+        for case in 0..4 {
+            let mut tables = fixture_tables();
+            match case {
+                0 => tables.tables.total_partitions = tables.tables.fetched_partitions + 1,
+                1 => tables.tables.result_set.result_set_meta_data.num_rows += 1,
+                2 => {
+                    tables.tables.rows.clear();
+                    tables.tables.result_set.result_set_meta_data.num_rows = 0;
+                    tables
+                        .tables
+                        .result_set
+                        .result_set_meta_data
+                        .row_type
+                        .clear();
+                }
+                _ => {
+                    let object_column = tables
+                        .tables
+                        .result_set
+                        .result_set_meta_data
+                        .row_type
+                        .iter()
+                        .position(|column| column.name == "TABLE_NAME");
+                    assert!(object_column.is_some());
+                    if let Some(index) = object_column {
+                        tables.tables.rows[0][index] = None;
+                    }
+                }
+            }
+            let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+            assert!(
+                matches!(snapshot.discovery_scope, Some(scope) if !scope.tables_complete),
+                "case {case} incorrectly claimed a complete inventory"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_complete_tables_can_prove_dataset_absence() {
+        let mut tables = fixture_tables();
+        tables.tables = completed_statement(
+            "empty-tables",
+            &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
+            Vec::new(),
+        );
+        let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+        assert!(snapshot.datasets.is_empty());
+        assert!(matches!(snapshot.discovery_scope, Some(scope) if scope.tables_complete));
     }
 
     #[test]

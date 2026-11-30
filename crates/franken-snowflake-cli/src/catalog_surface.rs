@@ -1023,91 +1023,287 @@ fn apply_manifest_overlay(
     Ok(Some(loaded.path))
 }
 
-/// Resolve an exact dataset id from the local store. A discovered id is scoped
-/// to its profile; legacy unscoped ids require a rescan before they can be used.
+/// Resolve an exact dataset id from the current local catalog, then apply its
+/// overlay. A discovered id is scoped to its profile; legacy unscoped ids
+/// require a rescan before they can be used. Historical manifests remain in the
+/// cache for receipts, but a newer covering scan can make an id unavailable.
 pub fn load_dataset(store: &Store, dataset_id: &str) -> Result<StoredDataset, DatasetLookupError> {
-    let record = match store
-        .cache
-        .dataset_manifest(dataset_id)
-        .map_err(DatasetLookupError::Cache)?
-    {
-        Some(record) => record,
-        None => {
+    let mut stored = match load_current_dataset(store, dataset_id) {
+        Err(DatasetLookupError::NotFound { dataset_id, .. }) => {
             return Err(DatasetLookupError::NotFound {
-                dataset_id: dataset_id.to_owned(),
+                dataset_id,
                 known: known_dataset_ids(store),
             });
         }
+        result => result?,
     };
-    let mut manifest: DatasetManifest = serde_json::from_str(&record.manifest.canonical)
-        .map_err(|error| DatasetLookupError::Corrupt(format!("manifest payload: {error}")))?;
-    if record.dataset_id != dataset_id
-        || manifest.id != record.dataset_id
-        || manifest.profile != record.profile_id
-        || manifest.database != record.database_name
-        || manifest.schema != record.schema_name
-        || manifest.object != record.object_name
-    {
-        return Err(DatasetLookupError::Corrupt(format!(
-            "dataset `{dataset_id}` has inconsistent profile or object identity in its cache record"
-        )));
-    }
-    if franken_snowflake_catalog::discovery::is_legacy_dataset_id(
-        dataset_id,
-        &manifest.database,
-        &manifest.schema,
-        &manifest.object,
-    ) {
-        return Err(DatasetLookupError::Corrupt(format!(
-            "dataset `{dataset_id}` uses a legacy id that is not bound to a profile; another profile's scan may have replaced it. Run `franken-snowflake catalog scan <intended-profile> --database <db> --schema <schema> --json` and use the new dataset id"
-        )));
-    }
-    let snapshot_id = record
-        .snapshot_id
-        .clone()
-        .ok_or_else(|| DatasetLookupError::Corrupt("manifest has no snapshot id".to_owned()))?;
-    let snapshot_record = store
-        .cache
-        .catalog_snapshot(&snapshot_id)
-        .map_err(DatasetLookupError::Cache)?
-        .ok_or_else(|| {
-            DatasetLookupError::Corrupt(format!("snapshot {snapshot_id} is missing from the store"))
-        })?;
-    let mut snapshot: CatalogSnapshot = serde_json::from_str(&snapshot_record.payload.canonical)
-        .map_err(|error| DatasetLookupError::Corrupt(format!("snapshot payload: {error}")))?;
-    if snapshot_record.profile_id != manifest.profile
-        || snapshot_record.snapshot_id != snapshot_id
-        || snapshot.provenance.snapshot_id != snapshot_id
-        || manifest.provenance.snapshot_id != snapshot_id
-        || snapshot.provenance.profile_fingerprint != manifest.provenance.profile_fingerprint
-        || !snapshot.datasets.iter().any(|entry| entry == &manifest)
-    {
-        return Err(DatasetLookupError::Corrupt(format!(
-            "dataset `{dataset_id}` does not match its recorded profile and catalog snapshot; rescan the intended profile before querying"
-        )));
-    }
-    let overlay = apply_manifest_overlay(&mut manifest)?;
-    if overlay.is_some()
-        && let Some(entry) = snapshot
+    stored.overlay = apply_manifest_overlay(&mut stored.manifest)?;
+    if stored.overlay.is_some()
+        && let Some(entry) = stored
+            .snapshot
             .datasets
             .iter_mut()
-            .find(|dataset| dataset.id == manifest.id)
+            .find(|dataset| dataset.id == stored.manifest.id)
     {
-        *entry = manifest.clone();
+        *entry = stored.manifest.clone();
     }
+    Ok(stored)
+}
+
+/// One snapshot payload, parsed at most once during a batch of lookups.
+struct CachedCatalogSnapshot {
+    record: CatalogSnapshotRecord,
+    parsed: std::cell::OnceCell<Result<CatalogSnapshot, String>>,
+    dataset_indices: std::cell::OnceCell<std::collections::BTreeMap<String, usize>>,
+}
+
+impl CachedCatalogSnapshot {
+    fn snapshot(&self) -> Result<&CatalogSnapshot, DatasetLookupError> {
+        match self.parsed.get_or_init(|| {
+            serde_json::from_str(&self.record.payload.canonical).map_err(|error| error.to_string())
+        }) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => Err(DatasetLookupError::Corrupt(format!(
+                "snapshot payload: {error}"
+            ))),
+        }
+    }
+
+    fn dataset(&self, id: &str) -> Result<Option<&DatasetManifest>, DatasetLookupError> {
+        let snapshot = self.snapshot()?;
+        let indices = self.dataset_indices.get_or_init(|| {
+            let mut indices = std::collections::BTreeMap::new();
+            for (index, dataset) in snapshot.datasets.iter().enumerate() {
+                indices.entry(dataset.id.clone()).or_insert(index);
+            }
+            indices
+        });
+        Ok(indices.get(id).map(|index| &snapshot.datasets[*index]))
+    }
+}
+
+/// Borrow metadata while checking a batch of ids; only a caller that needs a
+/// whole StoredDataset clones its snapshot.
+struct ResolvedDataset<'a> {
+    manifest: &'a DatasetManifest,
+    snapshot: &'a CatalogSnapshot,
+    snapshot_record: &'a CatalogSnapshotRecord,
+}
+
+/// A lookup batch loads each profile's snapshot history once. Suggestions and
+/// overlay validation can contain thousands of ids: cloning and parsing a full
+/// catalog payload for every id would amplify their memory and CPU cost.
+struct DatasetResolver<'a> {
+    store: &'a Store,
+    histories: std::collections::BTreeMap<String, Vec<CachedCatalogSnapshot>>,
+}
+
+impl<'a> DatasetResolver<'a> {
+    fn new(store: &'a Store) -> Self {
+        Self {
+            store,
+            histories: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, dataset_id: &str) -> Result<ResolvedDataset<'_>, DatasetLookupError> {
+        let record = match self
+            .store
+            .cache
+            .dataset_manifest(dataset_id)
+            .map_err(DatasetLookupError::Cache)?
+        {
+            Some(record) => record,
+            None => {
+                return Err(DatasetLookupError::NotFound {
+                    dataset_id: dataset_id.to_owned(),
+                    known: Vec::new(),
+                });
+            }
+        };
+        let manifest: DatasetManifest = serde_json::from_str(&record.manifest.canonical)
+            .map_err(|error| DatasetLookupError::Corrupt(format!("manifest payload: {error}")))?;
+        if record.dataset_id != dataset_id
+            || manifest.id != record.dataset_id
+            || manifest.profile != record.profile_id
+            || manifest.database != record.database_name
+            || manifest.schema != record.schema_name
+            || manifest.object != record.object_name
+        {
+            return Err(DatasetLookupError::Corrupt(format!(
+                "dataset `{dataset_id}` has inconsistent profile or object identity in its cache record"
+            )));
+        }
+        if franken_snowflake_catalog::discovery::is_legacy_dataset_id(
+            dataset_id,
+            &manifest.database,
+            &manifest.schema,
+            &manifest.object,
+        ) {
+            return Err(DatasetLookupError::Corrupt(format!(
+                "dataset `{dataset_id}` uses a legacy id that is not bound to a profile; another profile's scan may have replaced it. Run `franken-snowflake catalog scan <intended-profile> --database <db> --schema <schema> --json` and use the new dataset id"
+            )));
+        }
+        let snapshot_id = record
+            .snapshot_id
+            .as_deref()
+            .ok_or_else(|| DatasetLookupError::Corrupt("manifest has no snapshot id".to_owned()))?;
+        let history = match self.histories.entry(manifest.profile.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let records = self
+                    .store
+                    .cache
+                    .catalog_snapshots(&manifest.profile, None, None)
+                    .map_err(DatasetLookupError::Cache)?;
+                entry.insert(
+                    records
+                        .into_iter()
+                        .map(|record| CachedCatalogSnapshot {
+                            record,
+                            parsed: std::cell::OnceCell::new(),
+                            dataset_indices: std::cell::OnceCell::new(),
+                        })
+                        .collect(),
+                )
+            }
+        };
+        let original = history
+            .iter()
+            .find(|entry| entry.record.snapshot_id == snapshot_id)
+            .ok_or_else(|| {
+                DatasetLookupError::Corrupt(format!(
+                    "catalog snapshot {snapshot_id} is missing from the recorded profile"
+                ))
+            })?;
+        let snapshot_record = &original.record;
+        let snapshot = original.snapshot()?;
+        let snapshot_manifest = original.dataset(dataset_id)?.ok_or_else(|| {
+            DatasetLookupError::Corrupt(format!(
+                "dataset `{dataset_id}` is missing from its recorded catalog snapshot"
+            ))
+        })?;
+        if snapshot_record.profile_id != manifest.profile
+            || snapshot.provenance.snapshot_id != snapshot_id
+            || manifest.provenance.snapshot_id != snapshot_id
+            || snapshot.provenance.profile_fingerprint != manifest.provenance.profile_fingerprint
+            || snapshot_manifest != &manifest
+        {
+            return Err(DatasetLookupError::Corrupt(format!(
+                "dataset `{dataset_id}` does not match its recorded profile and catalog snapshot; rescan the intended profile before querying"
+            )));
+        }
+        // The manifest table is an upsert index, not a current-inventory proof:
+        // persist_snapshot preserves manifests absent from a rescan.
+        // Consult snapshots in their cache ordering, including database-wide
+        // and schema scans. Other schemas/objects cannot retire this id, and
+        // partial or legacy inventories cannot prove an object's absence.
+        for entry in history.iter() {
+            let newer_record = &entry.record;
+            if (newer_record.captured_at_ms, &newer_record.snapshot_id)
+                <= (snapshot_record.captured_at_ms, &snapshot_record.snapshot_id)
+            {
+                break;
+            }
+            if newer_record
+                .database_name
+                .as_deref()
+                .is_some_and(|database| database != manifest.database)
+                || newer_record
+                    .schema_name
+                    .as_deref()
+                    .is_some_and(|schema| schema != manifest.schema)
+            {
+                continue;
+            }
+            let newer = entry.snapshot()?;
+            if newer_record.profile_id != manifest.profile
+                || newer.provenance.snapshot_id != newer_record.snapshot_id
+                || newer.discovery_scope.as_ref().is_some_and(|scope| {
+                    scope.database != newer_record.database_name
+                        || scope.schema != newer_record.schema_name
+                })
+            {
+                return Err(DatasetLookupError::Corrupt(format!(
+                    "snapshot `{}` has inconsistent profile or discovery scope; rescan the intended profile before querying",
+                    newer_record.snapshot_id
+                )));
+            }
+            let complete_covering_scan = newer.discovery_scope.as_ref().is_some_and(|scope| {
+                scope.tables_complete
+                    && scope.database.as_deref() == Some(manifest.database.as_str())
+                    && scope
+                        .schema
+                        .as_deref()
+                        .is_none_or(|schema| schema == manifest.schema)
+                    && scope
+                        .object
+                        .as_deref()
+                        .is_none_or(|object| object == manifest.object)
+            });
+            let Some(current) = entry.dataset(dataset_id)? else {
+                if complete_covering_scan {
+                    return Err(DatasetLookupError::NotFound {
+                        dataset_id: dataset_id.to_owned(),
+                        known: Vec::new(),
+                    });
+                }
+                continue;
+            };
+            if current.profile != manifest.profile
+                || current.database != manifest.database
+                || current.schema != manifest.schema
+                || current.object != manifest.object
+                || current.provenance.snapshot_id != newer_record.snapshot_id
+                || current.provenance.profile_fingerprint != newer.provenance.profile_fingerprint
+            {
+                return Err(DatasetLookupError::Corrupt(format!(
+                    "dataset `{dataset_id}` changed identity in a newer catalog snapshot; rescan the intended profile before querying"
+                )));
+            }
+            // A newer scan can finish before every manifest upsert is flushed,
+            // or an older upsert can win a persistence race. Resolve directly
+            // from the newest snapshot in either case.
+            return Ok(ResolvedDataset {
+                manifest: current,
+                snapshot: newer,
+                snapshot_record: newer_record,
+            });
+        }
+        Ok(ResolvedDataset {
+            manifest: snapshot_manifest,
+            snapshot,
+            snapshot_record,
+        })
+    }
+}
+
+/// Resolve metadata without overlays or suggestions.
+fn load_current_dataset(
+    store: &Store,
+    dataset_id: &str,
+) -> Result<StoredDataset, DatasetLookupError> {
+    let mut resolver = DatasetResolver::new(store);
+    let resolved = resolver.resolve(dataset_id)?;
     Ok(StoredDataset {
-        manifest,
-        snapshot,
-        snapshot_record,
-        overlay,
+        manifest: resolved.manifest.clone(),
+        snapshot: resolved.snapshot.clone(),
+        snapshot_record: resolved.snapshot_record.clone(),
+        overlay: None,
     })
 }
 
-/// Every dataset id in the store (for `did_you_mean` and not-found messages).
-/// The file backend folds its log in memory, so this walks the audit-free
-/// manifest table only.
+/// Only currently available dataset ids (for `did_you_mean` and not-found
+/// messages), excluding manifests retained solely as historical metadata.
 fn known_dataset_ids(store: &Store) -> Vec<String> {
-    store.cache.dataset_ids().unwrap_or_default()
+    let mut resolver = DatasetResolver::new(store);
+    store
+        .cache
+        .dataset_ids()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| resolver.resolve(id).is_ok())
+        .collect()
 }
 
 /// A dataset manifest overlay that does not parse or does not fit its
@@ -1181,13 +1377,18 @@ pub fn validate_manifest_outcome(format: OutputFormat, request_id: String) -> Ou
     let manifests: Vec<DatasetManifest> = local_store::open_store()
         .ok()
         .map(|store| {
+            let mut resolver = DatasetResolver::new(&store);
             store
                 .cache
                 .dataset_ids()
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|id| store.cache.dataset_manifest(id).ok().flatten())
-                .filter_map(|record| serde_json::from_str(&record.manifest.canonical).ok())
+                .filter_map(|id| {
+                    resolver
+                        .resolve(id)
+                        .ok()
+                        .map(|resolved| resolved.manifest.clone())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1307,7 +1508,7 @@ pub fn dataset_lookup_error_outcome(
                 None,
                 SnowflakeErrorCode::MetadataError,
                 format!(
-                    "dataset `{dataset_id}` is not in the local store ({} known); run a catalog scan for its database/schema first",
+                    "dataset `{dataset_id}` is not available in the current local catalog ({} known); run a catalog scan for its database/schema first",
                     known.len()
                 ),
                 vec![json_string("local store")],
@@ -2684,7 +2885,8 @@ mod dataset_identity_tests {
     use franken_snowflake_cache::{ContentAddress, InMemoryCache};
     use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
     use franken_snowflake_catalog::model::{
-        DataSourceClass, DatasetKind, Provenance, ProvenanceSource, RightsClass,
+        CatalogDiscoveryScope, DataSourceClass, DatasetKind, DiscoveryGap, DiscoveryGapKind,
+        Provenance, ProvenanceSource, RightsClass,
     };
 
     fn memory_store() -> Store {
@@ -2747,6 +2949,243 @@ mod dataset_identity_tests {
             redactions_applied: Vec::new(),
         };
         persist_snapshot(&*store.cache, &input, snapshot, 1).map_err(|error| error.to_string())
+    }
+
+    const CURRENT_DATASET: &str = "current-events";
+
+    fn scan_scope(schema: Option<&str>, object: Option<&str>) -> CatalogDiscoveryScope {
+        CatalogDiscoveryScope {
+            database: Some("DB".to_owned()),
+            schema: schema.map(str::to_owned),
+            object: object.map(str::to_owned),
+            tables_complete: true,
+        }
+    }
+
+    fn inventory(
+        profile: &str,
+        snapshot_id: &str,
+        scope: Option<CatalogDiscoveryScope>,
+        present: bool,
+    ) -> (CatalogDiscoveryInput, CatalogSnapshot) {
+        let mut snapshot = fixture_snapshot(profile, CURRENT_DATASET);
+        let input = CatalogDiscoveryInput {
+            profile_id: profile.to_owned(),
+            profile_fingerprint: snapshot.provenance.profile_fingerprint.clone(),
+            database: scope
+                .as_ref()
+                .map_or_else(|| Some("DB".to_owned()), |scope| scope.database.clone()),
+            schema: scope
+                .as_ref()
+                .map_or_else(|| Some("PUBLIC".to_owned()), |scope| scope.schema.clone()),
+            object: scope.as_ref().and_then(|scope| scope.object.clone()),
+            snapshot_id: snapshot_id.to_owned(),
+            discovered_at: snapshot.provenance.discovered_at.clone(),
+            data_source: DataSourceClass::Fixture,
+            command_id: "catalog.scan".to_owned(),
+            trace_id: "dataset-freshness-test".to_owned(),
+            redactions_applied: Vec::new(),
+        };
+        snapshot.provenance = input.provenance();
+        snapshot.discovery_scope = scope;
+        for manifest in &mut snapshot.datasets {
+            manifest.provenance = snapshot.provenance.clone();
+        }
+        if !present {
+            snapshot.datasets.clear();
+        }
+        (input, snapshot)
+    }
+
+    fn persist_inventory(
+        store: &Store,
+        profile: &str,
+        snapshot_id: &str,
+        captured_at_ms: u64,
+        scope: Option<CatalogDiscoveryScope>,
+        present: bool,
+    ) -> Result<(), String> {
+        let (input, snapshot) = inventory(profile, snapshot_id, scope, present);
+        persist_snapshot(&*store.cache, &input, &snapshot, captured_at_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn removed_dataset_no_longer_resolves_or_appears_in_suggestions() -> Result<(), String> {
+        let store = memory_store();
+        let scope = Some(scan_scope(Some("PUBLIC"), None));
+        persist_inventory(&store, "demo", "old", 1, scope.clone(), true)?;
+        persist_inventory(&store, "demo", "new", 2, scope, false)?;
+        assert!(
+            store
+                .cache
+                .dataset_manifest(CURRENT_DATASET)
+                .map_err(|error| error.to_string())?
+                .is_some(),
+            "historical metadata remains available for receipts"
+        );
+        let error = match load_dataset(&store, CURRENT_DATASET) {
+            Ok(_) => return Err("removed dataset still resolved".to_owned()),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, DatasetLookupError::NotFound { known, .. } if known.is_empty()));
+        assert!(known_dataset_ids(&store).is_empty());
+        let outcome = dataset_lookup_error_outcome(
+            OutputFormat::Json,
+            "dataset.inspect",
+            "fsnow.dataset.inspect.v1",
+            "removed-dataset".to_owned(),
+            error,
+        );
+        assert_eq!(outcome.status.code(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn database_and_schema_scans_supersede_each_other_only_where_they_overlap() -> Result<(), String>
+    {
+        for (old_scope, new_scope) in [
+            (scan_scope(Some("PUBLIC"), None), scan_scope(None, None)),
+            (scan_scope(None, None), scan_scope(Some("PUBLIC"), None)),
+        ] {
+            let store = memory_store();
+            persist_inventory(&store, "demo", "old", 1, Some(old_scope), true)?;
+            persist_inventory(&store, "demo", "new", 2, Some(new_scope), false)?;
+            assert!(matches!(
+                load_dataset(&store, CURRENT_DATASET),
+                Err(DatasetLookupError::NotFound { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_profiles_and_exact_scopes_do_not_retire_a_dataset() -> Result<(), String> {
+        let mut other_database = scan_scope(Some("PUBLIC"), None);
+        other_database.database = Some("OTHER".to_owned());
+        let mut session_database = scan_scope(Some("PUBLIC"), None);
+        session_database.database = None;
+        for (profile, scope) in [
+            ("production", scan_scope(Some("PUBLIC"), None)),
+            ("demo", other_database),
+            ("demo", session_database),
+            ("demo", scan_scope(Some("OTHER"), None)),
+            ("demo", scan_scope(Some("public"), None)),
+            ("demo", scan_scope(Some("PUBLIC"), Some("OTHER"))),
+            // A quoted identifier named "*" is a particular object, not the
+            // wildcard used by old human-readable provenance fingerprints.
+            ("demo", scan_scope(Some("PUBLIC"), Some("*"))),
+        ] {
+            let store = memory_store();
+            persist_inventory(
+                &store,
+                "demo",
+                "old",
+                1,
+                Some(scan_scope(Some("PUBLIC"), None)),
+                true,
+            )?;
+            persist_inventory(&store, profile, "new", 2, Some(scope), false)?;
+            let loaded = load_dataset(&store, CURRENT_DATASET)
+                .map_err(|_| "unrelated scan retired a dataset".to_owned())?;
+            assert_eq!(loaded.snapshot_record.snapshot_id, "old");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_and_legacy_inventories_cannot_prove_a_dataset_disappeared() -> Result<(), String>
+    {
+        let mut partial = scan_scope(Some("PUBLIC"), None);
+        partial.tables_complete = false;
+        for scope in [None, Some(partial)] {
+            let store = memory_store();
+            persist_inventory(
+                &store,
+                "demo",
+                "old",
+                1,
+                Some(scan_scope(Some("PUBLIC"), None)),
+                true,
+            )?;
+            persist_inventory(&store, "demo", "new", 2, scope, false)?;
+            assert!(
+                load_dataset(&store, CURRENT_DATASET).is_ok(),
+                "missing rows in an incomplete or legacy inventory prove nothing"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_relation_discovery_still_preserves_complete_table_visibility() -> Result<(), String>
+    {
+        let store = memory_store();
+        let scope = Some(scan_scope(Some("PUBLIC"), None));
+        persist_inventory(&store, "demo", "old", 1, scope.clone(), true)?;
+        let (input, mut snapshot) = inventory("demo", "new", scope, false);
+        snapshot.gaps.push(DiscoveryGap {
+            source: "primary_keys".to_owned(),
+            kind: DiscoveryGapKind::Failed,
+            detail: "role cannot inspect primary keys".to_owned(),
+        });
+        persist_snapshot(&*store.cache, &input, &snapshot, 2).map_err(|error| error.to_string())?;
+        assert!(matches!(
+            load_dataset(&store, CURRENT_DATASET),
+            Err(DatasetLookupError::NotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn newer_snapshot_metadata_wins_over_an_older_manifest_upsert() -> Result<(), String> {
+        let store = memory_store();
+        let scope = Some(scan_scope(Some("PUBLIC"), None));
+        persist_inventory(&store, "demo", "old", 1, scope.clone(), true)?;
+        let old_record = store
+            .cache
+            .dataset_manifest(CURRENT_DATASET)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "old manifest is missing".to_owned())?;
+        let (input, mut snapshot) = inventory("demo", "new", scope, true);
+        snapshot.datasets[0].default_limit = 42;
+        persist_snapshot(&*store.cache, &input, &snapshot, 2).map_err(|error| error.to_string())?;
+        store
+            .cache
+            .upsert_dataset_manifest(old_record)
+            .map_err(|error| error.to_string())?;
+        let loaded = load_dataset(&store, CURRENT_DATASET)
+            .map_err(|_| "current dataset failed to resolve".to_owned())?;
+        assert_eq!(loaded.snapshot_record.snapshot_id, "new");
+        assert_eq!(loaded.manifest.default_limit, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn later_persistence_of_an_older_scan_cannot_resurrect_a_removed_dataset() -> Result<(), String>
+    {
+        let store = memory_store();
+        let scope = Some(scan_scope(Some("PUBLIC"), None));
+        persist_inventory(&store, "demo", "new", 20, scope.clone(), false)?;
+        persist_inventory(&store, "demo", "old", 10, scope, true)?;
+        assert!(matches!(
+            load_dataset(&store, CURRENT_DATASET),
+            Err(DatasetLookupError::NotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn equal_timestamp_snapshot_order_matches_the_cache_contract() -> Result<(), String> {
+        let store = memory_store();
+        let scope = Some(scan_scope(Some("PUBLIC"), None));
+        persist_inventory(&store, "demo", "a", 10, scope.clone(), true)?;
+        persist_inventory(&store, "demo", "z", 10, scope, false)?;
+        assert!(matches!(
+            load_dataset(&store, CURRENT_DATASET),
+            Err(DatasetLookupError::NotFound { .. })
+        ));
+        Ok(())
     }
 
     #[test]

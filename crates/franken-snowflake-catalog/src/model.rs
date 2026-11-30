@@ -15,6 +15,11 @@ pub struct CatalogSnapshot {
     pub schema_version: String,
     /// Snapshot-wide provenance.
     pub provenance: Provenance,
+    /// Exact scope of an Information Schema scan, when known. Legacy snapshots
+    /// omit this field: their human-readable provenance fingerprint cannot
+    /// distinguish an omitted scope from a quoted identifier named `*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_scope: Option<CatalogDiscoveryScope>,
     /// User-facing dataset manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datasets: Vec<DatasetManifest>,
@@ -56,6 +61,7 @@ impl CatalogSnapshot {
         Self {
             schema_version: SCHEMA_VERSION.to_owned(),
             provenance,
+            discovery_scope: None,
             datasets: Vec::new(),
             columns: Vec::new(),
             operators: Vec::new(),
@@ -100,6 +106,23 @@ impl CatalogSnapshot {
     pub fn diff_from(&self, base: &Self) -> crate::diff::CatalogDiff {
         crate::diff::diff_snapshots(base, self)
     }
+}
+
+/// Exact discovery bounds and whether the table/view inventory is complete.
+/// Relation discovery may be partial independently of this inventory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogDiscoveryScope {
+    /// An explicitly scanned database. `None` uses the session database and
+    /// does not prove coverage of every database in the account.
+    pub database: Option<String>,
+    /// A particular schema, or every visible schema in the scanned database.
+    pub schema: Option<String>,
+    /// A particular object, or every visible table/view in the schema scope.
+    pub object: Option<String>,
+    /// Every TABLES partition and row arrived with a decodable object identity.
+    /// Only complete inventories can establish that an older dataset vanished.
+    #[serde(default)]
+    pub tables_complete: bool,
 }
 
 /// Exact three-part identity of a catalog object (table, view, stage, file
@@ -741,6 +764,33 @@ mod tests {
         assert_eq!(time_field.map(|f| f.column.as_str()), Some("CREATED_AT"));
 
         assert!(manifest.field_by_role(FieldRole::Feature).is_none());
+    }
+
+    #[test]
+    fn legacy_snapshots_have_unknown_discovery_scope() -> Result<(), serde_json::Error> {
+        let snapshot = CatalogSnapshot::empty(sample_provenance());
+        let value = serde_json::to_value(&snapshot)?;
+        assert!(value.get("discovery_scope").is_none());
+        let round_trip: CatalogSnapshot = serde_json::from_value(value)?;
+        assert!(round_trip.discovery_scope.is_none());
+
+        let mut value = serde_json::to_value(&snapshot)?;
+        value["discovery_scope"] = serde_json::json!({
+            "database": "DB.with.dots",
+            "schema": "*",
+            "object": "*"
+        });
+        let round_trip: CatalogSnapshot = serde_json::from_value(value)?;
+        assert_eq!(
+            round_trip.discovery_scope,
+            Some(CatalogDiscoveryScope {
+                database: Some("DB.with.dots".to_owned()),
+                schema: Some("*".to_owned()),
+                object: Some("*".to_owned()),
+                tables_complete: false,
+            })
+        );
+        Ok(())
     }
 
     #[test]
