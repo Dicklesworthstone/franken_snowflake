@@ -3062,7 +3062,7 @@ mod tests {
                 let body = format!(
                     r#"{{"data":[{}]}}"#,
                     (0..rows)
-                        .map(|_| r#"["2024-01-02","ENTITY","2.50"]"#)
+                        .map(|_| r#"["18263","ENTITY"]"#)
                         .collect::<Vec<_>>()
                         .join(",")
                 );
@@ -3832,6 +3832,207 @@ mod tests {
                     "invalid data must not appear as received rows: {:?}",
                     observer.0
                 );
+            }
+        });
+    }
+
+
+    /// Counts what reaches both the decoded and zero-copy streaming paths.
+    struct IntegritySink {
+        batches: Vec<usize>,
+        raw: bool,
+    }
+
+    impl RowSink for IntegritySink {
+        fn accept(
+            &mut self,
+            _result_set: &ResultSet,
+            rows: Vec<Vec<Option<String>>>,
+        ) -> Result<(), SnowflakeError> {
+            self.batches.push(rows.len());
+            Ok(())
+        }
+
+        fn accept_raw_partitions(
+            &mut self,
+            _result_set: &ResultSet,
+            _raw_partitions: &[Vec<u8>],
+            row_count: usize,
+        ) -> Option<Result<(), SnowflakeError>> {
+            if self.raw {
+                self.batches.push(row_count);
+                Some(Ok(()))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_inline_results_cannot_escape_via_row_caps_or_streaming() {
+        asupersync::test_utils::run_test(|| async {
+            for invalid in [
+                "negative total",
+                "inconsistent total",
+                "negative later count",
+                "overflowing total",
+                "short row",
+                "long row",
+                "missing columns",
+            ] {
+                for polled in [false, true] {
+                    for raw in [false, true] {
+                        let mut body: serde_json::Value =
+                            serde_json::from_slice(&multi_partition_body(1, &[1]))
+                                .unwrap_or_default();
+                        match invalid {
+                            "negative total" => {
+                                body["resultSetMetaData"]["numRows"] = serde_json::json!(-1);
+                            }
+                            "inconsistent total" => {
+                                body["resultSetMetaData"]["numRows"] = serde_json::json!(99);
+                            }
+                            "negative later count" => {
+                                body["resultSetMetaData"]["numRows"] = serde_json::json!(0);
+                                body["resultSetMetaData"]["partitionInfo"][1]["rowCount"] =
+                                    serde_json::json!(-1);
+                            }
+                            "overflowing total" => {
+                                body["resultSetMetaData"]["numRows"] = serde_json::json!(i64::MAX);
+                                body["resultSetMetaData"]["partitionInfo"][1]["rowCount"] =
+                                    serde_json::json!(i64::MAX);
+                            }
+                            "short row" => body["data"] = serde_json::json!([[]]),
+                            "long row" => {
+                                body["data"] = serde_json::json!([["first", "private-cell"]]);
+                            }
+                            "missing columns" => {
+                                body["resultSetMetaData"]["rowType"] = serde_json::json!([]);
+                            }
+                            _ => unreachable!("all cases are listed above"),
+                        }
+                        let body = serde_json::to_vec(&body).unwrap_or_default();
+                        let transport = if polled {
+                            let transport = FakeTransport::new(Scripted::Ok(
+                                StatusClass::Running,
+                                RESP_202.to_vec(),
+                            ));
+                            transport
+                                .polls
+                                .borrow_mut()
+                                .push(Scripted::Ok(StatusClass::Completed, body));
+                            transport
+                        } else {
+                            FakeTransport::new(Scripted::Ok(StatusClass::Completed, body))
+                        };
+                        let cx = Cx::for_testing();
+                        let mut auth = fake_auth();
+                        let mut sink = IntegritySink {
+                            batches: Vec::new(),
+                            raw,
+                        };
+                        let mut observer = CollectingObserver::default();
+                        let (outcome, stats) = run_statement_hooked(
+                            &cx,
+                            &transport,
+                            &mut auth,
+                            SubmitStatementRequest::new("select 1"),
+                            SubmitQueryParams::default(),
+                            fast_poll_plan(5).with_row_cap(Some(1)),
+                            StatementHooks {
+                                sink: Some(&mut sink),
+                                observer: Some(&mut observer),
+                            },
+                        )
+                        .await;
+                        assert!(
+                            matches!(&outcome, SnowflakeOutcome::Err(error)
+                                if error.code == SnowflakeErrorCode::UpstreamError),
+                            "{invalid}, polled={polled}, raw={raw}: {outcome:?}"
+                        );
+                        assert!(sink.batches.is_empty(), "{invalid}: {:?}", sink.batches);
+                        assert_eq!(stats.partitions_fetched, 0);
+                        assert!(transport.events().is_empty());
+                        assert!(
+                            observer.0.iter().all(|event| !matches!(
+                                event,
+                                DriverEvent::PartitionFetched { .. }
+                                    | DriverEvent::Completed { .. }
+                            )),
+                            "invalid inline data must never be reported as delivered: {:?}",
+                            observer.0
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn malformed_fetched_rows_never_reach_either_streaming_path() {
+        asupersync::test_utils::run_test(|| async {
+            for rows in [
+                serde_json::json!([["valid-prefix"], []]),
+                serde_json::json!([["valid-prefix"], ["first", "private-cell"]]),
+            ] {
+                for raw in [false, true] {
+                    let transport = FakeTransport::new(Scripted::Ok(
+                        StatusClass::Completed,
+                        multi_partition_body(1, &[2, 1]),
+                    ));
+                    transport.script_partition(
+                        1,
+                        Scripted::Ok(
+                            StatusClass::Completed,
+                            serde_json::to_vec(&serde_json::json!({ "data": rows.clone() }))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                    let cx = Cx::for_testing();
+                    let mut auth = fake_auth();
+                    let mut sink = IntegritySink {
+                        batches: Vec::new(),
+                        raw,
+                    };
+                    let mut observer = CollectingObserver::default();
+                    let (outcome, stats) = run_statement_hooked(
+                        &cx,
+                        &transport,
+                        &mut auth,
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5)
+                            .with_partition_concurrency(1)
+                            .with_row_cap(Some(2)),
+                        StatementHooks {
+                            sink: Some(&mut sink),
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Err(error)
+                            if error.code == SnowflakeErrorCode::UpstreamError),
+                        "raw={raw}: {outcome:?}"
+                    );
+                    assert_eq!(
+                        sink.batches,
+                        vec![1],
+                        "only the validated inline partition may reach the sink"
+                    );
+                    assert_eq!(stats.partitions_fetched, 1);
+                    assert_eq!(transport.events(), vec!["start1", "done1"]);
+                    assert_eq!(transport.orphan_cancels.borrow().len(), 1);
+                    assert!(
+                        observer.0.iter().all(|event| !matches!(
+                            event,
+                            DriverEvent::PartitionFetched { index: 1.., .. }
+                                | DriverEvent::Completed { .. }
+                        )),
+                        "malformed fetched rows must never be reported as delivered: {:?}",
+                        observer.0
+                    );
+                }
             }
         });
     }
@@ -5189,7 +5390,7 @@ mod tests {
                 let body = format!(
                     r#"{{"data":[{}]}}"#,
                     (0..rows)
-                        .map(|_| r#"["2024-01-02","ENTITY","2.50"]"#)
+                        .map(|_| r#"["18263","ENTITY"]"#)
                         .collect::<Vec<_>>()
                         .join(",")
                 );

@@ -310,7 +310,8 @@ pub enum LifecycleErrorCode {
     UnexpectedStatus,
     /// The poll quota was exhausted while the statement was still running.
     PollQuotaExhausted,
-    /// Assembled row count did not match `resultSetMetaData.numRows`.
+    /// Row counts disagree with `numRows` or `partitionInfo`, or that metadata
+    /// contains invalid counts.
     PartitionRowMismatch,
     /// Snowflake marked the result set too large (code `391908`): the
     /// response does not include all of it.
@@ -570,9 +571,9 @@ impl StatementMachine {
     ///
     /// # Errors
     /// [`LifecycleError`] on decode failure, a non-`200` status, an out-of-order
-    /// partition, a per-partition row count that disagrees with
-    /// `partitionInfo[*].rowCount`, or a final row count that disagrees with
-    /// `numRows`.
+    /// partition, a row width that disagrees with `rowType`, a per-partition
+    /// row count that disagrees with `partitionInfo[*].rowCount`, or a final
+    /// row count that disagrees with `numRows`.
     pub fn on_partition(
         &mut self,
         class: ResponseClass,
@@ -621,6 +622,7 @@ impl StatementMachine {
             })?;
         let mut partition_rows = parse_partition_rows(raw_slice)?;
         validate_partition_row_count(&result_set, partition, partition_rows.len())?;
+        validate_row_widths(&result_set, partition, &partition_rows)?;
         raw_partitions.push(raw_slice.to_vec());
         rows.append(&mut partition_rows);
         let upcoming = next.saturating_add(1);
@@ -692,6 +694,9 @@ impl StatementMachine {
         result_set: ResultSet,
         inline_raw_partition: Vec<u8>,
     ) -> Result<Progress, LifecycleError> {
+        // This response has ended execution. An invalid result must close the
+        // machine too, without leaving any previously assembled rows available.
+        self.phase = Phase::Done;
         // "If the `code` field in the response is set to `391908`, the result
         // set is too large, and the response does not include the entire
         // result set" (SQL API reference, POST /api/v2/statements, 200;
@@ -726,9 +731,11 @@ impl StatementMachine {
                 total_partitions: 1,
             }));
         }
+        validate_result_metadata(&result_set)?;
+        validate_partition_row_count(&result_set, 0, result_set.data.len())?;
+        validate_row_widths(&result_set, 0, &result_set.data)?;
         let total = partition_total(&result_set);
         let rows = result_set.data.clone();
-        validate_partition_row_count(&result_set, 0, rows.len())?;
         if total <= 1 {
             self.phase = Phase::Done;
             // Apply the same aggregate integrity check as the multi-partition path:
@@ -793,6 +800,77 @@ pub fn parse_partition_rows(body: &[u8]) -> Result<Vec<Vec<Option<String>>>, Lif
     scanner
         .decode_partition_rows(body)
         .map_err(|error| LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string()))
+}
+
+/// Validate all advertised counts before exposing even the inline partition:
+/// a row cap or streaming sink may finish before later partitions are fetched.
+///
+/// Snowflake defines `numRows` as the total result rows and `partitionInfo` as
+/// the complete list, starting with the inline partition. The multi-statement
+/// parent's status-only data is exempted by the caller.
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/reference>
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses>
+/// (consulted 2026-11-30).
+fn validate_result_metadata(result_set: &ResultSet) -> Result<(), LifecycleError> {
+    let metadata = &result_set.result_set_meta_data;
+    if metadata.num_rows < 0 {
+        return Err(LifecycleError::new(
+            LifecycleErrorCode::PartitionRowMismatch,
+            "numRows is negative",
+        ));
+    }
+    if metadata.partition_info.is_empty() {
+        return Ok(());
+    }
+
+    let mut declared_rows = 0_i64;
+    for (partition, info) in metadata.partition_info.iter().enumerate() {
+        if info.row_count < 0 {
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::PartitionRowMismatch,
+                format!("partition {partition} rowCount is negative"),
+            ));
+        }
+        declared_rows = declared_rows.checked_add(info.row_count).ok_or_else(|| {
+            LifecycleError::new(
+                LifecycleErrorCode::PartitionRowMismatch,
+                "partitionInfo row counts exceed the range of numRows",
+            )
+        })?;
+    }
+    if declared_rows != metadata.num_rows {
+        return Err(LifecycleError::new(
+            LifecycleErrorCode::PartitionRowMismatch,
+            format!(
+                "partitionInfo declares {declared_rows} rows but numRows is {}",
+                metadata.num_rows
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Every row must have exactly the columns described by `rowType`. Validate
+/// the whole partition before it enters either the decoded or raw row buffers.
+/// Diagnostics name only positions and counts, never returned cell values.
+fn validate_row_widths(
+    result_set: &ResultSet,
+    partition: u32,
+    rows: &[Vec<Option<String>>],
+) -> Result<(), LifecycleError> {
+    let expected = result_set.result_set_meta_data.row_type.len();
+    for (row_index, row) in rows.iter().enumerate() {
+        if row.len() != expected {
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::DecodeFailed,
+                format!(
+                    "partition {partition} row {row_index} has {} columns but rowType declares {expected}",
+                    row.len()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_partition_row_count(
@@ -1220,15 +1298,14 @@ mod tests {
     }
 
     #[test]
-    fn row_count_mismatch_is_rejected() {
+    fn partition_metadata_total_mismatch_is_rejected_before_fetch() {
         let terminal = br#"{"resultSetMetaData":{"numRows":99,"format":"jsonv2",
             "rowType":[{"name":"A","type":"TEXT","nullable":false}],
             "partitionInfo":[{"rowCount":1,"compressedSize":1,"uncompressedSize":1},
                              {"rowCount":1,"compressedSize":1,"uncompressedSize":1}]},
             "data":[["x"]],"code":"090001","statementHandle":"hp"}"#;
         let mut machine = StatementMachine::new(PollPlan::default());
-        let _ = machine.on_submit(ResponseClass::Completed, terminal);
-        let result = machine.on_partition(ResponseClass::Completed, 1, br#"[["y"]]"#);
+        let result = machine.on_submit(ResponseClass::Completed, terminal);
         assert!(matches!(
             result,
             Err(LifecycleError {
@@ -1324,5 +1401,214 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn integrity_result_body(
+        num_rows: i64,
+        counts: Option<&[i64]>,
+        columns: usize,
+        rows: serde_json::Value,
+    ) -> Vec<u8> {
+        let mut metadata = serde_json::json!({
+            "numRows": num_rows,
+            "format": "jsonv2",
+            "rowType": (0..columns).map(|column| serde_json::json!({
+                "name": format!("C{column}"),
+                "type": "TEXT",
+                "nullable": true
+            })).collect::<Vec<_>>()
+        });
+        if let Some(counts) = counts {
+            metadata["partitionInfo"] = serde_json::json!(
+                counts.iter().map(|count| serde_json::json!({
+                    "rowCount": count
+                })).collect::<Vec<_>>()
+            );
+        }
+        serde_json::to_vec(&serde_json::json!({
+            "resultSetMetaData": metadata,
+            "data": rows,
+            "code": "090001",
+            "statementHandle": "h"
+        }))
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn invalid_partition_metadata_cannot_be_hidden_by_row_caps() {
+        for (num_rows, counts) in [
+            (-1, vec![1, 1]),
+            (99, vec![1, 1]),
+            (0, vec![1, -1]),
+            (1, vec![-1, 2]),
+            (i64::MAX, vec![1, i64::MAX]),
+        ] {
+            let body = integrity_result_body(
+                num_rows,
+                Some(&counts),
+                1,
+                serde_json::json!([["inline"]]),
+            );
+            for polled in [false, true] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default().with_row_cap(Some(1)));
+                let result = if polled {
+                    assert!(matches!(
+                        machine.on_submit(
+                            ResponseClass::Running,
+                            br#"{"code":"333334","statementHandle":"h"}"#,
+                        ),
+                        Ok(Progress::PollAgain(_))
+                    ));
+                    machine.on_poll(ResponseClass::Completed, &body)
+                } else {
+                    machine.on_submit(ResponseClass::Completed, &body)
+                };
+                assert!(
+                    matches!(
+                        result,
+                        Err(LifecycleError {
+                            code: LifecycleErrorCode::PartitionRowMismatch,
+                            ..
+                        })
+                    ),
+                    "invalid metadata must be refused before any row cap: {result:?}"
+                );
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
+                assert!(machine.complete_early().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn inline_row_widths_are_validated_before_any_rows_are_exposed() {
+        for (columns, rows) in [
+            (1, serde_json::json!([[]])),
+            (1, serde_json::json!([["first", "private-cell"]])),
+            (0, serde_json::json!([["private-cell"]])),
+        ] {
+            for counts in [vec![1], vec![1, 1]] {
+                let body = integrity_result_body(
+                    counts.iter().sum(),
+                    Some(&counts),
+                    columns,
+                    rows.clone(),
+                );
+                let mut machine =
+                    StatementMachine::new(PollPlan::default().with_row_cap(Some(1)));
+                let error = machine
+                    .on_submit(ResponseClass::Completed, &body)
+                    .expect_err("a malformed row must not complete or enter assembly");
+                assert_eq!(error.code, LifecycleErrorCode::DecodeFailed);
+                assert!(error.message.contains("partition 0 row 0"));
+                assert!(!error.message.contains("private-cell"));
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
+                assert!(machine.complete_early().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_fetched_row_rejects_the_entire_partition_before_drain() {
+        let terminal =
+            integrity_result_body(4, Some(&[1, 2, 1]), 1, serde_json::json!([["inline"]]));
+        for rows in [
+            serde_json::json!([["valid-prefix"], []]),
+            serde_json::json!([["valid-prefix"], ["first", "private-cell"]]),
+        ] {
+            for object_form in [false, true] {
+                let body = if object_form {
+                    serde_json::to_vec(&serde_json::json!({ "data": rows.clone() }))
+                } else {
+                    serde_json::to_vec(&rows)
+                }
+                .unwrap_or_default();
+                let mut machine = StatementMachine::new(PollPlan::default());
+                assert!(matches!(
+                    machine.on_submit(ResponseClass::Completed, &terminal),
+                    Ok(Progress::FetchPartition { partition: 1, .. })
+                ));
+                assert_eq!(machine.drain_raw_partitions().len(), 1);
+                assert_eq!(machine.drain_rows().len(), 1);
+
+                let error = machine
+                    .on_partition(ResponseClass::Completed, 1, &body)
+                    .expect_err("no row in a malformed partition may reach the sink");
+                assert_eq!(error.code, LifecycleErrorCode::DecodeFailed);
+                assert!(error.message.contains("partition 1 row 1"));
+                assert!(!error.message.contains("private-cell"));
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
+                assert!(machine.complete_early().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_partition_info_empty_results_and_null_cells_remain_valid() {
+        for (num_rows, columns, rows) in [
+            (0, 0, serde_json::json!([])),
+            (1, 0, serde_json::json!([[]])),
+            (2, 2, serde_json::json!([["first", null], [null, "last"]])),
+        ] {
+            for counts in [None, Some(vec![num_rows])] {
+                let body =
+                    integrity_result_body(num_rows, counts.as_deref(), columns, rows.clone());
+                let mut machine = StatementMachine::new(PollPlan::default());
+                let result = machine.on_submit(ResponseClass::Completed, &body);
+                assert!(
+                    matches!(&result, Ok(Progress::Complete(done))
+                        if i64::try_from(done.rows.len()).ok() == Some(num_rows)),
+                    "valid result rejected: {result:?}"
+                );
+            }
+        }
+
+        let terminal =
+            integrity_result_body(2, Some(&[1, 0, 1]), 2, serde_json::json!([["first", null]]));
+        let mut machine = StatementMachine::new(PollPlan::default());
+        assert!(matches!(
+            machine.on_submit(ResponseClass::Completed, &terminal),
+            Ok(Progress::FetchPartition { partition: 1, .. })
+        ));
+        assert_eq!(machine.drain_rows(), vec![vec![Some("first".to_owned()), None]]);
+        assert!(matches!(
+            machine.on_partition(ResponseClass::Completed, 1, br#"[]"#),
+            Ok(Progress::FetchPartition { partition: 2, .. })
+        ));
+        let result = machine.on_partition(
+            ResponseClass::Completed,
+            2,
+            br#"{"data":[[null,"last"]]}"#,
+        );
+        assert!(
+            matches!(&result, Ok(Progress::Complete(done))
+                if done.rows == vec![vec![None, Some("last".to_owned())]]),
+            "valid nullable rows must survive drained and empty partitions: {result:?}"
+        );
+    }
+
+    #[test]
+    fn multi_statement_parent_status_rows_are_not_reconciled_as_child_results() {
+        // The documented parent envelope has status-only data and partition
+        // counts belonging to its children; each child is validated separately.
+        let body = integrity_result_body(
+            99,
+            Some(&[12, 23]),
+            1,
+            serde_json::json!([["Multiple statements executed successfully."]]),
+        );
+        let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        body["statementHandles"] = serde_json::json!(["child1", "child2"]);
+        let body = serde_json::to_vec(&body).unwrap_or_default();
+        let mut machine = StatementMachine::new(PollPlan::default());
+        let result = machine.on_submit(ResponseClass::Completed, &body);
+        assert!(
+            matches!(&result, Ok(Progress::Complete(done))
+                if done.rows.len() == 1 && done.total_partitions == 1),
+            "the parent status envelope is not a child result: {result:?}"
+        );
     }
 }
