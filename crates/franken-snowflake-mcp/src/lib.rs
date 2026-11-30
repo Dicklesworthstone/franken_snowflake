@@ -1034,7 +1034,8 @@ mod fastmcp_surface {
     }
 
     /// Parameters shared by `query_plan` and `query_run`: raw `sql` or dataset
-    /// mode (`dataset_id` plus axis flags); `run` adds the session flags.
+    /// mode (`dataset_id` plus axis flags). Raw plans accept the same session
+    /// overrides and binding handle as execution, without network access.
     fn query_params(run: bool) -> Vec<ParamSpec> {
         let mut params = vec![
             ParamSpec::string(
@@ -1064,7 +1065,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "to",
-                "Dataset mode: exclusive upper bound on the time index.",
+                "Dataset mode: inclusive upper bound on the time index.",
                 false,
             ),
             ParamSpec::string(
@@ -1084,29 +1085,55 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "limit",
-                "Row limit: dataset mode pushes it down; raw mode caps the rows emitted and fetched (default 1000, max 100000).",
+                "Row limit: dataset mode pushes it down; raw mode caps emitted rows and stops subsequent partition fetches (whole partitions may exceed the target; default 1000, max 100000).",
                 false,
             ),
         ];
+        params.extend([
+            ParamSpec::string(
+                "role",
+                if run {
+                    "Session role override."
+                } else {
+                    "Raw SQL plans only: session role override."
+                },
+                false,
+            ),
+            ParamSpec::string(
+                "warehouse",
+                if run {
+                    "Session warehouse override."
+                } else {
+                    "Raw SQL plans only: session warehouse override."
+                },
+                false,
+            ),
+            ParamSpec::string(
+                "statement_timeout",
+                if run {
+                    "SQL API statement timeout in seconds (1..86400)."
+                } else {
+                    "Raw SQL plans only: SQL API statement timeout in seconds (1..86400)."
+                },
+                false,
+            ),
+            ParamSpec::string(
+                "query_tag",
+                if run {
+                    "QUERY_TAG session parameter for this run."
+                } else {
+                    "Raw SQL plans only: QUERY_TAG for the planned run."
+                },
+                false,
+            ),
+            ParamSpec::string(
+                "bindings_env",
+                "Env var name holding positional typed bindings as JSON (raw mode).",
+                false,
+            ),
+        ]);
         if run {
             params.extend([
-                ParamSpec::string("role", "Session role override.", false),
-                ParamSpec::string("warehouse", "Session warehouse override.", false),
-                ParamSpec::string(
-                    "statement_timeout",
-                    "SQL API statement timeout in seconds.",
-                    false,
-                ),
-                ParamSpec::string(
-                    "query_tag",
-                    "QUERY_TAG session parameter for this run.",
-                    false,
-                ),
-                ParamSpec::string(
-                    "bindings_env",
-                    "Env var name holding positional typed bindings as JSON (raw mode).",
-                    false,
-                ),
                 ParamSpec::boolean(
                     "require_live",
                     "Set true to enforce a hard refusal if live transport is unavailable.",
@@ -1172,19 +1199,19 @@ mod fastmcp_surface {
                 args.push(value);
             }
         }
-        if verb == "run" {
-            for (key, flag) in [
-                ("role", "--role"),
-                ("warehouse", "--warehouse"),
-                ("statement_timeout", "--statement-timeout"),
-                ("query_tag", "--query-tag"),
-                ("bindings_env", "--bindings-env"),
-            ] {
-                if let Some(value) = optional_string(arguments, key)? {
-                    args.push(flag.to_string());
-                    args.push(value);
-                }
+        for (key, flag) in [
+            ("role", "--role"),
+            ("warehouse", "--warehouse"),
+            ("statement_timeout", "--statement-timeout"),
+            ("query_tag", "--query-tag"),
+            ("bindings_env", "--bindings-env"),
+        ] {
+            if let Some(value) = optional_string(arguments, key)? {
+                args.push(flag.to_string());
+                args.push(value);
             }
+        }
+        if verb == "run" {
             if optional_bool(arguments, "require_live")?.unwrap_or(false) {
                 args.push("--require-live".to_string());
             }
@@ -1878,16 +1905,29 @@ mod fastmcp_surface {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
             );
-            // `role` is a query_run argument; query_plan refuses it instead of
-            // dropping it.
-            let refused = ReadVerb::QueryPlan
-                .cli_args(&json!({"profile": "demo", "sql": "select 1", "role": "ANALYST"}));
-            match refused {
-                Err(error) => assert!(
-                    error.message.contains("`query_plan` does not take `role`"),
-                    "{error:?}"
-                ),
-                Ok(args) => return Err(format!("role on query_plan was accepted: {args:?}")),
+            // Raw plans carry every execution-setting override to the shared
+            // CLI resolver; none is silently discarded.
+            let raw_plan = ReadVerb::QueryPlan
+                .cli_args(&json!({
+                    "profile": "demo", "sql": "select ?", "role": "ANALYST",
+                    "warehouse": "COMPUTE_WH", "limit": "4", "statement_timeout": "30",
+                    "query_tag": "planned", "bindings_env": "PLAN_BINDS"
+                }))
+                .map_err(|e| format!("{e:?}"))?;
+            for (flag, value) in [
+                ("--role", "ANALYST"),
+                ("--warehouse", "COMPUTE_WH"),
+                ("--limit", "4"),
+                ("--statement-timeout", "30"),
+                ("--query-tag", "planned"),
+                ("--bindings-env", "PLAN_BINDS"),
+            ] {
+                assert!(
+                    raw_plan
+                        .windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == value),
+                    "{raw_plan:?}"
+                );
             }
             let plan = ReadVerb::QueryPlan
                 .cli_args(&json!({"profile": "demo", "sql": "select 1"}))

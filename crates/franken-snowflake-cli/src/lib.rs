@@ -131,6 +131,7 @@ enum Command {
     QueryPlan {
         profile: Option<String>,
         sql: Option<String>,
+        options: QueryRunOptions,
         dataset: Option<dataset_mode::DatasetQuerySpec>,
     },
     QueryRun {
@@ -509,7 +510,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.plan",
-        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>] [--limit <n>]) --json",
+        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>]) [--limit <n>] --json",
         output_contract_id: "fsnow.query.plan.v1",
         description: "Validate and explain a read-only SQL plan without submitting it.",
         read_only: true,
@@ -1231,9 +1232,33 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
         }
         Some("plan") => {
             let dataset = dataset_spec(args, output, "query.plan", "fsnow.query.plan.v1")?;
+            if dataset.is_some()
+                && [
+                    "--role",
+                    "--warehouse",
+                    "--statement-timeout",
+                    "--bindings-env",
+                    "--query-tag",
+                ]
+                .iter()
+                .any(|flag| flag_present(args, flag))
+            {
+                return Err(usage_error(
+                    output,
+                    "query.plan",
+                    "fsnow.query.plan.v1",
+                    "Session and binding options on `query plan` require raw --sql mode; dataset plans derive their bindings and guardrails from the manifest.",
+                    vec![
+                        "franken-snowflake query plan --dataset <dataset-id> --limit <rows> --json"
+                            .to_owned(),
+                    ],
+                    vec![],
+                ));
+            }
             Ok(Command::QueryPlan {
                 profile: resolve_profile(value_after(args, "--profile")),
                 sql: raw_value_after(args, "--sql"),
+                options: query_run_options(args),
                 dataset,
             })
         }
@@ -1755,10 +1780,11 @@ fn dispatch(invocation: Invocation) -> Outcome {
         Command::QueryPlan {
             profile,
             sql,
+            options,
             dataset,
         } => match dataset {
             Some(spec) => dataset_mode::dataset_plan_outcome(invocation.output, request_id, spec),
-            None => query_plan_outcome(invocation.output, request_id, profile, sql),
+            None => query_plan_outcome(invocation.output, request_id, profile, sql, &options),
         },
         Command::QueryRun {
             profile,
@@ -2937,7 +2963,19 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                     "Exactly one SQL statement (--sql); exclusive with dataset",
                 ),
             ];
-            inputs.extend(dataset_mode_inputs());
+            inputs.extend(dataset_mode_inputs().into_iter().map(|mut spec| {
+                if spec.name == "limit" {
+                    spec.description = "Raw mode: emitted-row cap and partition fetch target, 1..=100000 (default 1000); dataset mode: pushed-down row limit (--limit)";
+                }
+                spec
+            }));
+            inputs.extend([
+                input("role", "string", false, "Raw mode: session role override (--role)"),
+                input("warehouse", "string", false, "Raw mode: session warehouse override (--warehouse)"),
+                input("statement_timeout", "integer", false, "Raw mode: SQL API statement timeout in seconds, 1..=86400 (--statement-timeout; else profile, else 60)"),
+                input("bindings_env", "string", false, "Raw mode: env var holding typed positional bindings (--bindings-env); validates values but reports only their types"),
+                input("query_tag", "string", false, "Raw mode: QUERY_TAG override for the planned run (--query-tag)"),
+            ]);
             inputs.push(OUTPUT_INPUT);
             inputs
         }
@@ -4084,6 +4122,7 @@ fn query_plan_outcome(
     request_id: String,
     profile: Option<String>,
     sql: Option<String>,
+    options: &QueryRunOptions,
 ) -> Outcome {
     if profile.is_none() {
         return usage_error(
@@ -4162,34 +4201,68 @@ fn query_plan_outcome(
         );
     }
 
+    let plan = match query_options::raw_execution_plan(
+        profile.as_deref().unwrap_or_default(),
+        &sql_text,
+        options,
+        &|name| std::env::var(name).ok(),
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let mut envelope = base_envelope(
+                false,
+                "error",
+                "query.plan",
+                "fsnow.query.plan.v1",
+                request_id,
+                json_object(vec![]),
+            );
+            envelope.profile_id = profile;
+            envelope.error = Some(error_info(error.code, error.message, vec![]));
+            envelope.safe_next_commands = vec!["franken-snowflake capabilities --json".to_owned()];
+            return Outcome {
+                status: error.code.exit_code(),
+                body: Body::Envelope { envelope, format },
+            };
+        }
+    };
+    let mut data = Json::from_serde(plan);
+    if let Json::Object(fields) = &mut data {
+        fields.extend(
+            vec![
+                ("profile_id", option_json(profile.clone())),
+                ("statement_kind", json_string("read")),
+                ("provider_network", Json::Bool(false)),
+                ("will_submit", Json::Bool(false)),
+                ("requires_live_transport", Json::Bool(false)),
+                // Preserve SQL literals, quoted identifiers and line comments.
+                ("normalized_sql_preview", json_string(sql_text.clone())),
+                (
+                    "plan_steps",
+                    string_array(vec![
+                        "validate the read-only statement and typed bindings".to_owned(),
+                        "resolve row cap, session settings and server timeout without credentials"
+                            .to_owned(),
+                        "submit the original SQL with a fresh idempotency request id when run"
+                            .to_owned(),
+                    ]),
+                ),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value)),
+        );
+    }
     success_with_profile(
         format,
         "query.plan",
         "fsnow.query.plan.v1",
         request_id,
         profile.clone(),
-        json_object(vec![
-            ("profile_id", option_json(profile.clone())),
-            ("statement_kind", json_string("read")),
-            ("provider_network", Json::Bool(false)),
-            ("will_submit", Json::Bool(false)),
-            ("requires_live_transport", Json::Bool(false)),
-            (
-                "normalized_sql_preview",
-                json_string(compact_sql(&sql_text)),
-            ),
-            (
-                "plan_steps",
-                string_array(vec![
-                    "parse SQL safety class".to_string(),
-                    "attach request_id as SQL API idempotency key".to_string(),
-                    "submit through live SQL API transport when profile credentials are available"
-                        .to_string(),
-                ]),
-            ),
-        ]),
-        vec![],
-        vec![run_hint(profile.as_deref(), &sql_text)],
+        data,
+        vec![json_string(
+            "Raw SQL keeps its server-side result size. --limit bounds emitted rows and stops subsequent partition fetches; whole partitions may exceed the fetch target. Include a SQL LIMIT to bound rows produced by Snowflake.",
+        )],
+        vec![planned_run_hint(profile.as_deref(), &sql_text, options)],
     )
 }
 
@@ -4212,6 +4285,30 @@ fn run_hint(profile: Option<&str>, sql: &str) -> String {
         shell_argument(profile.unwrap_or("<profile>")),
         sql_for_command(sql)
     )
+}
+
+/// Preserve every planned override in the next command without exposing bind
+/// values: only the environment variable's name is carried across.
+fn planned_run_hint(profile: Option<&str>, sql: &str, options: &QueryRunOptions) -> String {
+    let mut command = format!(
+        "franken-snowflake query run --profile {} --sql {}",
+        shell_argument(profile.unwrap_or("<profile>")),
+        sql_for_command(sql)
+    );
+    for (flag, value) in [
+        ("--limit", &options.limit),
+        ("--role", &options.role),
+        ("--warehouse", &options.warehouse),
+        ("--statement-timeout", &options.statement_timeout),
+        ("--bindings-env", &options.bindings_env),
+        ("--query-tag", &options.query_tag),
+    ] {
+        if let Some(value) = value {
+            command.push_str(&format!(" {flag} {}", shell_argument(value)));
+        }
+    }
+    command.push_str(" --json");
+    command
 }
 
 // `query plan` form carrying the agent's actual profile but a neutral example
@@ -6481,6 +6578,7 @@ mod catalog_surface;
 mod dataset_mode;
 mod health;
 mod local_store;
+mod query_options;
 
 fn toon_output_available() -> bool {
     cfg!(feature = "toon")
@@ -6715,13 +6813,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn successful_query_plan_emits_an_exact_runnable_followup() -> Result<(), String> {
-        let profile = "demo $(printf changed)";
+        // A successful plan uses an executable profile id. Adversarial profile
+        // quoting is covered independently by the command-quoting tests.
+        let profile = "demo-profile";
         let sql = "select 'left  right; $(printf changed)' as \"quoted value\", $$a\nb$$ as value -- keep this newline\nfrom \"data's table\"";
         let outcome = execute(
-            ["query", "plan", "--profile", profile, "--sql", sql, "--json"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            [
+                "query",
+                "plan",
+                "--profile",
+                profile,
+                "--sql",
+                sql,
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         );
         assert_eq!(outcome.status.code(), 0);
         let Body::Envelope { envelope, .. } = outcome.body else {
@@ -6769,10 +6877,9 @@ mod tests {
         let Body::Envelope { envelope, .. } = outcome.body else {
             return Err("export plan did not return an envelope".to_owned());
         };
-        let value: serde_json::Value = serde_json::from_str(
-            &render_json(&envelope_json(&envelope)),
-        )
-        .map_err(|error| error.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json(&envelope_json(&envelope)))
+                .map_err(|error| error.to_string())?;
         let plan_sql = value["data"]["plan_sql"]
             .as_str()
             .ok_or_else(|| "missing export SQL".to_owned())?;

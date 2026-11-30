@@ -82,6 +82,13 @@ use franken_snowflake_sqlapi::response::ResultSet;
 
 use crate::catalog_surface::{self, DATA_SOURCE_CACHE, ExportPlanSpec};
 use crate::local_store::{self, ExecutionFacts, ResultCompleteness, Store};
+pub(crate) use crate::query_options::ROW_EMIT_CAP;
+#[cfg(test)]
+use crate::query_options::{DEFAULT_STATEMENT_TIMEOUT_SECONDS, is_safe_env_name};
+use crate::query_options::{
+    MAX_ROW_EMIT_CAP, QueryTagPolicy, SessionOverrides, parse_limit, query_tag_policy,
+    resolve_statement_timeout, session_overrides, validate_identifier, validate_query_tag,
+};
 use crate::{
     Body, GraphOutput, Json, OutputFormat, QueryRunOptions, base_envelope, error_info, json_array,
     json_object, json_object_owned, json_string, option_json,
@@ -89,29 +96,11 @@ use crate::{
 
 mod parquet_export;
 
-/// Default SQL API statement timeout (seconds) requested per submit; a profile
-/// overrides it with `<PREFIX>_STATEMENT_TIMEOUT_SECONDS`, a run with
-/// `--statement-timeout`.
-const DEFAULT_STATEMENT_TIMEOUT_SECONDS: u32 = 60;
-/// Upper bound on a requested statement timeout (one day).
-const MAX_STATEMENT_TIMEOUT_SECONDS: u32 = 86_400;
 /// Poll budget if a profile does not override `<PREFIX>_MAX_POLLS`.
 const DEFAULT_MAX_POLLS: u32 = 120;
 /// How long past the statement timeout the client waits before cancelling on
 /// its own: a healthy server reports its own timeout first.
 const CLIENT_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
-/// Maximum rows materialized into a single response envelope by default. The
-/// driver still assembles the full result; this only bounds the JSON payload an
-/// agent sees. `--limit` overrides it up to [`MAX_ROW_EMIT_CAP`].
-pub const ROW_EMIT_CAP: usize = 1000;
-/// Hard ceiling for `--limit`.
-const MAX_ROW_EMIT_CAP: usize = 100_000;
-/// Keep caller-supplied bind payloads bounded before parsing or transport.
-const MAX_BINDINGS_JSON_BYTES: usize = 1_048_576;
-/// The connector materializes at most this many positional binds in one request.
-const MAX_BINDING_COUNT: usize = 1_000;
-/// Snowflake documents QUERY_TAG as a bounded session string.
-const MAX_QUERY_TAG_BYTES: usize = 2_000;
 /// Longest cancel-endpoint body preview echoed into an envelope.
 const CANCEL_BODY_PREVIEW_BYTES: usize = 512;
 
@@ -124,17 +113,6 @@ struct QueryRequestOptions {
     /// Stop fetching partitions once this many rows are assembled (the
     /// envelope's emit cap); `None` downloads every partition.
     row_cap: Option<usize>,
-}
-
-/// Per-run session overrides resolved from flags (validated) on top of the
-/// profile's env handles.
-#[derive(Clone, Debug, Default)]
-struct SessionOverrides {
-    database: Option<String>,
-    schema: Option<String>,
-    role: Option<String>,
-    warehouse: Option<String>,
-    statement_timeout: Option<u32>,
 }
 
 /// A column's name/type/nullability/precision/scale, projected from the
@@ -3427,11 +3405,10 @@ impl LiveConn {
                 TlsRootPolicy::ExplicitPemBundle(PathBuf::from(path))
             });
         let auth_profile = build_auth_profile(&prefix, &lane)?;
-        let statement_timeout_seconds = overrides
-            .statement_timeout
-            .or_else(|| env_u32(&name(&prefix, "STATEMENT_TIMEOUT_SECONDS")))
-            .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECONDS)
-            .clamp(1, MAX_STATEMENT_TIMEOUT_SECONDS);
+        let statement_timeout_seconds = resolve_statement_timeout(
+            overrides.statement_timeout,
+            env_value(&name(&prefix, "STATEMENT_TIMEOUT_SECONDS")).as_deref(),
+        );
 
         Ok(Self {
             profile: profile.to_owned(),
@@ -3480,11 +3457,7 @@ impl LiveConn {
     /// Snowflake's query history ties each statement back to its envelope:
     /// `fsnow:<command_id>:<request_id>` unless the profile fixes or disables it.
     fn tagged(mut self, command_id: &str, request_id: &str) -> Self {
-        self.query_tag = match &self.query_tag_policy {
-            QueryTagPolicy::Generated => Some(format!("fsnow:{command_id}:{request_id}")),
-            QueryTagPolicy::Fixed(tag) => Some(tag.clone()),
-            QueryTagPolicy::Off => None,
-        };
+        self.query_tag = self.query_tag_policy.for_request(command_id, request_id);
         self
     }
 
@@ -3495,94 +3468,6 @@ impl LiveConn {
             self.query_tag = Some(tag.to_owned());
         }
         self
-    }
-}
-
-/// How a profile's statements are tagged (`<PREFIX>_QUERY_TAG`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum QueryTagPolicy {
-    /// Unset: `fsnow:<command_id>:<request_id>`.
-    Generated,
-    /// A fixed tag for every statement.
-    Fixed(String),
-    /// `off`: no default tag.
-    Off,
-}
-
-fn query_tag_policy(raw: Option<&str>) -> Result<QueryTagPolicy, SnowflakeError> {
-    match raw.map(str::trim) {
-        None | Some("") => Ok(QueryTagPolicy::Generated),
-        Some(value) if value.eq_ignore_ascii_case("off") => Ok(QueryTagPolicy::Off),
-        Some(value) => validate_query_tag(value)
-            .map(QueryTagPolicy::Fixed)
-            .map_err(|_| {
-                SnowflakeError::new(
-                    SnowflakeErrorCode::ProfileInvalid,
-                    format!(
-                        "_QUERY_TAG must be `off` or 1..={MAX_QUERY_TAG_BYTES} bytes without control characters"
-                    ),
-                )
-            }),
-    }
-}
-
-/// Validate the `--limit`/`--role`/`--warehouse`/`--statement-timeout` flags a
-/// run passed; a bad value is a usage error, never silently ignored.
-fn session_overrides(
-    options: &QueryRunOptions,
-    database: Option<&str>,
-    schema: Option<&str>,
-) -> Result<SessionOverrides, SnowflakeError> {
-    if let Some(role) = &options.role {
-        validate_identifier("--role", role)?;
-    }
-    if let Some(warehouse) = &options.warehouse {
-        validate_identifier("--warehouse", warehouse)?;
-    }
-    let statement_timeout = match options.statement_timeout.as_deref() {
-        None => None,
-        Some(raw) => match raw.parse::<u32>() {
-            Ok(value) if (1..=MAX_STATEMENT_TIMEOUT_SECONDS).contains(&value) => Some(value),
-            _ => {
-                return Err(SnowflakeError::new(
-                    SnowflakeErrorCode::UsageError,
-                    format!(
-                        "--statement-timeout must be 1..={MAX_STATEMENT_TIMEOUT_SECONDS} seconds (got `{raw}`)"
-                    ),
-                ));
-            }
-        },
-    };
-    Ok(SessionOverrides {
-        database: database.map(str::to_owned),
-        schema: schema.map(str::to_owned),
-        role: options.role.clone(),
-        warehouse: options.warehouse.clone(),
-        statement_timeout,
-    })
-}
-
-fn parse_limit(raw: Option<&str>) -> Result<usize, SnowflakeError> {
-    match raw {
-        None => Ok(ROW_EMIT_CAP),
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(value) if (1..=MAX_ROW_EMIT_CAP).contains(&value) => Ok(value),
-            _ => Err(SnowflakeError::new(
-                SnowflakeErrorCode::UsageError,
-                format!("--limit must be 1..={MAX_ROW_EMIT_CAP} rows (got `{raw}`)"),
-            )),
-        },
-    }
-}
-
-fn validate_identifier(flag: &str, value: &str) -> Result<(), SnowflakeError> {
-    if is_safe_sql_identifier(value) {
-        Ok(())
-    } else {
-        Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("{flag} must be a plain SQL identifier (letters, digits, _ or $)"),
-        ))
     }
 }
 
@@ -4809,11 +4694,15 @@ fn query_request_options(
     bindings_json: Option<&str>,
     query_tag: Option<&str>,
 ) -> Result<QueryRequestOptions, SnowflakeError> {
-    let bindings = if let Some(encoded) = bindings_json {
-        Some(parse_bindings_payload(encoded)?)
-    } else {
-        bindings_env.map(parse_bindings_env).transpose()?
-    };
+    let bindings = crate::query_options::resolve_bindings(bindings_env, bindings_json, &|name| {
+        std::env::var(name).ok()
+    })?
+    .map(|bindings| {
+        bindings
+            .into_iter()
+            .map(|(position, binding)| (position, Binding::new(binding.value_type, binding.value)))
+            .collect()
+    });
     let query_tag = query_tag.map(validate_query_tag).transpose()?;
     Ok(QueryRequestOptions {
         row_cap: None,
@@ -4823,163 +4712,22 @@ fn query_request_options(
     })
 }
 
-/// Parse and validate an inline typed-bindings JSON payload (the same shape
-/// `--bindings-env` carries) for embedded callers like the TUI executor.
-fn parse_bindings_payload(encoded: &str) -> Result<BTreeMap<String, Binding>, SnowflakeError> {
-    if encoded.len() > MAX_BINDINGS_JSON_BYTES {
-        return Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("bindings payload exceeds {MAX_BINDINGS_JSON_BYTES} bytes"),
-        ));
-    }
-    let bindings = serde_json::from_str::<BTreeMap<String, Binding>>(encoded).map_err(|error| {
-        SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("bindings payload is not a typed positional binding object: {error}"),
-        )
-    })?;
-    validate_bindings(&bindings)?;
-    Ok(bindings)
-}
-
-fn parse_bindings_env(env_name: &str) -> Result<BTreeMap<String, Binding>, SnowflakeError> {
-    if !is_safe_env_name(env_name) {
-        return Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            "--bindings-env must name a 1-128 byte ASCII environment variable",
-        ));
-    }
-    let encoded = std::env::var(env_name).map_err(|_| {
-        SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("bindings environment variable `{env_name}` is unset or unreadable"),
-        )
-    })?;
-    if encoded.len() > MAX_BINDINGS_JSON_BYTES {
-        return Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("bindings payload exceeds {MAX_BINDINGS_JSON_BYTES} bytes"),
-        ));
-    }
-    let bindings =
-        serde_json::from_str::<BTreeMap<String, Binding>>(&encoded).map_err(|error| {
-            SnowflakeError::new(
-                SnowflakeErrorCode::UsageError,
-                format!("bindings payload is not a typed positional binding object: {error}"),
-            )
-        })?;
-    validate_bindings(&bindings)?;
-    Ok(bindings)
-}
-
+#[cfg(test)]
 fn validate_bindings(bindings: &BTreeMap<String, Binding>) -> Result<(), SnowflakeError> {
-    if bindings.is_empty() || bindings.len() > MAX_BINDING_COUNT {
-        return Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("bindings must contain 1..={MAX_BINDING_COUNT} positional values"),
-        ));
-    }
-    let mut positions = bindings
-        .keys()
-        .map(|key| {
-            key.parse::<usize>().map_err(|_| {
-                SnowflakeError::new(
-                    SnowflakeErrorCode::UsageError,
-                    "binding keys must be 1-based decimal positions",
+    crate::query_options::validate_bindings(
+        &bindings
+            .iter()
+            .map(|(position, binding)| {
+                (
+                    position.clone(),
+                    crate::query_options::QueryBinding {
+                        value_type: binding.value_type.clone(),
+                        value: binding.value.clone(),
+                    },
                 )
             })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    positions.sort_unstable();
-    if positions.iter().copied().ne(1..=bindings.len()) {
-        return Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            "binding keys must be contiguous 1-based positions",
-        ));
-    }
-    for (position, binding) in bindings {
-        if let Err(reason) = check_binding(&binding.value_type, &binding.value) {
-            return Err(SnowflakeError::new(
-                SnowflakeErrorCode::UsageError,
-                format!("binding {position}: {reason}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_query_tag(query_tag: &str) -> Result<String, SnowflakeError> {
-    if query_tag.is_empty()
-        || query_tag.len() > MAX_QUERY_TAG_BYTES
-        || query_tag.chars().any(char::is_control)
-    {
-        return Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!(
-                "--query-tag must be 1..={MAX_QUERY_TAG_BYTES} bytes without control characters"
-            ),
-        ));
-    }
-    Ok(query_tag.to_owned())
-}
-
-fn is_safe_env_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    value.len() <= 128
-        && (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-/// Check one caller-supplied binding against the SQL API's binding rules
-/// ("Using bind variables in a statement", consulted 2026-09-26:
-/// <https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests>),
-/// so a value Snowflake would refuse with 100037 is a local usage error that
-/// names the fix instead.
-fn check_binding(binding_type: &str, value: &str) -> Result<(), String> {
-    let integer = |text: &str| {
-        let digits = text.strip_prefix('-').unwrap_or(text);
-        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-    };
-    let ok = match binding_type {
-        "TEXT" => true,
-        "FIXED" => integer(value),
-        "REAL" | "DECFLOAT" => value.trim().parse::<f64>().is_ok_and(f64::is_finite),
-        "BOOLEAN" => ["true", "false", "0", "1"]
-            .iter()
-            .any(|literal| value.eq_ignore_ascii_case(literal)),
-        "DATE" | "TIME" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => integer(value),
-        "TIMESTAMP_TZ" => value
-            .split_once(' ')
-            .is_some_and(|(nanos, offset)| integer(nanos) && integer(offset)),
-        "BINARY" => value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit()),
-        _ => {
-            return Err(format!(
-                "`{binding_type}` is not a SQL API binding type (FIXED, REAL, DECFLOAT, TEXT, \
-                 BINARY, BOOLEAN, DATE, TIME, TIMESTAMP_TZ, TIMESTAMP_LTZ, TIMESTAMP_NTZ)"
-            ));
-        }
-    };
-    if ok {
-        return Ok(());
-    }
-    Err(match binding_type {
-        "FIXED" => "FIXED takes an integer; bind a decimal as REAL or TEXT".to_owned(),
-        "REAL" | "DECFLOAT" => format!("{binding_type} takes a number"),
-        "BOOLEAN" => "BOOLEAN takes true, false, 0 or 1".to_owned(),
-        "DATE" => "DATE takes epoch milliseconds (e.g. 1704067200000); bind a date string \
-                   like 2024-01-01 as TEXT"
-            .to_owned(),
-        "TIMESTAMP_TZ" => "TIMESTAMP_TZ takes epoch nanoseconds, a space and an offset in \
-                           minutes; bind a timestamp string as TEXT"
-            .to_owned(),
-        "BINARY" => "BINARY takes hex digits".to_owned(),
-        other => {
-            format!("{other} takes epoch nanoseconds; bind a time or timestamp string as TEXT")
-        }
-    })
+            .collect(),
+    )
 }
 
 fn authorization_descriptor(
@@ -5318,20 +5066,6 @@ fn deterministic_session_parameters() -> BTreeMap<String, String> {
         ("BINARY_OUTPUT_FORMAT".to_string(), "HEX".to_string()),
         ("USE_CACHED_RESULT".to_string(), "FALSE".to_string()),
     ])
-}
-
-/// A conservative Snowflake unquoted-identifier check: a leading letter or
-/// underscore, then letters/digits/underscore/`$`, bounded length. Used to gate
-/// `--database`/`--schema`/`--role`/`--warehouse` values.
-fn is_safe_sql_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    value.len() <= 255 && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
 }
 
 fn name(prefix: &str, key: &str) -> String {

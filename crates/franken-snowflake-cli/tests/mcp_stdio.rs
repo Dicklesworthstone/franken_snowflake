@@ -38,6 +38,10 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .env_clear()
         .env("HOME", &data_dir)
         .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+        .env(
+            "PLAN_BINDS",
+            r#"{"1":{"type":"TEXT","value":"raw-plan-bind-canary"}}"#,
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -68,6 +72,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"export_plan","arguments":{"profile":"demo","sql":"select * from events","location":"@my_stage/exports/run_001","format":"jsonl"}}}"#,
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","entity":"E1"}}}"#,
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"demo"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"select ?","limit":"7","role":"ANALYST","warehouse":"PLAN_WH","statement_timeout":"23","query_tag":"planned-run","bindings_env":"PLAN_BINDS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","role":"ANALYST"}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -80,7 +86,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 7 && std::time::Instant::now() < deadline {
+    while responses.len() < 9 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -99,8 +105,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        7,
-        "expected 7 responses, got {responses:?}"
+        9,
+        "expected 9 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -238,5 +244,62 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             .to_string()
             .contains("no catalog snapshot for profile `demo`"),
         "{diff_envelope}"
+    );
+
+    // The raw plan passes session and binding flags through the real MCP
+    // process, and returns the same effective settings and stable plan id.
+    let text = responses[&8]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("raw query plan envelope");
+    let via_mcp: serde_json::Value = serde_json::from_str(text).expect("raw plan JSON");
+    assert_eq!(via_mcp["ok"], true, "{via_mcp}");
+    assert_eq!(via_mcp["data"]["guardrails"]["row_emit_cap"], 7);
+    assert_eq!(
+        via_mcp["data"]["guardrails"]["statement_timeout_seconds"],
+        23
+    );
+    assert_eq!(via_mcp["data"]["bindings"]["1"]["type"], "TEXT");
+    assert!(!text.contains("raw-plan-bind-canary"));
+    let cli = Command::new(BIN)
+        .args([
+            "query",
+            "plan",
+            "--profile",
+            "demo",
+            "--sql",
+            "select ?",
+            "--limit",
+            "7",
+            "--role",
+            "ANALYST",
+            "--warehouse",
+            "PLAN_WH",
+            "--statement-timeout",
+            "23",
+            "--query-tag",
+            "planned-run",
+            "--bindings-env",
+            "PLAN_BINDS",
+            "--json",
+        ])
+        .env_clear()
+        .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+        .env(
+            "PLAN_BINDS",
+            r#"{"1":{"type":"TEXT","value":"raw-plan-bind-canary"}}"#,
+        )
+        .output()
+        .expect("cli raw plan");
+    let via_cli: serde_json::Value =
+        serde_json::from_slice(&cli.stdout).expect("cli raw plan JSON");
+    assert!(cli.status.success(), "{via_cli}");
+    assert_eq!(stable(via_mcp), stable(via_cli));
+
+    // A dataset plan must refuse raw session controls instead of silently
+    // ignoring them and continuing to a manifest lookup.
+    assert!(
+        responses[&9].to_string().contains("require raw --sql mode"),
+        "{}",
+        responses[&9]
     );
 }

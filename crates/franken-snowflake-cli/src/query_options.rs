@@ -1,0 +1,610 @@
+//! Offline resolution of the options shared by raw query planning and execution.
+//!
+//! A raw query keeps its SQL. Its row limit controls emission and subsequent
+//! partition fetches; the SQL API timeout is the server-side execution bound.
+//! Plans describe those actual controls without resolving an auth mechanism.
+
+use std::collections::BTreeMap;
+
+use franken_snowflake_core::error::{SnowflakeError, SnowflakeErrorCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::QueryRunOptions;
+
+pub(crate) const DEFAULT_STATEMENT_TIMEOUT_SECONDS: u32 = 60;
+pub(crate) const MAX_STATEMENT_TIMEOUT_SECONDS: u32 = 86_400;
+pub(crate) const ROW_EMIT_CAP: usize = 1_000;
+pub(crate) const MAX_ROW_EMIT_CAP: usize = 100_000;
+const MAX_BINDINGS_JSON_BYTES: usize = 1_048_576;
+const MAX_BINDING_COUNT: usize = 1_000;
+const MAX_QUERY_TAG_BYTES: usize = 2_000;
+
+/// Validated per-command overrides, before profile defaults are resolved.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionOverrides {
+    pub(crate) database: Option<String>,
+    pub(crate) schema: Option<String>,
+    pub(crate) role: Option<String>,
+    pub(crate) warehouse: Option<String>,
+    pub(crate) statement_timeout: Option<u32>,
+}
+
+/// The non-live build can validate typed bindings without depending on the
+/// SQL API transport crate. Values are never included in a plan's output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QueryBinding {
+    #[serde(rename = "type")]
+    pub(crate) value_type: String,
+    pub(crate) value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueryTagPolicy {
+    Generated,
+    Fixed(String),
+    Off,
+}
+
+impl QueryTagPolicy {
+    pub(crate) fn for_request(&self, command_id: &str, request_id: &str) -> Option<String> {
+        match self {
+            Self::Generated => Some(format!("fsnow:{command_id}:{request_id}")),
+            Self::Fixed(tag) => Some(tag.clone()),
+            Self::Off => None,
+        }
+    }
+}
+
+pub(crate) fn query_tag_policy(raw: Option<&str>) -> Result<QueryTagPolicy, SnowflakeError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(QueryTagPolicy::Generated),
+        Some(value) if value.eq_ignore_ascii_case("off") => Ok(QueryTagPolicy::Off),
+        Some(value) => validate_query_tag(value)
+            .map(QueryTagPolicy::Fixed)
+            .map_err(|_| {
+                SnowflakeError::new(
+                    SnowflakeErrorCode::ProfileInvalid,
+                    format!(
+                        "_QUERY_TAG must be `off` or 1..={MAX_QUERY_TAG_BYTES} bytes without control characters"
+                    ),
+                )
+            }),
+    }
+}
+
+/// Match live execution's override > profile > default precedence and bounds.
+pub(crate) fn resolve_statement_timeout(override_value: Option<u32>, profile: Option<&str>) -> u32 {
+    override_value
+        .or_else(|| profile.and_then(|value| value.trim().parse::<u32>().ok()))
+        .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECONDS)
+        .clamp(1, MAX_STATEMENT_TIMEOUT_SECONDS)
+}
+
+pub(crate) fn session_overrides(
+    options: &QueryRunOptions,
+    database: Option<&str>,
+    schema: Option<&str>,
+) -> Result<SessionOverrides, SnowflakeError> {
+    if let Some(role) = &options.role {
+        validate_identifier("--role", role)?;
+    }
+    if let Some(warehouse) = &options.warehouse {
+        validate_identifier("--warehouse", warehouse)?;
+    }
+    let statement_timeout = match options.statement_timeout.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(value) if (1..=MAX_STATEMENT_TIMEOUT_SECONDS).contains(&value) => Some(value),
+            _ => {
+                return Err(SnowflakeError::new(
+                    SnowflakeErrorCode::UsageError,
+                    format!(
+                        "--statement-timeout must be 1..={MAX_STATEMENT_TIMEOUT_SECONDS} seconds (got `{raw}`)"
+                    ),
+                ));
+            }
+        },
+    };
+    Ok(SessionOverrides {
+        database: database.map(str::to_owned),
+        schema: schema.map(str::to_owned),
+        role: options.role.clone(),
+        warehouse: options.warehouse.clone(),
+        statement_timeout,
+    })
+}
+
+pub(crate) fn parse_limit(raw: Option<&str>) -> Result<usize, SnowflakeError> {
+    match raw {
+        None => Ok(ROW_EMIT_CAP),
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if (1..=MAX_ROW_EMIT_CAP).contains(&value) => Ok(value),
+            _ => Err(SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                format!("--limit must be 1..={MAX_ROW_EMIT_CAP} rows (got `{raw}`)"),
+            )),
+        },
+    }
+}
+
+pub(crate) fn validate_identifier(flag: &str, value: &str) -> Result<(), SnowflakeError> {
+    if is_safe_sql_identifier(value) {
+        Ok(())
+    } else {
+        Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!("{flag} must be a plain SQL identifier (letters, digits, _ or $)"),
+        ))
+    }
+}
+
+pub(crate) fn is_safe_sql_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && value.len() <= 255
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+}
+
+pub(crate) fn validate_query_tag(query_tag: &str) -> Result<String, SnowflakeError> {
+    if query_tag.is_empty()
+        || query_tag.len() > MAX_QUERY_TAG_BYTES
+        || query_tag.chars().any(char::is_control)
+    {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!(
+                "--query-tag must be 1..={MAX_QUERY_TAG_BYTES} bytes without control characters"
+            ),
+        ));
+    }
+    Ok(query_tag.to_owned())
+}
+
+pub(crate) fn is_safe_env_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    value.len() <= 128
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+pub(crate) fn parse_bindings_payload(
+    encoded: &str,
+) -> Result<BTreeMap<String, QueryBinding>, SnowflakeError> {
+    if encoded.len() > MAX_BINDINGS_JSON_BYTES {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!("bindings payload exceeds {MAX_BINDINGS_JSON_BYTES} bytes"),
+        ));
+    }
+    let bindings = serde_json::from_str::<BTreeMap<String, QueryBinding>>(encoded).map_err(|error| {
+        // A serde error can quote a malformed value. Bindings often come from
+        // sensitive env vars: report only its location, never its contents.
+        SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!(
+                "bindings payload is not a typed positional binding object (line {}, column {}); each binding needs string `type` and `value` fields",
+                error.line(), error.column()
+            ),
+        )
+    })?;
+    validate_bindings(&bindings)?;
+    Ok(bindings)
+}
+
+pub(crate) fn resolve_bindings(
+    env_name: Option<&str>,
+    inline: Option<&str>,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<BTreeMap<String, QueryBinding>>, SnowflakeError> {
+    if let Some(encoded) = inline {
+        return parse_bindings_payload(encoded).map(Some);
+    }
+    let Some(env_name) = env_name else {
+        return Ok(None);
+    };
+    if !is_safe_env_name(env_name) {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "--bindings-env must name a 1-128 byte ASCII environment variable",
+        ));
+    }
+    let encoded = lookup(env_name).ok_or_else(|| {
+        SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!("bindings environment variable `{env_name}` is unset or unreadable"),
+        )
+    })?;
+    parse_bindings_payload(&encoded).map(Some)
+}
+
+pub(crate) fn validate_bindings(
+    bindings: &BTreeMap<String, QueryBinding>,
+) -> Result<(), SnowflakeError> {
+    if bindings.is_empty() || bindings.len() > MAX_BINDING_COUNT {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!("bindings must contain 1..={MAX_BINDING_COUNT} positional values"),
+        ));
+    }
+    for position in 1..=bindings.len() {
+        let Some(binding) = bindings.get(&position.to_string()) else {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                "binding keys must be contiguous 1-based decimal positions",
+            ));
+        };
+        if let Err(reason) = check_binding(&binding.value_type, &binding.value) {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                format!("binding {position}: {reason}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// SQL API binding rules, consulted 2026-09-26:
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests>.
+fn check_binding(binding_type: &str, value: &str) -> Result<(), String> {
+    let integer = |text: &str| {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let ok = match binding_type {
+        "TEXT" => true,
+        "FIXED" => integer(value),
+        "REAL" | "DECFLOAT" => value.trim().parse::<f64>().is_ok_and(f64::is_finite),
+        "BOOLEAN" => ["true", "false", "0", "1"]
+            .iter()
+            .any(|literal| value.eq_ignore_ascii_case(literal)),
+        "DATE" | "TIME" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => integer(value),
+        "TIMESTAMP_TZ" => value
+            .split_once(' ')
+            .is_some_and(|(nanos, offset)| integer(nanos) && integer(offset)),
+        "BINARY" => value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        _ => {
+            return Err(
+                "not a SQL API binding type (FIXED, REAL, DECFLOAT, TEXT, BINARY, BOOLEAN, DATE, TIME, TIMESTAMP_TZ, TIMESTAMP_LTZ, TIMESTAMP_NTZ)".to_owned(),
+            );
+        }
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(match binding_type {
+        "FIXED" => "FIXED takes an integer; bind a decimal as REAL or TEXT".to_owned(),
+        "REAL" | "DECFLOAT" => format!("{binding_type} takes a number"),
+        "BOOLEAN" => "BOOLEAN takes true, false, 0 or 1".to_owned(),
+        "DATE" => "DATE takes epoch milliseconds (e.g. 1704067200000); bind a date string like 2024-01-01 as TEXT".to_owned(),
+        "TIMESTAMP_TZ" => "TIMESTAMP_TZ takes epoch nanoseconds, a space and an offset in minutes; bind a timestamp string as TEXT".to_owned(),
+        "BINARY" => "BINARY takes hex digits".to_owned(),
+        other => format!("{other} takes epoch nanoseconds; bind a time or timestamp string as TEXT"),
+    })
+}
+
+/// Describe exactly what a subsequent raw `query run` will do. `lookup` is
+/// injected so no-account tests can exercise profile precedence and prove that
+/// planning never reads a credential. It returns raw environment strings.
+pub(crate) fn raw_execution_plan(
+    profile: &str,
+    sql: &str,
+    options: &QueryRunOptions,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Value, SnowflakeError> {
+    if !crate::is_valid_profile_id(profile) {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::ProfileInvalid,
+            "profile id must be 1-128 ASCII letters, digits, dot, dash, or underscore",
+        ));
+    }
+    let bindings = resolve_bindings(
+        options.bindings_env.as_deref(),
+        options.bindings_json.as_deref(),
+        lookup,
+    )?;
+    let explicit_tag = options
+        .query_tag
+        .as_deref()
+        .map(validate_query_tag)
+        .transpose()?;
+    let row_cap = parse_limit(options.limit.as_deref())?;
+    let overrides = session_overrides(options, None, None)?;
+    let prefix = crate::profile_env_prefix(profile);
+    let setting = |key: &str| {
+        lookup(&format!("{prefix}_{key}"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let timeout_raw = setting("STATEMENT_TIMEOUT_SECONDS");
+    let timeout = resolve_statement_timeout(overrides.statement_timeout, timeout_raw.as_deref());
+    // The live connection validates the profile policy even with an explicit
+    // per-statement tag, so the plan must apply that same validation.
+    let profile_tag = query_tag_policy(setting("QUERY_TAG").as_deref())?;
+    let query_tag = match explicit_tag {
+        Some(value) => json!({"mode": "fixed", "value": value, "source": "flag"}),
+        None => match profile_tag {
+            QueryTagPolicy::Generated => json!({
+                "mode": "generated",
+                "template": QueryTagPolicy::Generated.for_request("query.run", "<request_id>"),
+                "source": "default"
+            }),
+            QueryTagPolicy::Fixed(value) => {
+                json!({"mode": "fixed", "value": value, "source": "profile"})
+            }
+            QueryTagPolicy::Off => json!({"mode": "off", "value": null, "source": "profile"}),
+        },
+    };
+    let session = json!({
+        "database": overrides.database.or_else(|| setting("DATABASE")),
+        "schema": overrides.schema.or_else(|| setting("SCHEMA")),
+        "warehouse": overrides.warehouse.or_else(|| setting("WAREHOUSE")),
+        "role": overrides.role.or_else(|| setting("ROLE")),
+    });
+    let guardrails = json!({
+        "statement_timeout_seconds": timeout,
+        "statement_timeout_source": if overrides.statement_timeout.is_some() { "flag" } else if timeout_raw.as_deref().is_some_and(|value| value.parse::<u32>().is_ok()) { "profile" } else { "default" },
+        "multi_statement_count": 1,
+        "row_emit_cap": row_cap,
+        "partition_fetch_target_rows": row_cap,
+        "partition_fetch_may_exceed_target": true,
+        "row_limit_pushed_down": false,
+    });
+    // Length-delimited canonical JSON preserves literal/comment whitespace and
+    // bind identity. A generated invocation tag is represented by its policy,
+    // so identical requests have the same plan id across CLI and MCP calls.
+    let identity = json!({
+        "schema_version": "fsnow.raw_query_plan.v1",
+        "profile": profile,
+        "sql": sql,
+        "bindings": &bindings,
+        "session": &session,
+        "statement_timeout_seconds": timeout,
+        "row_emit_cap": row_cap,
+        "query_tag": &query_tag,
+    });
+    let plan_id = format!(
+        "plan:{}",
+        crate::local_store::blake3_hex(&identity.to_string())
+    );
+    let binding_shapes: BTreeMap<_, _> = bindings
+        .iter()
+        .flat_map(|bindings| bindings.iter())
+        .map(|(position, binding)| {
+            (
+                position.clone(),
+                json!({"type": binding.value_type, "value_redacted": true}),
+            )
+        })
+        .collect();
+    Ok(json!({
+        "schema_version": "fsnow.raw_query_plan.v1",
+        "plan_id": plan_id,
+        "mode": "raw_sql",
+        "sql": sql,
+        "sql_rewritten": false,
+        "bindings": binding_shapes,
+        "binding_count": bindings.as_ref().map_or(0, BTreeMap::len),
+        "binding_values_included": false,
+        "session": session,
+        "guardrails": guardrails,
+        "query_tag": query_tag,
+        "credentials_checked": false,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn raw_plan_resolves_options_without_reading_credentials_or_disclosing_binds()
+    -> Result<(), String> {
+        let read_keys = RefCell::new(Vec::new());
+        let lookup = |name: &str| {
+            read_keys.borrow_mut().push(name.to_owned());
+            match name {
+                "PLAN_BINDS" => {
+                    Some(r#"{"1":{"type":"TEXT","value":"private filter value"}}"#.to_owned())
+                }
+                "FRANKEN_SNOWFLAKE_DEMO_DATABASE" => Some("DB".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_SCHEMA" => Some("PUBLIC".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_WAREHOUSE" => Some("PROFILE_WH".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_ROLE" => Some("PROFILE_ROLE".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_STATEMENT_TIMEOUT_SECONDS" => Some("120".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_QUERY_TAG" => Some("profile-tag".to_owned()),
+                _ => None,
+            }
+        };
+        let options = QueryRunOptions {
+            limit: Some("3".to_owned()),
+            role: Some("RUN_ROLE".to_owned()),
+            warehouse: Some("RUN_WH".to_owned()),
+            statement_timeout: Some("25".to_owned()),
+            bindings_env: Some("PLAN_BINDS".to_owned()),
+            query_tag: Some("planned-tag".to_owned()),
+            ..QueryRunOptions::default()
+        };
+        let sql = "SELECT 'a  b', ? -- preserve newline\nFROM \"Some Table\"";
+        let plan = raw_execution_plan("demo", sql, &options, &lookup).map_err(|e| e.message)?;
+        assert_eq!(plan["sql"], sql);
+        assert_eq!(plan["session"]["warehouse"], "RUN_WH");
+        assert_eq!(plan["session"]["role"], "RUN_ROLE");
+        assert_eq!(plan["session"]["database"], "DB");
+        assert_eq!(plan["guardrails"]["statement_timeout_seconds"], 25);
+        assert_eq!(plan["guardrails"]["row_emit_cap"], 3);
+        assert_eq!(plan["guardrails"]["row_limit_pushed_down"], false);
+        assert_eq!(plan["query_tag"]["value"], "planned-tag");
+        assert_eq!(
+            plan["bindings"],
+            json!({"1":{"type":"TEXT","value_redacted":true}})
+        );
+        assert!(!plan.to_string().contains("private filter value"));
+        assert_eq!(plan["credentials_checked"], false);
+        assert!(read_keys.borrow().iter().all(|key| {
+            ![
+                "ACCOUNT",
+                "USER",
+                "AUTH",
+                "PAT",
+                "PRIVATE_KEY_PEM",
+                "OAUTH_BEARER",
+            ]
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+        }));
+
+        let defaults = raw_execution_plan("demo", "SELECT 1", &QueryRunOptions::default(), &lookup)
+            .map_err(|e| e.message)?;
+        assert_eq!(defaults["guardrails"]["statement_timeout_seconds"], 120);
+        assert_eq!(defaults["guardrails"]["row_emit_cap"], 1_000);
+        assert_eq!(defaults["session"]["warehouse"], "PROFILE_WH");
+        assert_eq!(defaults["query_tag"]["value"], "profile-tag");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_plan_identity_preserves_literal_whitespace_and_binding_values() -> Result<(), String> {
+        let plan = |sql, value, limit| {
+            let options = QueryRunOptions {
+                limit: Some(limit),
+                bindings_json: Some(json!({"1":{"type":"TEXT","value":value}}).to_string()),
+                ..QueryRunOptions::default()
+            };
+            raw_execution_plan("demo", sql, &options, &|_| None).map_err(|e| e.message)
+        };
+        let original = plan("SELECT 'a  b', ?", "first", "5".to_owned())?;
+        let repeated = plan("SELECT 'a  b', ?", "first", "5".to_owned())?;
+        assert_eq!(original["plan_id"], repeated["plan_id"]);
+        for different in [
+            plan("SELECT 'a b', ?", "first", "5".to_owned())?,
+            plan("SELECT 'a  b', ?", "second", "5".to_owned())?,
+            plan("SELECT 'a  b', ?", "first", "6".to_owned())?,
+        ] {
+            assert_ne!(original["plan_id"], different["plan_id"]);
+        }
+        assert_eq!(
+            original["query_tag"]["template"],
+            "fsnow:query.run:<request_id>"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_plan_resolves_profile_timeout_and_tag_policies_like_execution() -> Result<(), String> {
+        for (raw, timeout, source) in [
+            (None, 60, "default"),
+            (Some("invalid"), 60, "default"),
+            (Some("4294967296"), 60, "default"),
+            (Some("0"), 1, "profile"),
+            (Some("999999"), 86_400, "profile"),
+            (Some(" 5 "), 5, "profile"),
+        ] {
+            let plan = raw_execution_plan(
+                "demo",
+                "SELECT 1",
+                &QueryRunOptions::default(),
+                &|key| match key {
+                    "FRANKEN_SNOWFLAKE_DEMO_STATEMENT_TIMEOUT_SECONDS" => raw.map(str::to_owned),
+                    "FRANKEN_SNOWFLAKE_DEMO_QUERY_TAG" => Some(" off ".to_owned()),
+                    _ => None,
+                },
+            )
+            .map_err(|error| error.message)?;
+            assert_eq!(plan["guardrails"]["statement_timeout_seconds"], timeout);
+            assert_eq!(plan["guardrails"]["statement_timeout_source"], source);
+            assert_eq!(plan["query_tag"]["mode"], "off");
+        }
+        let explicit = QueryRunOptions {
+            query_tag: Some("off".to_owned()),
+            ..Default::default()
+        };
+        let plan = raw_execution_plan("demo", "SELECT 1", &explicit, &|_| None)
+            .map_err(|error| error.message)?;
+        assert_eq!(plan["query_tag"]["mode"], "fixed");
+        assert_eq!(plan["query_tag"]["value"], "off");
+        let refused = raw_execution_plan("demo", "SELECT 1", &explicit, &|key| {
+            (key == "FRANKEN_SNOWFLAKE_DEMO_QUERY_TAG").then(|| "invalid\ntag".to_owned())
+        });
+        assert!(matches!(refused, Err(error) if error.code == SnowflakeErrorCode::ProfileInvalid));
+        Ok(())
+    }
+
+    #[test]
+    fn raw_plan_rejects_invalid_values_before_any_provider_access() {
+        let invalid_profile = raw_execution_plan(
+            "demo $(printf changed)",
+            "SELECT 1",
+            &QueryRunOptions::default(),
+            &|_| None,
+        );
+        assert!(
+            matches!(invalid_profile, Err(error) if error.code == SnowflakeErrorCode::ProfileInvalid)
+        );
+        for options in [
+            QueryRunOptions {
+                limit: Some("0".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                limit: Some("100001".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                role: Some("ROLE; DROP".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                warehouse: Some("bad warehouse".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                statement_timeout: Some("0".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                query_tag: Some("tag\nline".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                bindings_env: Some("BAD-NAME".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                bindings_env: Some("MISSING".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            let result = raw_execution_plan("demo", "SELECT 1", &options, &|_| None);
+            assert!(matches!(result, Err(error) if error.code == SnowflakeErrorCode::UsageError));
+        }
+    }
+
+    #[test]
+    fn malformed_bindings_never_echo_values_or_accept_noncanonical_positions() {
+        for payload in [
+            r#"{"1":{"type":{"secret":"private filter value"},"value":"x"}}"#,
+            r#"{"1":{"type":"TEXT","value":{"secret":"private filter value"}}}"#,
+            r#"{"01":{"type":"TEXT","value":"private filter value"}}"#,
+            r#"{"2":{"type":"TEXT","value":"private filter value"}}"#,
+            r#"{"1":{"type":"private filter value","value":"x"}}"#,
+        ] {
+            let result = parse_bindings_payload(payload);
+            assert!(result.is_err(), "malformed bindings must be refused");
+            if let Err(error) = result {
+                assert!(
+                    !error.message.contains("private filter value"),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+    }
+}

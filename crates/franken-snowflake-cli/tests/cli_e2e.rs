@@ -237,6 +237,113 @@ fn discovery_commands_run_offline_with_exit_zero() {
 }
 
 #[test]
+fn raw_query_plan_preserves_sql_and_reports_effective_run_options() {
+    let h = Harness::new("raw-execution-plan");
+    let sql = "SELECT 'a  b', ? -- keep the newline\nFROM events";
+    let args = [
+        "query",
+        "plan",
+        "--profile",
+        "e2e",
+        "--sql",
+        sql,
+        "--limit",
+        "7",
+        "--role",
+        "ANALYST",
+        "--warehouse",
+        "PLAN_WH",
+        "--statement-timeout",
+        "23",
+        "--query-tag",
+        "planned-run",
+        "--bindings-env",
+        "PLAN_BINDS",
+        "--json",
+    ];
+    let env = [
+        (
+            "PLAN_BINDS",
+            r#"{"1":{"type":"TEXT","value":"private-filter-canary"}}"#,
+        ),
+        ("FRANKEN_SNOWFLAKE_E2E_STATEMENT_TIMEOUT_SECONDS", "300"),
+    ];
+    let run = h.run_with(&args, &env);
+    assert_eq!(run.exit, 0, "{} {}", run.stdout, run.stderr);
+    let result = assert_envelope(&run, "query.plan");
+    let plan = &result["data"];
+    assert_eq!(plan["sql"], sql);
+    assert_eq!(plan["normalized_sql_preview"], sql);
+    assert_eq!(plan["guardrails"]["row_emit_cap"], 7);
+    assert_eq!(plan["guardrails"]["partition_fetch_target_rows"], 7);
+    assert_eq!(plan["guardrails"]["statement_timeout_seconds"], 23);
+    assert_eq!(plan["guardrails"]["row_limit_pushed_down"], false);
+    assert_eq!(plan["session"]["warehouse"], "PLAN_WH");
+    assert_eq!(plan["session"]["role"], "ANALYST");
+    assert_eq!(plan["query_tag"]["value"], "planned-run");
+    assert_eq!(plan["binding_count"], 1);
+    assert_eq!(plan["bindings"]["1"]["type"], "TEXT");
+    assert_eq!(plan["bindings"]["1"]["value_redacted"], true);
+    assert_eq!(plan["provider_network"], false);
+    assert_eq!(plan["credentials_checked"], false);
+    assert!(!run.stdout.contains("private-filter-canary"));
+    let next = result["safe_next_commands"][0].as_str().expect("run hint");
+    for flag in [
+        "--limit",
+        "--role",
+        "--warehouse",
+        "--statement-timeout",
+        "--bindings-env",
+        "--query-tag",
+    ] {
+        assert!(next.contains(flag), "{next}");
+    }
+    let repeated = h.run_with(&args, &env).json();
+    assert_ne!(result["request_id"], repeated["request_id"]);
+    assert_eq!(plan["plan_id"], repeated["data"]["plan_id"]);
+}
+
+#[test]
+fn raw_query_plan_refuses_invalid_limits_and_keeps_all_read_statement_kinds() {
+    let h = Harness::new("raw-plan-validation");
+    for limit in ["0", "100001", "no-limit"] {
+        let run = h.run(&[
+            "query",
+            "plan",
+            "--profile",
+            "e2e",
+            "--sql",
+            "SELECT 1",
+            "--limit",
+            limit,
+        ]);
+        assert_eq!(run.exit, 64, "{limit}: {}", run.stdout);
+        assert!(run.stderr.contains("--limit"));
+    }
+    for sql in [
+        "SELECT 1",
+        "WITH c AS (SELECT 1 AS n) SELECT n FROM c",
+        "SHOW TABLES",
+        "DESCRIBE TABLE events",
+        "EXPLAIN SELECT 1",
+    ] {
+        let run = h.run(&["query", "plan", "--profile", "e2e", "--sql", sql]);
+        assert_eq!(run.exit, 0, "{sql}: {}", run.stdout);
+        assert_eq!(run.json()["data"]["sql"], sql);
+    }
+    let dataset = h.run(&[
+        "query",
+        "plan",
+        "--dataset",
+        "not_scanned",
+        "--role",
+        "ANALYST",
+    ]);
+    assert_eq!(dataset.exit, 64, "{}", dataset.stdout);
+    assert!(dataset.stderr.contains("require raw --sql mode"));
+}
+
+#[test]
 fn capabilities_registry_documents_every_command_with_input_schemas() {
     let h = Harness::new("capabilities");
     let value = h.run(&["capabilities", "--json"]).json();
