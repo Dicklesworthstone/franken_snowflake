@@ -322,6 +322,27 @@ Local cancellation must not turn into an ordinary network error. The caller must
 be able to distinguish user cancellation, deadline exhaustion, cost-budget
 breach, shutdown, and race-loser drain.
 
+Automatic remote cleanup has a total bound covering all HTTP attempts and retry
+backoff. It is at most ten seconds and honors a shorter configured cancel or
+exchange timeout. Disabling exchange timeouts does not disable this cleanup
+bound.
+
+On a production Asupersync runtime, cleanup receives a fresh runtime-owned
+request context so an expired query deadline, poll quota, or cost quota cannot
+prevent the cancel POST. The reserve applies only to cleanup: the original
+query context and its limits remain exhausted. Cleanup retains the caller's
+resource and explicit cleanup limits, carries the original diagnostic
+correlation, and narrows effect authority to IO and TIME. Its cancellation mask
+and ambient context are installed only while polling that cleanup future.
+
+An executor such as LabRuntime can supply an active context and clock without a
+production runtime handle. In that case cleanup reuses only the matching active
+task's context, intersects the planned cancel budget with its remaining limits,
+and uses its own clock for the total bound. An already exhausted task budget on
+that executor is refused; cleanup never manufactures an unrelated runtime or
+widens the caller's capabilities. Ordinary requests and explicit cancel calls
+continue to honor their supplied query budgets.
+
 ## Retry Budget And Backoff
 
 Retry policy is explicit input, not ambient behavior.

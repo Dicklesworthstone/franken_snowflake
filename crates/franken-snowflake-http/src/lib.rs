@@ -427,8 +427,8 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
     }
 
     /// Send a remote cancel during a bounded cleanup phase after local
-    /// cancellation. The caller owns the cleanup `Cx`; this function deliberately
-    /// does not manufacture a detached context inside the transport layer.
+    /// cancellation. Cleanup uses a separate reserve on the active runtime:
+    /// the query's exhausted deadline or quota must not suppress its cancel.
     ///
     /// Every policy except quiet drain attempts the remote cancel
     /// (`docs/transport_design.md`): a deadline/poll-quota/cost-budget
@@ -436,7 +436,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
     /// until `STATEMENT_TIMEOUT` even though the local caller had given up.
     pub async fn cancel_after_local_cancel(
         &self,
-        cleanup_cx: &Cx,
+        cx: &Cx,
         auth: AuthorizationDescriptor,
         statement_handle: StatementHandle,
         reason: CancelReason,
@@ -451,42 +451,75 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                 | CancelPolicy::BoundedDrain
                 | CancelPolicy::RetryOrDegrade
         ));
-        run_with_cancellation_mask(
-            cleanup_cx,
-            self.cancel_statement(
-                cleanup_cx,
-                CancelHttpRequest {
-                    auth,
-                    statement_handle,
-                    reason_kind: reason.kind,
-                },
-            ),
+        self.cancel_with_cleanup_budget(
+            cx,
+            CancelHttpRequest {
+                auth,
+                statement_handle,
+                reason_kind: reason.kind,
+            },
         )
         .await
     }
 
     /// Best-effort remote cancel of a statement the driver is abandoning because
     /// of a local error (transport failure, undecodable response) after the
-    /// handle was issued. Runs under the cancellation mask so the cleanup request
-    /// completes even if the ambient context is already cancelled.
+    /// handle was issued. Uses the same bounded cleanup reserve as local
+    /// cancellation, even when the query's budget is already exhausted.
     pub async fn cancel_orphaned_statement(
         &self,
-        cleanup_cx: &Cx,
+        cx: &Cx,
         auth: AuthorizationDescriptor,
         statement_handle: StatementHandle,
     ) -> TransportOutcome<CancelHttpResponse> {
-        run_with_cancellation_mask(
-            cleanup_cx,
-            self.cancel_statement(
-                cleanup_cx,
-                CancelHttpRequest {
-                    auth,
-                    statement_handle,
-                    reason_kind: CancelKind::FailFast,
-                },
-            ),
+        self.cancel_with_cleanup_budget(
+            cx,
+            CancelHttpRequest {
+                auth,
+                statement_handle,
+                reason_kind: CancelKind::FailFast,
+            },
         )
         .await
+    }
+
+    /// One bound covers the entire cleanup, including every retry and backoff.
+    /// A disabled or long exchange timeout cannot make cleanup unbounded.
+    async fn cancel_with_cleanup_budget(
+        &self,
+        cx: &Cx,
+        request: CancelHttpRequest,
+    ) -> TransportOutcome<CancelHttpResponse> {
+        let limit = self
+            .config
+            .attempt_timeout_for(TransportRouteKind::Cancel)
+            .unwrap_or(DEFAULT_CANCEL_ATTEMPT_TIMEOUT)
+            .min(DEFAULT_CANCEL_ATTEMPT_TIMEOUT);
+        let (cleanup_cx, cleanup_budget) = match bounded_cleanup_context(cx, limit) {
+            Ok(context) => context,
+            Err(error) => return TransportOutcome::err(error.into_snowflake_error()),
+        };
+        let now = cleanup_cx.now_for_observability();
+        let limit = budget_timeout_at(cleanup_budget, now)
+            .unwrap_or(limit)
+            .min(limit);
+        let mut planned = PlannedTransportRequest::from(request);
+        planned.budget = cleanup_budget;
+        let exchange =
+            std::pin::pin!(self.execute(&cleanup_cx, planned, TransportRouteKind::Cancel,));
+        let mut bounded = std::pin::pin!(asupersync::time::timeout(now, limit, exchange));
+        let result = std::future::poll_fn(|task| {
+            // Install the narrowed context only for this poll. Keeping the
+            // thread-local guard across await would leak authority to other work
+            // and make this future !Send.
+            let _ambient = cleanup_cx.clone().set_current_restricted();
+            cleanup_cx.masked(|| bounded.as_mut().poll(task))
+        })
+        .await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(_elapsed) => TransportOutcome::cancelled(CancelReason::deadline()),
+        }
     }
 
     /// Fetch partitions in order and stream them into the caller's sink.
@@ -643,7 +676,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                 self.config
                     .retry
                     .attempt_budget(cx.budget(), planned.budget, attempt);
-            let budget_now = asupersync::time::wall_now();
+            let budget_now = cx.now_for_observability();
             if let Some(reason) = budget_exhaustion_reason_at(attempt_budget, budget_now) {
                 return TransportOutcome::cancelled(reason);
             }
@@ -829,7 +862,8 @@ pub struct TransportConfig {
     /// ambient budget's deadline still applies when it is sooner.
     pub attempt_timeout: Option<Duration>,
     /// Longest one remote-cancel exchange may take (the sooner of this and
-    /// `attempt_timeout` applies to a cancel).
+    /// `attempt_timeout` applies to a cancel). Automatic cleanup additionally
+    /// caps the entire retry sequence at `DEFAULT_CANCEL_ATTEMPT_TIMEOUT`.
     pub cancel_attempt_timeout: Option<Duration>,
 }
 
@@ -2031,6 +2065,94 @@ async fn wait_retry_delay(cx: &Cx, delay: Duration) -> Result<(), CancelReason> 
 pub async fn run_with_cancellation_mask<T>(cx: &Cx, future: impl Future<Output = T>) -> T {
     let mut future = Box::pin(future);
     std::future::poll_fn(|task| cx.masked(|| future.as_mut().poll(task))).await
+}
+
+/// Derive a cleanup-only context using the active executor, never manufacture a
+/// detached context. Masking the query context is insufficient: both this transport
+/// and Asupersync's pooled HTTP client independently enforce its expired budget.
+/// The reserve renews execution time only for cancellation, never query work;
+/// explicit resource/cleanup limits and diagnostic correlation are preserved.
+///
+/// Executors such as LabRuntime provide an active Cx and timer without a
+/// RuntimeHandle. They retain that exact context and its existing budget. If
+/// that budget is exhausted, there is no safe public API to reserve more, so
+/// cleanup is refused rather than creating a runtime or widening authority.
+fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), TransportError> {
+    use asupersync::CapabilityBudgetRequirements;
+    use asupersync::cx::cap::CapSet;
+    use asupersync::runtime::Runtime;
+
+    let refused =
+        |message| TransportError::new(TransportErrorCode::CancelAfterSubmitFailed, message);
+    let capabilities = cx.capabilities();
+    if !capabilities.io || !capabilities.time {
+        return Err(refused(
+            "remote cancellation requires the caller's IO and TIME capabilities",
+        ));
+    }
+    let active = Cx::current();
+    let now = active
+        .as_ref()
+        .map_or_else(|| cx.now_for_observability(), Cx::now_for_observability);
+    let resources = cx.capability_budget();
+    let requirements = CapabilityBudgetRequirements {
+        memory_bytes: resources.memory_bytes.is_some(),
+        cpu_units: resources.cpu_units.is_some(),
+        io_bytes: resources.io_bytes.is_some(),
+        cleanup: resources.cleanup_budget.is_some(),
+        artifact_bytes: false,
+    };
+    cx.plan_child_capability_budget(resources, requirements)
+        .map_err(|_| {
+            refused("remote cancellation exceeds the caller's resource or cleanup limits")
+        })?;
+    let reserve = Budget::new()
+        .with_deadline(now + limit)
+        .with_priority(cx.budget().priority);
+    let mut budget = resources
+        .cleanup_budget
+        .map_or(reserve, |budget| reserve.meet(budget));
+    let cleanup = if let Some(runtime) = Runtime::current_handle() {
+        let cleanup = runtime
+            .try_request_cx_with_budget(budget)
+            .map_err(|_| refused("runtime unavailable while reserving remote cancellation"))?;
+        cleanup
+            .apply_child_capability_budget(resources, requirements)
+            .map_err(|_| {
+                refused("remote cancellation exceeds the caller's resource or cleanup limits")
+            })?;
+        cleanup.set_diagnostic_context(
+            cx.diagnostic_context()
+                .fork()
+                .with_task_id(cleanup.task_id())
+                .with_region_id(cleanup.region_id()),
+        );
+        cleanup
+    } else {
+        if !active.as_ref().is_some_and(|active| {
+            active.task_id() == cx.task_id() && active.region_id() == cx.region_id()
+        }) || cx.timer_driver().is_none()
+        {
+            return Err(refused(
+                "remote cancellation requires the caller's active task and timer driver",
+            ));
+        }
+        budget = budget.meet(cx.budget());
+        if budget_exhaustion_reason_at(budget, now).is_some() {
+            return Err(refused(
+                "remote cancellation cannot reserve a fresh budget on this executor",
+            ));
+        }
+        cx.clone()
+    };
+    // Cleanup needs only IO + TIME, even when the original query was granted
+    // SPAWN, RANDOM or REMOTE. Retain that mask in the returned owned Cx.
+    let _restricted = cleanup
+        .restrict::<CapSet<false, true, false, true, false>>()
+        .set_current_restricted();
+    let cleanup =
+        Cx::current().ok_or_else(|| refused("remote cancellation context unavailable"))?;
+    Ok((cleanup, budget))
 }
 
 /// Async partition sink.
@@ -3305,6 +3427,8 @@ mod tests {
 
     #[derive(Clone, Debug)]
     struct RecordedRequest {
+        cx: Cx,
+        ambient_capabilities: Option<asupersync::cx::CapabilitySnapshot>,
         method: Method,
         url: String,
         headers: Vec<(String, String)>,
@@ -3329,7 +3453,7 @@ mod tests {
     impl RawHttp for ScriptedRaw {
         async fn send(
             &self,
-            _cx: &Cx,
+            cx: &Cx,
             method: Method,
             url: String,
             headers: Vec<(String, String)>,
@@ -3337,6 +3461,8 @@ mod tests {
             timeout: Option<Duration>,
         ) -> Result<Response, AsupersyncClientError> {
             self.requests.borrow_mut().push(RecordedRequest {
+                cx: cx.clone(),
+                ambient_capabilities: Cx::current().map(|cx| cx.capabilities()),
                 method,
                 url,
                 headers,
@@ -3699,6 +3825,353 @@ mod tests {
                 "{}",
                 requests[1].url
             );
+        });
+    }
+
+    #[test]
+    fn remote_cleanup_survives_exhausted_query_budgets() {
+        asupersync::test_utils::run_test(|| async {
+            for (budget, kind) in [
+                (
+                    Budget::new().with_deadline(Time::ZERO),
+                    CancelKind::Deadline,
+                ),
+                (Budget::new().with_poll_quota(0), CancelKind::PollQuota),
+                (Budget::new().with_cost_quota(0), CancelKind::CostBudget),
+                (Budget::new(), CancelKind::User),
+            ] {
+                for orphaned in [false, true] {
+                    let cx = Cx::for_testing_with_budget(budget);
+                    cx.cancel_with(kind, Some("query budget ended"));
+                    let client = scripted_client(4, vec![ok_json(200, "{}")]);
+                    let handle = StatementHandle::new("stmt-cleanup");
+                    // An ordinary request must still refuse this context.
+                    assert!(matches!(
+                        client.poll_statement(&cx, poll_request()).await,
+                        TransportOutcome::Cancelled(_)
+                    ));
+                    assert!(client.client.requests().is_empty());
+                    let outcome = if orphaned {
+                        client.cancel_orphaned_statement(&cx, auth(), handle).await
+                    } else {
+                        client
+                            .cancel_after_local_cancel(
+                                &cx,
+                                auth(),
+                                handle,
+                                cx.cancel_reason().expect("original cancellation reason"),
+                            )
+                            .await
+                    };
+                    assert!(
+                        matches!(outcome, TransportOutcome::Ok(_)),
+                        "cleanup after {kind:?}, orphaned={orphaned}: {outcome:?}"
+                    );
+                    let requests = client.client.requests();
+                    assert_eq!(requests.len(), 1);
+                    assert_eq!(requests[0].method, Method::Post);
+                    assert!(requests[0].url.ends_with("/statements/stmt-cleanup/cancel"));
+                    assert_eq!(cx.budget(), budget, "cleanup must not renew the query");
+                    assert_eq!(cx.cancel_reason().map(|reason| reason.kind), Some(kind));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn remote_cleanup_preserves_capability_limits_and_correlation() {
+        use asupersync::{CapabilityBudget, CapabilityBudgetRequirements};
+
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::for_testing_with_budget(Budget::new().with_cost_quota(0));
+            let cleanup_limit = Budget::new()
+                .with_deadline(asupersync::time::wall_now() + Duration::from_secs(3))
+                .with_poll_quota(50)
+                .with_cost_quota(7);
+            let resource_limits = CapabilityBudget::new()
+                .with_memory_bytes(1_000_000)
+                .with_cpu_units(1_000)
+                .with_io_bytes(4_096)
+                .with_cleanup_budget(cleanup_limit);
+            cx.apply_child_capability_budget(resource_limits, CapabilityBudgetRequirements::NONE)
+                .expect("valid resource limits");
+            cx.set_request_id("query-correlation");
+            cx.cancel_with(CancelKind::CostBudget, Some("credit cap"));
+            let client = scripted_client(4, vec![ok_json(200, "{}")]);
+            let outcome = client
+                .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                .await;
+            assert!(matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+            let requests = client.client.requests();
+            let cleanup = &requests[0].cx;
+            assert_eq!(cleanup.request_id().as_deref(), Some("query-correlation"));
+            assert_eq!(cleanup.capability_budget(), resource_limits);
+            assert_eq!(cleanup.budget().poll_quota, cleanup_limit.poll_quota);
+            assert_eq!(cleanup.budget().cost_quota, cleanup_limit.cost_quota);
+            assert_eq!(cleanup.budget().deadline, cleanup_limit.deadline);
+            let capabilities = cleanup.capabilities();
+            assert!(capabilities.io && capabilities.time);
+            assert!(!capabilities.spawn && !capabilities.entropy && !capabilities.remote);
+            assert_eq!(requests[0].ambient_capabilities, Some(capabilities));
+            assert_eq!(cx.capability_budget(), resource_limits);
+            assert_eq!(cx.budget().cost_quota, Some(0));
+        });
+    }
+
+    #[test]
+    fn remote_cleanup_never_restores_missing_effect_authority() {
+        use asupersync::cx::cap::CapSet;
+
+        asupersync::test_utils::run_test(|| async {
+            let parent = Cx::for_testing();
+            let without_io = {
+                let _guard = parent
+                    .restrict::<CapSet<true, true, true, false, true>>()
+                    .set_current_restricted();
+                Cx::current().expect("restricted context")
+            };
+            let without_time = {
+                let _guard = parent
+                    .restrict::<CapSet<true, false, true, true, true>>()
+                    .set_current_restricted();
+                Cx::current().expect("restricted context")
+            };
+            for cx in [without_io, without_time] {
+                let client = scripted_client(4, vec![ok_json(200, "{}")]);
+                let outcome = client
+                    .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                    .await;
+                assert!(matches!(outcome, TransportOutcome::Err(_)), "{outcome:?}");
+                assert!(client.client.requests().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn remote_cleanup_refuses_exhausted_resource_and_cleanup_limits() {
+        use asupersync::{CapabilityBudget, CapabilityBudgetRequirements};
+
+        asupersync::test_utils::run_test(|| async {
+            for limits in [
+                CapabilityBudget::new().with_io_bytes(0),
+                CapabilityBudget::new().with_cleanup_budget(Budget::new().with_poll_quota(0)),
+                CapabilityBudget::new().with_cleanup_budget(Budget::new().with_cost_quota(0)),
+                CapabilityBudget::new()
+                    .with_cleanup_budget(Budget::new().with_deadline(Time::ZERO)),
+            ] {
+                let cx = Cx::for_testing();
+                cx.apply_child_capability_budget(limits, CapabilityBudgetRequirements::NONE)
+                    .expect("optional limits can be exhausted");
+                let client = scripted_client(4, vec![ok_json(200, "{}")]);
+                let outcome = client
+                    .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                    .await;
+                assert!(!matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+                assert!(client.client.requests().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn remote_cleanup_does_not_manufacture_runtime_authority() {
+        let cx = Cx::for_testing();
+        let client = scripted_client(4, vec![ok_json(200, "{}")]);
+        let outcome = poll_ready(client.cancel_orphaned_statement(
+            &cx,
+            auth(),
+            StatementHandle::new("stmt-cleanup"),
+        ));
+        assert!(matches!(outcome, TransportOutcome::Err(_)), "{outcome:?}");
+        assert!(client.client.requests().is_empty());
+    }
+
+    #[test]
+    fn remote_cleanup_preserves_lab_context_clock_and_limits() {
+        use asupersync::{CapabilityBudget, CapabilityBudgetRequirements};
+
+        let ((), report) = asupersync::lab::run_async_under_lab(7, |cx| async move {
+            assert!(asupersync::runtime::Runtime::current_handle().is_none());
+            assert!(cx.timer_driver().is_some());
+            let before = cx.budget();
+            let cleanup_limit = Duration::from_millis(250);
+            let resources = CapabilityBudget::new().with_cleanup_budget(
+                Budget::new()
+                    .with_deadline(cx.now_for_observability() + cleanup_limit)
+                    .with_poll_quota(10)
+                    .with_cost_quota(3),
+            );
+            cx.apply_child_capability_budget(resources, CapabilityBudgetRequirements::NONE)
+                .expect("valid cleanup limit");
+            cx.set_request_id("lab-cleanup");
+            let client = scripted_client(4, vec![ok_json(200, "{}")]);
+            // Complete synchronously so the RefCell-based script need not be
+            // Send. The actual HTTP cleanup executes inside the lab task.
+            let outcome = poll_ready(client.cancel_orphaned_statement(
+                &cx,
+                auth(),
+                StatementHandle::new("stmt-cleanup"),
+            ));
+            assert!(matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+            let requests = client.client.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].cx.task_id(), cx.task_id());
+            assert_eq!(requests[0].cx.region_id(), cx.region_id());
+            assert_eq!(requests[0].cx.budget(), before);
+            assert_eq!(requests[0].cx.capability_budget(), resources);
+            assert_eq!(requests[0].cx.request_id().as_deref(), Some("lab-cleanup"));
+            assert_eq!(requests[0].timeout, Some(cleanup_limit));
+            let capabilities = requests[0].cx.capabilities();
+            assert!(capabilities.io && capabilities.time);
+            assert!(!capabilities.spawn && !capabilities.entropy && !capabilities.remote);
+            assert_eq!(requests[0].ambient_capabilities, Some(capabilities));
+            assert_eq!(cx.budget(), before);
+
+            // An unrelated context cannot borrow an active lab task's authority.
+            let unrelated = Cx::for_testing();
+            let refused = poll_ready(client.cancel_orphaned_statement(
+                &unrelated,
+                auth(),
+                StatementHandle::new("stmt-unrelated"),
+            ));
+            assert!(matches!(refused, TransportOutcome::Err(_)), "{refused:?}");
+            assert_eq!(client.client.requests().len(), 1);
+        });
+        assert!(report.quiescent);
+        assert!(report.invariant_violations.is_empty());
+    }
+
+    #[test]
+    fn remote_cleanup_total_bound_uses_lab_time() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        let mut runtime = LabRuntime::new(LabConfig::new(11));
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        let (task, mut handle) = runtime
+            .state
+            .create_task(region, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("active lab task");
+                let mut config = fast_retry_config(4);
+                config.cancel_attempt_timeout = Some(Duration::from_millis(25));
+                let client = SnowflakeHttpClient::new(
+                    config,
+                    UnresponsiveRaw(std::sync::atomic::AtomicUsize::new(0)),
+                );
+                let started = cx.now_for_observability();
+                let outcome = client
+                    .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                    .await;
+                assert!(
+                    matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                        if reason.kind == CancelKind::Deadline),
+                    "{outcome:?}",
+                );
+                assert_eq!(
+                    client.client.0.load(std::sync::atomic::Ordering::Relaxed),
+                    1,
+                );
+                assert_eq!(
+                    cx.now_for_observability().duration_since(started),
+                    25_000_000,
+                );
+            })
+            .expect("spawn cleanup task");
+        runtime.scheduler.lock().schedule(task, 0);
+        runtime.run_until_idle();
+        assert!(!runtime.is_quiescent());
+        runtime.advance_time(25_000_000);
+        runtime.run_until_quiescent();
+        assert!(matches!(handle.try_join(), Ok(Some(()))));
+        assert!(runtime.is_quiescent());
+        assert!(runtime.check_invariants().is_empty());
+    }
+
+    struct UnresponsiveRaw(std::sync::atomic::AtomicUsize);
+
+    impl RawHttp for UnresponsiveRaw {
+        async fn send(
+            &self,
+            _cx: &Cx,
+            _method: Method,
+            _url: String,
+            _headers: Vec<(String, String)>,
+            _body: Vec<u8>,
+            _timeout: Option<Duration>,
+        ) -> Result<Response, AsupersyncClientError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Deliberately ignore the per-attempt timeout. The cleanup phase
+            // itself, not cooperation from a RawHttp implementation, must bind it.
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn remote_cleanup_total_bound_covers_unresponsive_sends_and_backoff() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::for_testing_with_budget(Budget::new().with_deadline(Time::ZERO));
+            let mut config = fast_retry_config(4);
+            config.cancel_attempt_timeout = Some(Duration::from_millis(25));
+            let client = SnowflakeHttpClient::new(
+                config.clone(),
+                UnresponsiveRaw(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let started = std::time::Instant::now();
+            let outcome = client
+                .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                .await;
+            assert!(
+                matches!(outcome, TransportOutcome::Cancelled(ref reason) if reason.kind == CancelKind::Deadline),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                client.client.0.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            config.retry.base_delay_ms = 10_000;
+            config.retry.max_delay_ms = 10_000;
+            config.retry.total_budget_ms = 60_000;
+            let client = SnowflakeHttpClient::new(
+                config,
+                ScriptedRaw::new(vec![ok_json(503, "{}"), ok_json(200, "{}")]),
+            );
+            let started = std::time::Instant::now();
+            let outcome = client
+                .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                .await;
+            assert!(
+                matches!(outcome, TransportOutcome::Cancelled(ref reason) if reason.kind == CancelKind::Deadline),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                client.client.requests().len(),
+                1,
+                "retry must remain bounded"
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn remote_cleanup_stays_bounded_when_exchange_timeouts_are_disabled() {
+        asupersync::test_utils::run_test(|| async {
+            for configured in [None, Some(Duration::from_secs(60))] {
+                let cx = Cx::for_testing();
+                let mut config = fast_retry_config(4);
+                config.attempt_timeout = configured;
+                config.cancel_attempt_timeout = configured;
+                let client =
+                    SnowflakeHttpClient::new(config, ScriptedRaw::new(vec![ok_json(200, "{}")]));
+                let outcome = client
+                    .cancel_orphaned_statement(&cx, auth(), StatementHandle::new("stmt-cleanup"))
+                    .await;
+                assert!(matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+                let requests = client.client.requests();
+                let bound = requests[0].timeout.expect("cleanup always has a bound");
+                assert!(!bound.is_zero());
+                assert!(bound <= DEFAULT_CANCEL_ATTEMPT_TIMEOUT);
+                assert!(requests[0].cx.budget().deadline.is_some());
+            }
         });
     }
 
