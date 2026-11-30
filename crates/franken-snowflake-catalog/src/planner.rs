@@ -7,6 +7,7 @@ use franken_snowflake_core::guardrails::{
     DEFAULT_MAX_RESULT_BYTES, DEFAULT_MAX_RESULT_ROWS, QueryPlanGuard, QuerySafetyLimits,
     enforce_query_safety,
 };
+use franken_snowflake_core::sql_lexer::{self, SqlToken, SqlTokenKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -415,7 +416,8 @@ pub fn plan_raw_sql_dry_run(request: &RawSqlPlanRequest) -> Result<QueryPlan, Ve
         Err(refusal) => return Err(vec![refusal]),
     };
 
-    let has_sql_limit = has_result_limit(&sql);
+    let sql_limit = raw_result_limit(&sql).map_err(|refusal| vec![refusal])?;
+    let has_sql_limit = matches!(sql_limit, RawResultLimit::Bounded);
     let pushed_limit = if has_sql_limit {
         request.limit
     } else {
@@ -425,7 +427,7 @@ pub fn plan_raw_sql_dry_run(request: &RawSqlPlanRequest) -> Result<QueryPlan, Ve
             } else {
                 warnings.push(PlanWarning {
                     code: "FSNOW_UNCONSTRAINED_QUERY_ADVISORY".to_owned(),
-                    message: "raw SELECT had no LIMIT; planner pushed down the default row cap"
+                    message: "raw SELECT had no finite outer LIMIT/FETCH; planner pushed down the default row cap"
                         .to_owned(),
                 });
                 Some(DEFAULT_MAX_RESULT_ROWS)
@@ -436,13 +438,26 @@ pub fn plan_raw_sql_dry_run(request: &RawSqlPlanRequest) -> Result<QueryPlan, Ve
     let mut bindings = BTreeMap::new();
     let mut next_binding = 1usize;
     if !has_sql_limit && let Some(limit) = pushed_limit {
-        sql.push_str(" LIMIT ");
-        sql.push_str(&push_binding(
+        let placeholder = push_binding(
             &mut bindings,
             &mut next_binding,
             DtypeClass::Number,
             limit.to_string(),
-        ));
+        );
+        match sql_limit {
+            RawResultLimit::Missing => {
+                // A trailing -- or // comment must not swallow the new clause.
+                sql.push_str("\nLIMIT ");
+                sql.push_str(&placeholder);
+            }
+            RawResultLimit::Unlimited { start, end } => {
+                // Preserve ORDER BY, OFFSET and the original query level.
+                // Appending another LIMIT would be invalid; wrapping can change
+                // ordering, so replace only the documented unlimited count.
+                sql.replace_range(start..end, &placeholder);
+            }
+            RawResultLimit::Bounded => {}
+        }
     }
 
     let result_row_cap = pushed_limit.unwrap_or(DEFAULT_MAX_RESULT_ROWS);
@@ -564,29 +579,48 @@ fn plan_refusal_from_core_error(
 
 fn normalize_raw_select(sql: &str) -> Result<String, PlanRefusal> {
     let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return Err(raw_sql_refusal("raw SQL must be a single SELECT statement"));
-    }
-    let without_trailing_semicolon = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    if has_statement_separator(without_trailing_semicolon) {
+    let lexed = sql_lexer::lex(trimmed);
+    if lexed.is_unreliable() {
         return Err(raw_sql_refusal(
-            "raw SQL dry-run accepts one statement; semicolon chaining is refused",
+            "raw SQL has unterminated or ambiguous strings/comments",
         ));
     }
-    if first_keyword(without_trailing_semicolon).as_deref() != Some("select") {
+    if lexed.statement_count() != 1 || lexed.has_empty_statement() {
+        return Err(raw_sql_refusal(
+            "raw SQL dry-run accepts one statement; empty statements and semicolon chaining are refused",
+        ));
+    }
+    if lexed.significant().next().and_then(SqlToken::word).as_deref() != Some("select") {
         return Err(raw_sql_refusal("raw SQL dry-run accepts SELECT only"));
     }
-    for keyword in [
-        "alter", "call", "copy", "create", "delete", "drop", "execute", "grant", "insert", "merge",
-        "put", "remove", "revoke", "rm", "truncate", "undrop", "update", "use",
-    ] {
-        if contains_word(without_trailing_semicolon, keyword) {
-            return Err(raw_sql_refusal(
-                "raw SQL dry-run refused a mutating or session-changing keyword",
-            ));
-        }
+    if sql_lexer::read_side_effect(&lexed).is_some() {
+        return Err(raw_sql_refusal(
+            "raw SQL dry-run refused a side-effecting SELECT",
+        ));
     }
-    Ok(without_trailing_semicolon.to_owned())
+    if lexed.words().iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "alter" | "call" | "copy" | "create" | "delete" | "drop" | "execute" | "grant"
+                | "insert" | "merge" | "put" | "remove" | "revoke" | "rm" | "truncate"
+                | "undrop" | "update" | "use"
+        )
+    }) {
+        return Err(raw_sql_refusal(
+            "raw SQL dry-run refused a mutating or session-changing keyword",
+        ));
+    }
+
+    // Strip one actual terminal separator, including when comments follow it.
+    // Byte spans come from the same lexer that validated statement boundaries;
+    // semicolons inside quoted data and the comments themselves stay intact.
+    let mut normalized = trimmed.to_owned();
+    if let Some(token) = lexed.significant().last()
+        && token.kind == SqlTokenKind::Semicolon
+    {
+        normalized.replace_range(token.start..token.start + token.text.len(), "");
+    }
+    Ok(normalized.trim_end().to_owned())
 }
 
 fn raw_sql_refusal(message: impl Into<String>) -> PlanRefusal {
@@ -1065,122 +1099,138 @@ fn warnings_for_request(request: &DatasetQueryRequest) -> Vec<PlanWarning> {
     }
 }
 
-fn has_result_limit(sql: &str) -> bool {
-    contains_word(sql, "limit") || contains_word(sql, "fetch")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawResultLimit {
+    Missing,
+    Bounded,
+    Unlimited { start: usize, end: usize },
 }
 
-fn first_keyword(sql: &str) -> Option<String> {
-    executable_sql_tokens(sql).words.into_iter().next()
-}
-
-fn contains_word(sql: &str, needle: &str) -> bool {
-    executable_sql_tokens(sql)
-        .words
-        .into_iter()
-        .any(|part| part == needle)
-}
-
-fn has_statement_separator(sql: &str) -> bool {
-    executable_sql_tokens(sql).has_semicolon
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ExecutableSqlTokens {
-    words: Vec<String>,
-    has_semicolon: bool,
-}
-
-fn executable_sql_tokens(sql: &str) -> ExecutableSqlTokens {
-    let mut tokens = ExecutableSqlTokens::default();
-    let mut word = String::new();
-    let mut chars = sql.chars().peekable();
-    let mut comment_depth = 0usize;
-    let mut state = SqlScanState::Normal;
-
-    while let Some(ch) = chars.next() {
-        match state {
-            SqlScanState::Normal => match ch {
-                '-' if chars.peek() == Some(&'-') => {
-                    chars.next();
-                    flush_word(&mut word, &mut tokens.words);
-                    state = SqlScanState::LineComment;
-                }
-                '/' if chars.peek() == Some(&'*') => {
-                    chars.next();
-                    flush_word(&mut word, &mut tokens.words);
-                    comment_depth = 1;
-                    state = SqlScanState::BlockComment;
-                }
-                '\'' => {
-                    flush_word(&mut word, &mut tokens.words);
-                    state = SqlScanState::SingleQuoted;
-                }
-                '"' => {
-                    flush_word(&mut word, &mut tokens.words);
-                    state = SqlScanState::DoubleQuoted;
-                }
-                ';' => {
-                    flush_word(&mut word, &mut tokens.words);
-                    tokens.has_semicolon = true;
-                }
-                _ if ch.is_ascii_alphanumeric() || ch == '_' => {
-                    word.push(ch.to_ascii_lowercase());
-                }
-                _ => flush_word(&mut word, &mut tokens.words),
-            },
-            SqlScanState::SingleQuoted => match ch {
-                '\\' => {
-                    chars.next();
-                }
-                '\'' if chars.peek() == Some(&'\'') => {
-                    chars.next();
-                }
-                '\'' => state = SqlScanState::Normal,
-                _ => {}
-            },
-            SqlScanState::DoubleQuoted => match ch {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                }
-                '"' => state = SqlScanState::Normal,
-                _ => {}
-            },
-            SqlScanState::LineComment => {
-                if matches!(ch, '\n' | '\r') {
-                    state = SqlScanState::Normal;
-                }
-            }
-            SqlScanState::BlockComment => {
-                if ch == '/' && chars.peek() == Some(&'*') {
-                    chars.next();
-                    comment_depth += 1;
-                } else if ch == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    comment_depth -= 1;
-                    if comment_depth == 0 {
-                        state = SqlScanState::Normal;
-                    }
-                }
-            }
+/// Inspect only the outer query's LIMIT/FETCH clause using the shared lexer.
+/// Snowflake documents non-negative integer counts and three unlimited values:
+/// NULL, '', and $$$$. Keep the count's source span for an in-place replacement.
+/// Docs consulted 2026-11-29:
+/// <https://docs.snowflake.com/en/sql-reference/constructs/limit>.
+fn raw_result_limit(sql: &str) -> Result<RawResultLimit, PlanRefusal> {
+    let lexed = sql_lexer::lex(sql);
+    let mut depth = 0usize;
+    let mut outer = Vec::new();
+    for token in lexed.significant() {
+        if token.kind == SqlTokenKind::Symbol && token.text == "(" {
+            depth += 1;
+        } else if token.kind == SqlTokenKind::Symbol && token.text == ")" {
+            depth = depth
+                .checked_sub(1)
+                .ok_or_else(|| raw_sql_refusal("raw SQL has unbalanced parentheses"))?;
+        } else if depth == 0 {
+            outer.push(token);
         }
     }
+    if depth != 0 {
+        return Err(raw_sql_refusal("raw SQL has unbalanced parentheses"));
+    }
 
-    flush_word(&mut word, &mut tokens.words);
-    tokens
+    let mut clauses = outer.iter().enumerate().filter(|(index, token)| {
+        (raw_token_is_word(token, "limit") || raw_token_is_word(token, "fetch"))
+            && index
+                .checked_sub(1)
+                .and_then(|previous| outer.get(previous))
+                .is_none_or(|previous| {
+                    previous.kind != SqlTokenKind::Symbol
+                        || !matches!(previous.text, "." | ":")
+                })
+    });
+    let Some((index, keyword)) = clauses.next() else {
+        if outer.iter().enumerate().any(|(index, token)| {
+            raw_token_is_word(token, "offset")
+                && index
+                    .checked_sub(1)
+                    .and_then(|previous| outer.get(previous))
+                    .is_none_or(|previous| {
+                        previous.kind != SqlTokenKind::Symbol
+                            || !matches!(previous.text, "." | ":")
+                    })
+        }) {
+            return Err(raw_sql_refusal(
+                "outer OFFSET requires an explicit LIMIT or FETCH row bound",
+            ));
+        }
+        return Ok(RawResultLimit::Missing);
+    };
+    if clauses.next().is_some() {
+        return Err(raw_sql_refusal(
+            "raw SQL has multiple outer LIMIT/FETCH clauses; use one explicit outer row limit",
+        ));
+    }
+
+    let is_fetch = raw_token_is_word(keyword, "fetch");
+    let mut count_index = index + 1;
+    if is_fetch
+        && outer.get(count_index).is_some_and(|token| {
+            raw_token_is_word(token, "first") || raw_token_is_word(token, "next")
+        })
+    {
+        count_index += 1;
+    }
+    let count = outer
+        .get(count_index)
+        .ok_or_else(|| raw_sql_refusal("outer LIMIT/FETCH is missing its row count"))?;
+    let limit = raw_count_token(count)?;
+    let mut tail = count_index + 1;
+
+    if is_fetch {
+        if outer.get(tail).is_some_and(|token| {
+            raw_token_is_word(token, "row") || raw_token_is_word(token, "rows")
+        }) {
+            tail += 1;
+        }
+        if outer
+            .get(tail)
+            .is_some_and(|token| raw_token_is_word(token, "only"))
+        {
+            tail += 1;
+        }
+    } else if outer
+        .get(tail)
+        .is_some_and(|token| raw_token_is_word(token, "offset"))
+    {
+        tail += 1;
+        let offset = outer
+            .get(tail)
+            .ok_or_else(|| raw_sql_refusal("outer OFFSET is missing its row count"))?;
+        raw_count_token(offset)?;
+        tail += 1;
+    }
+    if tail != outer.len() {
+        return Err(raw_sql_refusal(
+            "outer LIMIT/FETCH shape is unsupported; use a constant count and optional OFFSET",
+        ));
+    }
+    Ok(limit)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SqlScanState {
-    Normal,
-    SingleQuoted,
-    DoubleQuoted,
-    LineComment,
-    BlockComment,
+fn raw_token_is_word(token: &SqlToken<'_>, word: &str) -> bool {
+    token.kind == SqlTokenKind::Word && token.text.eq_ignore_ascii_case(word)
 }
 
-fn flush_word(word: &mut String, words: &mut Vec<String>) {
-    if !word.is_empty() {
-        words.push(std::mem::take(word));
+fn raw_count_token(token: &SqlToken<'_>) -> Result<RawResultLimit, PlanRefusal> {
+    if token.kind == SqlTokenKind::Number
+        && !token.text.is_empty()
+        && token.text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        Ok(RawResultLimit::Bounded)
+    } else if raw_token_is_word(token, "null")
+        || (token.kind == SqlTokenKind::StringLiteral && token.text == "''")
+        || (token.kind == SqlTokenKind::DollarString && token.text == "$$$$")
+    {
+        Ok(RawResultLimit::Unlimited {
+            start: token.start,
+            end: token.start + token.text.len(),
+        })
+    } else {
+        Err(raw_sql_refusal(
+            "outer LIMIT/FETCH/OFFSET must use a non-negative integer constant or documented unlimited value",
+        ))
     }
 }
 
@@ -1994,6 +2044,209 @@ role = "time_index"
     }
 
     #[test]
+    fn raw_sql_boundaries_and_side_effects_use_the_shared_lexer() -> Result<(), String> {
+        for sql in [
+            "SELECT $$it's$$; DELETE FROM events_daily",
+            "SELECT $$it's$$; DROP TABLE events_daily",
+            r#"select 'don\'t'; delete from events_daily"#,
+            "select system$cancel_all_queries(1)",
+            "select seq.nextval from events_daily",
+            "select /* /* nested */ remaining */ 1",
+            "select 'unterminated",
+            "select $$unterminated",
+            "select 1;;",
+        ] {
+            let refusals = plan_raw_sql_dry_run(&base_raw_request(sql))
+                .err()
+                .ok_or_else(|| format!("unsafe raw plan was accepted: {sql}"))?;
+            assert!(
+                refusals.iter().any(|refusal| refusal.code == "FSNOW_RAW_SQL_UNSAFE"),
+                "{sql}: {refusals:?}"
+            );
+        }
+        for sql in [
+            r#"select $$it's; DROP TABLE x; LIMIT 1$$ as "fetch" from events_daily"#,
+            r#"select 'don\'t delete; limit 1' as value from events_daily"#,
+            r#"select "drop", "LIMIT" from "events;daily""#,
+            "select system$typeof(1) as value",
+            "select 'seq.nextval' as value",
+        ] {
+            let plan = plan_raw_sql_dry_run(&base_raw_request(sql))
+                .map_err(|refusals| format!("quoted data was refused: {sql}: {refusals:?}"))?;
+            assert_eq!(plan.sql, format!("{sql}\nLIMIT ?"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_row_caps_constrain_the_outer_query_after_comments() -> Result<(), String> {
+        for (sql, normalized) in [
+            (
+                "select * from (select * from events_daily limit 1) nested",
+                "select * from (select * from events_daily limit 1) nested",
+            ),
+            (
+                "select * from events_daily where value in (select value from other_events fetch first 1 row only)",
+                "select * from events_daily where value in (select value from other_events fetch first 1 row only)",
+            ),
+            (
+                "select payload:limit, payload:fetch, payload:offset from events_daily",
+                "select payload:limit, payload:fetch, payload:offset from events_daily",
+            ),
+            (
+                "select * from events_daily -- LIMIT 999",
+                "select * from events_daily -- LIMIT 999",
+            ),
+            (
+                "select * from events_daily // FETCH 999",
+                "select * from events_daily // FETCH 999",
+            ),
+            (
+                "select * from events_daily; -- terminal comment",
+                "select * from events_daily -- terminal comment",
+            ),
+        ] {
+            let plan = plan_raw_sql_dry_run(&base_raw_request(sql))
+                .map_err(|refusals| format!("{sql}: {refusals:?}"))?;
+            assert_eq!(plan.sql, format!("{normalized}\nLIMIT ?"));
+            assert_eq!(
+                plan.bindings.get("1").map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
+                Some(("FIXED", "10000"))
+            );
+            assert_eq!(plan.bindings.len(), 1);
+            assert_eq!(plan.guardrails.result_row_cap, DEFAULT_MAX_RESULT_ROWS);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finite_outer_limits_and_fetch_preserve_sql_and_client_caps() -> Result<(), String> {
+        for sql in [
+            "select * from events_daily limit 10",
+            "select * from events_daily limit 0 offset 3",
+            "select * from events_daily LIMIT 10 OFFSET NULL",
+            "select * from events_daily fetch first 10 rows only",
+            "select * from events_daily offset 3 rows fetch next 10 rows only",
+            "select * from events_daily fetch 10",
+            "select * from (select * from events_daily limit 1) nested limit 10 -- complete",
+        ] {
+            for local_cap in [None, Some(3)] {
+                let mut request = base_raw_request(sql);
+                request.limit = local_cap;
+                let plan = plan_raw_sql_dry_run(&request)
+                    .map_err(|refusals| format!("{sql}: {refusals:?}"))?;
+                assert_eq!(plan.sql, sql);
+                assert!(plan.bindings.is_empty());
+                assert_eq!(
+                    plan.guardrails.result_row_cap,
+                    local_cap.unwrap_or(DEFAULT_MAX_RESULT_ROWS)
+                );
+                assert!(!plan.warnings.iter().any(|warning| {
+                    warning.code == "FSNOW_UNCONSTRAINED_QUERY_ADVISORY"
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlimited_outer_counts_are_replaced_without_changing_order_or_offset() -> Result<(), String> {
+        for (sql, bounded) in [
+            (
+                "select 'NULL' as value from events_daily ORDER BY value LIMIT /* budget */ NULL OFFSET 3 -- tail",
+                "select 'NULL' as value from events_daily ORDER BY value LIMIT /* budget */ ? OFFSET 3 -- tail",
+            ),
+            (
+                "select * from events_daily limit ''",
+                "select * from events_daily limit ?",
+            ),
+            (
+                "select * from events_daily limit $$$$",
+                "select * from events_daily limit ?",
+            ),
+            (
+                "select * from events_daily ORDER BY value OFFSET 3 ROWS FETCH NEXT NULL ROWS ONLY",
+                "select * from events_daily ORDER BY value OFFSET 3 ROWS FETCH NEXT ? ROWS ONLY",
+            ),
+            (
+                "select * from events_daily FETCH FIRST '' ROW ONLY",
+                "select * from events_daily FETCH FIRST ? ROW ONLY",
+            ),
+            (
+                "select * from events_daily FETCH $$$$",
+                "select * from events_daily FETCH ?",
+            ),
+        ] {
+            for limit in [None, Some(25)] {
+                let mut request = base_raw_request(sql);
+                request.limit = limit;
+                let plan = plan_raw_sql_dry_run(&request)
+                    .map_err(|refusals| format!("{sql}: {refusals:?}"))?;
+                assert_eq!(plan.sql, bounded);
+                assert_eq!(plan.bindings.len(), 1);
+                assert_eq!(
+                    plan.bindings.get("1").map(|binding| binding.value.clone()),
+                    Some(limit.unwrap_or(DEFAULT_MAX_RESULT_ROWS).to_string())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicitly_unbounded_raw_modes_preserve_unlimited_clauses() -> Result<(), String> {
+        let sql = "select * from events_daily ORDER BY value LIMIT NULL OFFSET 3";
+        for export_mode in [false, true] {
+            let mut request = base_raw_request(sql);
+            request.export_mode = export_mode;
+            if !export_mode {
+                request.confirmation_token = Some("explicit-unbounded-read".to_owned());
+            }
+            let plan = plan_raw_sql_dry_run(&request)
+                .map_err(|refusals| format!("explicit unbounded mode refused: {refusals:?}"))?;
+            assert_eq!(plan.sql, sql);
+            assert!(plan.bindings.is_empty());
+
+            request.limit = Some(25);
+            let bounded = plan_raw_sql_dry_run(&request)
+                .map_err(|refusals| format!("explicit row cap refused: {refusals:?}"))?;
+            assert_eq!(
+                bounded.sql,
+                "select * from events_daily ORDER BY value LIMIT ? OFFSET 3"
+            );
+            assert_eq!(
+                bounded.bindings.get("1").map(|binding| binding.value.as_str()),
+                Some("25")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_outer_limit_shapes_are_refused_before_rewriting() {
+        for sql in [
+            "select * from events_daily OFFSET 3",
+            "select * from events_daily OFFSET 3 ROWS",
+            "select * from events_daily LIMIT ?",
+            "select * from events_daily LIMIT -1",
+            "select * from events_daily LIMIT 5 OFFSET -1",
+            "select * from events_daily FETCH FIRST ? ROWS ONLY",
+            "select * from events_daily LIMIT 5 FETCH FIRST 1 ROW ONLY",
+            "select * from events_daily LIMIT 5 UNION ALL select * from other_events",
+            "select (1",
+            "select 1)",
+        ] {
+            assert!(
+                matches!(
+                    plan_raw_sql_dry_run(&base_raw_request(sql)),
+                    Err(refusals) if refusals.iter().any(|refusal| refusal.code == "FSNOW_RAW_SQL_UNSAFE")
+                ),
+                "{sql} must not receive a guessed LIMIT rewrite"
+            );
+        }
+    }
+
+    #[test]
     fn raw_sql_dry_run_refuses_mutation_and_statement_chaining() {
         let mut request = base_raw_request("delete from events_daily");
         let mutation = plan_raw_sql_dry_run(&request);
@@ -2034,7 +2287,7 @@ role = "time_index"
         if let Ok(plan) = plan {
             assert_eq!(
                 plan.sql,
-                "select * from events_daily where action = 'delete; drop table x' LIMIT ?"
+                "select * from events_daily where action = 'delete; drop table x'\nLIMIT ?"
             );
             assert_eq!(
                 plan.bindings.get("1").map(|binding| binding.value.as_str()),
@@ -2065,7 +2318,7 @@ role = "time_index"
         assert!(plan.is_ok());
         if let Ok(plan) = plan {
             assert_eq!(plan.mode, PlanMode::RawSql);
-            assert_eq!(plan.sql, "select * from events_daily LIMIT ?");
+            assert_eq!(plan.sql, "select * from events_daily\nLIMIT ?");
             assert_eq!(
                 plan.bindings.get("1").map(|binding| binding.value.as_str()),
                 Some("10000")
@@ -2223,9 +2476,14 @@ role = "time_index"
     }
 
     #[test]
-    fn executable_sql_tokens_handles_nested_block_comments() {
-        let tokens = executable_sql_tokens("SELECT /* /* nested */ comment */ col FROM tbl");
-        assert_eq!(tokens.words, vec!["select", "col", "from", "tbl"]);
-        assert!(!tokens.has_semicolon);
+    fn raw_sql_planner_keeps_block_comments_and_literal_semicolons() -> Result<(), String> {
+        let request = base_raw_request("/* read */ SELECT ';' FROM tbl; /* terminal */");
+        let plan = plan_raw_sql_dry_run(&request)
+            .map_err(|refusals| format!("unambiguous comments were refused: {refusals:?}"))?;
+        assert_eq!(
+            plan.sql,
+            "/* read */ SELECT ';' FROM tbl /* terminal */\nLIMIT ?"
+        );
+        Ok(())
     }
 }
