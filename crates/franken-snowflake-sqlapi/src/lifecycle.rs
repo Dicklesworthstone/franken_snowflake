@@ -108,9 +108,11 @@ pub struct PollPlan {
     /// Client-side bound on execution, from submit (or resume) to a terminal
     /// status: past it the driver cancels the statement with
     /// `CancelKind::Deadline`, remote cancel included. A backstop for the
-    /// server's own statement timeout; partition downloads after completion
-    /// are not counted, and one in-flight poll exchange can overrun it by at
-    /// most the transport's per-exchange bound.
+    /// server's own statement timeout. Read submissions carrying the retry
+    /// contract and all poll exchanges are interrupted at this bound, followed
+    /// by bounded handle recovery/cancellation. A write or non-idempotent
+    /// submission first waits for its transport response to avoid replaying an
+    /// uncertain operation. Partition downloads after completion are excluded.
     pub execution_timeout: Option<Duration>,
     /// Advisory credit cap: past its time bound the driver cancels with
     /// `CancelKind::CostBudget`, remote cancel included.
@@ -1420,9 +1422,12 @@ mod tests {
         });
         if let Some(counts) = counts {
             metadata["partitionInfo"] = serde_json::json!(
-                counts.iter().map(|count| serde_json::json!({
-                    "rowCount": count
-                })).collect::<Vec<_>>()
+                counts
+                    .iter()
+                    .map(|count| serde_json::json!({
+                        "rowCount": count
+                    }))
+                    .collect::<Vec<_>>()
             );
         }
         serde_json::to_vec(&serde_json::json!({
@@ -1443,15 +1448,10 @@ mod tests {
             (1, vec![-1, 2]),
             (i64::MAX, vec![1, i64::MAX]),
         ] {
-            let body = integrity_result_body(
-                num_rows,
-                Some(&counts),
-                1,
-                serde_json::json!([["inline"]]),
-            );
+            let body =
+                integrity_result_body(num_rows, Some(&counts), 1, serde_json::json!([["inline"]]));
             for polled in [false, true] {
-                let mut machine =
-                    StatementMachine::new(PollPlan::default().with_row_cap(Some(1)));
+                let mut machine = StatementMachine::new(PollPlan::default().with_row_cap(Some(1)));
                 let result = if polled {
                     assert!(matches!(
                         machine.on_submit(
@@ -1495,8 +1495,7 @@ mod tests {
                     columns,
                     rows.clone(),
                 );
-                let mut machine =
-                    StatementMachine::new(PollPlan::default().with_row_cap(Some(1)));
+                let mut machine = StatementMachine::new(PollPlan::default().with_row_cap(Some(1)));
                 let error = machine
                     .on_submit(ResponseClass::Completed, &body)
                     .expect_err("a malformed row must not complete or enter assembly");
@@ -1573,16 +1572,16 @@ mod tests {
             machine.on_submit(ResponseClass::Completed, &terminal),
             Ok(Progress::FetchPartition { partition: 1, .. })
         ));
-        assert_eq!(machine.drain_rows(), vec![vec![Some("first".to_owned()), None]]);
+        assert_eq!(
+            machine.drain_rows(),
+            vec![vec![Some("first".to_owned()), None]]
+        );
         assert!(matches!(
             machine.on_partition(ResponseClass::Completed, 1, br#"[]"#),
             Ok(Progress::FetchPartition { partition: 2, .. })
         ));
-        let result = machine.on_partition(
-            ResponseClass::Completed,
-            2,
-            br#"{"data":[[null,"last"]]}"#,
-        );
+        let result =
+            machine.on_partition(ResponseClass::Completed, 2, br#"{"data":[[null,"last"]]}"#);
         assert!(
             matches!(&result, Ok(Progress::Complete(done))
                 if done.rows == vec![vec![None, Some("last".to_owned())]]),

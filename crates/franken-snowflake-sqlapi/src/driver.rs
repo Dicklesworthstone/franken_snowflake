@@ -913,8 +913,10 @@ async fn drive<T: StatementTransport, A: AuthProvider>(
 }
 
 /// Submit `request` and feed Snowflake's answer to `machine`: the first
-/// [`Progress`] and decoded response length, or how the statement ended before
-/// it had a handle. The length supplies inline-partition progress telemetry.
+/// [`Progress`], decoded response length, and any cancellation that interrupted
+/// submission, or how the statement ended before it had a handle. The length
+/// supplies inline-partition progress telemetry. An interrupted read may recover
+/// a terminal result; its rows must not escape after its execution budget ended.
 #[allow(clippy::too_many_arguments)]
 async fn submit<T: StatementTransport, A: AuthProvider>(
     cx: &Cx,
@@ -925,7 +927,8 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     request: &SubmitStatementRequest,
     params: &SubmitQueryParams,
     machine: &mut StatementMachine,
-) -> SnowflakeOutcome<(Progress, usize)> {
+    bounds: &mut ExecutionBounds,
+) -> SnowflakeOutcome<(Progress, usize, Option<CancelReason>)> {
     let body = match serde_json::to_vec(request) {
         Ok(body) => body,
         Err(error) => {
@@ -945,7 +948,6 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     // never have arrived, the resubmit would start it.
     let recoverable_read = submit_route(params).has_retry_contract()
         && sql_lexer::is_side_effect_free_read(&request.statement);
-    let answer_early = !params.asynchronous && recoverable_read;
     // A cancellation mask protects cooperative cancellation, not Future::drop.
     // Hold a separate cleanup obligation before waiting for the POST response:
     // a disconnect can destroy this whole future before a handle is available,
@@ -966,6 +968,7 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         armed: false,
     };
     let mut learn_handle = false;
+    let mut interrupted = None;
     let mut recovery_deadline: Option<asupersync::Time> = None;
     let submit_response = loop {
         let route = if learn_handle {
@@ -987,6 +990,9 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         if !learn_handle && cx.checkpoint().is_err() {
             return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
         }
+        if !learn_handle && let Some(reason) = bounds.passed() {
+            return SnowflakeOutcome::cancelled(reason);
+        }
         pending.arm(auth);
         // One deadline covers the whole handle lookup, including transport
         // retries/backoff and credential refresh. Re-arming first preserves
@@ -995,7 +1001,11 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         let recovery_remaining = recovery_deadline
             .map(|deadline| Duration::from_nanos(deadline.duration_since(recovery_now)));
         if recovery_remaining.is_some_and(|remaining| remaining.is_zero()) {
-            return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
+            return SnowflakeOutcome::cancelled(
+                interrupted
+                    .clone()
+                    .unwrap_or_else(|| local_cancel_reason(cx)),
+            );
         }
         // Once the POST is on the wire Snowflake may accept the statement, and
         // only its answer names the handle to cancel (a synchronous submit is
@@ -1006,14 +1016,20 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         // statement until its server-side timeout. A read abandons it instead
         // and asks for the handle with the async resubmit.
         let exchange = run_with_cancellation_mask(cx, client.submit_statement(cx, submit));
-        let answer = if answer_early && !learn_handle {
-            let Some(answer) = answered_before_cancel(cx, exchange).await else {
-                learn_handle = true;
-                recovery_deadline =
-                    Some(cx.now_for_observability() + SUBMIT_HANDLE_RECOVERY_TIMEOUT);
-                continue;
-            };
-            answer
+        let answer = if recoverable_read && !learn_handle {
+            match within_execution_bounds(cx, bounds, answered_before_cancel(cx, exchange))
+                .await
+                .and_then(|answer| answer.ok_or_else(|| local_cancel_reason(cx)))
+            {
+                Ok(answer) => answer,
+                Err(reason) => {
+                    interrupted = Some(reason);
+                    learn_handle = true;
+                    recovery_deadline =
+                        Some(cx.now_for_observability() + SUBMIT_HANDLE_RECOVERY_TIMEOUT);
+                    continue;
+                }
+            }
         } else if let Some(remaining) = recovery_remaining {
             let lookup = asupersync::time::timeout(recovery_now, remaining, exchange);
             // The timeout's own Sleep is a cancellation point too. Mask the
@@ -1024,7 +1040,11 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
                 Err(_elapsed) => {
                     // Acceptance is still unresolved. Keep the pending guard
                     // armed so its bounded detached recovery owns the query.
-                    return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
+                    return SnowflakeOutcome::cancelled(
+                        interrupted
+                            .clone()
+                            .unwrap_or_else(|| local_cancel_reason(cx)),
+                    );
                 }
             }
         } else {
@@ -1039,8 +1059,7 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
                     Ok(fresh) => *auth = fresh,
                     Err(error) => {
                         return failed_submit_outcome(
-                            cx,
-                            learn_handle,
+                            interrupted.as_ref(),
                             SnowflakeOutcome::err(error),
                         );
                     }
@@ -1063,19 +1082,17 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
                 break response;
             }
             SnowflakeOutcome::Err(error) => {
-                return failed_submit_outcome(cx, learn_handle, SnowflakeOutcome::err(error));
+                return failed_submit_outcome(interrupted.as_ref(), SnowflakeOutcome::err(error));
             }
             SnowflakeOutcome::Cancelled(reason) => {
                 return failed_submit_outcome(
-                    cx,
-                    learn_handle,
+                    interrupted.as_ref(),
                     SnowflakeOutcome::cancelled(reason),
                 );
             }
             SnowflakeOutcome::Panicked(payload) => {
                 return failed_submit_outcome(
-                    cx,
-                    learn_handle,
+                    interrupted.as_ref(),
                     SnowflakeOutcome::panicked(payload),
                 );
             }
@@ -1090,11 +1107,14 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
             // The lifecycle now knows the handle (or a terminal outcome), so
             // its normal guard takes over without a duplicate recovery submit.
             pending.armed = false;
-            SnowflakeOutcome::ok((progress, submit_response.body.len()))
+            SnowflakeOutcome::ok((
+                progress,
+                submit_response.body.len(),
+                interrupted.or_else(|| bounds.passed()),
+            ))
         }
         Err(error) => failed_submit_outcome(
-            cx,
-            learn_handle,
+            interrupted.as_ref(),
             SnowflakeOutcome::err(error.into_snowflake_error()),
         ),
     }
@@ -1183,6 +1203,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     let mut machine = StatementMachine::new(poll_plan);
     // A statement resumed by its handle has already run: poll it at once.
     let mut poll_now = false;
+    let mut submit_interruption = None;
     let mut progress = match start {
         Start::Handle(handle) => {
             poll_now = true;
@@ -1200,7 +1221,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     ),
                 ));
             }
-            let (progress, body_bytes) = match submit(
+            let submitted = submit(
                 cx,
                 client,
                 provider,
@@ -1209,14 +1230,17 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 &request,
                 &params,
                 &mut machine,
+                &mut bounds,
             )
-            .await
-            {
+            .await;
+            stats.execution = Some(elapsed_since(started));
+            let (progress, body_bytes, interrupted) = match submitted {
                 SnowflakeOutcome::Ok(progress) => progress,
                 SnowflakeOutcome::Err(error) => return SnowflakeOutcome::err(error),
                 SnowflakeOutcome::Cancelled(reason) => return SnowflakeOutcome::cancelled(reason),
                 SnowflakeOutcome::Panicked(payload) => return SnowflakeOutcome::panicked(payload),
             };
+            submit_interruption = interrupted;
             notify(
                 &mut observer,
                 DriverEvent::Submitted {
@@ -1224,13 +1248,26 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     running: matches!(progress, Progress::PollAgain(_)),
                 },
             );
-            notify_inline_partition(&mut observer, &progress, &machine, body_bytes);
+            if submit_interruption.is_none() {
+                notify_inline_partition(&mut observer, &progress, &machine, body_bytes);
+            }
             progress
         }
     };
 
     // From here the statement is accepted and, while it runs, guarded.
     guard.arm(cx, &auth, &progress);
+
+    if let Some(reason) = submit_interruption {
+        if let Progress::PollAgain(handle) = &progress {
+            return cancel_locally(cx, client, &auth, handle, reason).await;
+        }
+        // Recovery (or a non-replayable submit) learned that execution already
+        // ended. No remote cancel is needed, but rows that arrived after the
+        // query's bound cannot turn its cancellation into a success.
+        guard.finish();
+        return SnowflakeOutcome::cancelled(reason);
+    }
 
     // Execution lasts while the statement is being polled; it is measured up
     // to its first non-polling progress (terminal status or partitions).
@@ -1319,15 +1356,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 };
                 guard.track(&auth);
-                let poll = client
-                    .poll_statement(
+                let poll = within_execution_bounds(
+                    cx,
+                    &mut bounds,
+                    client.poll_statement(
                         cx,
                         PollHttpRequest {
                             auth: auth.clone(),
                             statement_handle: handle.clone(),
                         },
-                    )
-                    .await;
+                    ),
+                )
+                .await;
+                stats.execution = Some(elapsed_since(started));
+                let poll = match poll {
+                    Ok(poll) => poll,
+                    Err(reason) => {
+                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                    }
+                };
                 let response = match poll {
                     SnowflakeOutcome::Ok(response) => response,
                     SnowflakeOutcome::Err(error) => {
@@ -1347,6 +1394,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         .await;
                     }
                 };
+                // Asupersync's timeout prefers ready work at the exact timer
+                // boundary. The execution cap still applies to that response:
+                // preserve cancellation instead of accepting its late rows.
+                // A terminal status already proves the server stopped, even
+                // if its body has not been decoded; otherwise cancel the known
+                // handle before returning.
+                if let Some(reason) = bounds.passed() {
+                    notify(&mut observer, DriverEvent::Polled { polls: stats.polls });
+                    if matches!(
+                        response.status,
+                        StatusClass::Completed
+                            | StatusClass::StatementTimeout
+                            | StatusClass::QueryFailure
+                    ) {
+                        guard.finish();
+                        return SnowflakeOutcome::cancelled(reason);
+                    }
+                    return cancel_locally(cx, client, &auth, &handle, reason).await;
+                }
                 if response.status == StatusClass::Unauthorized {
                     match refresh_after_unauthorized(provider, &mut reauth_left, "poll") {
                         Ok(fresh) => {
@@ -1843,12 +1909,11 @@ fn local_cancel_reason(cx: &Cx) -> CancelReason {
 /// into an error/panic outcome. This preserves local cancellation only:
 /// without a handle, the remote statement's status remains unknown.
 fn failed_submit_outcome<T>(
-    cx: &Cx,
-    learn_handle: bool,
+    interrupted: Option<&CancelReason>,
     failure: SnowflakeOutcome<T>,
 ) -> SnowflakeOutcome<T> {
-    if learn_handle && cx.is_cancel_requested() {
-        SnowflakeOutcome::cancelled(local_cancel_reason(cx))
+    if let Some(reason) = interrupted {
+        SnowflakeOutcome::cancelled(reason.clone())
     } else {
         failure
     }
@@ -1933,6 +1998,48 @@ impl ExecutionBounds {
             .flatten()
             .map(|bound| Duration::from_nanos(bound.duration_since(now)))
             .fold(delay, Duration::min)
+    }
+
+    /// The first execution bound, choosing the credit cap on a tie so its
+    /// diagnostic keeps the same precedence as [`Self::passed`].
+    fn first_deadline(&self) -> Option<(asupersync::Time, CancelReason)> {
+        match (self.deadline, self.cost) {
+            (Some(deadline), Some(cost)) if cost <= deadline => {
+                Some((cost, CancelReason::cost_budget()))
+            }
+            (Some(deadline), _) => Some((deadline, CancelReason::deadline())),
+            (None, Some(cost)) => Some((cost, CancelReason::cost_budget())),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Enforce the plan's original execution bound while an HTTP exchange is
+/// unanswered, including transport retries and backoff. This bound belongs to
+/// execution, not to result downloads. Interrupting a submit is safe only with
+/// the pending-read recovery obligation; a poll already has a known handle.
+async fn within_execution_bounds<T>(
+    cx: &Cx,
+    bounds: &mut ExecutionBounds,
+    exchange: impl Future<Output = T>,
+) -> Result<T, CancelReason> {
+    if let Some(reason) = bounds.passed() {
+        return Err(reason);
+    }
+    let Some((deadline, reason)) = bounds.first_deadline() else {
+        return Ok(exchange.await);
+    };
+    match asupersync::time::timeout_at(deadline, exchange).await {
+        Ok(answer) => Ok(answer),
+        Err(_elapsed) => {
+            // Sleep is also a cancellation point. Preserve an earlier caller
+            // cancellation rather than mislabel its early wake as this bound.
+            if cx.is_cancel_requested() {
+                Err(local_cancel_reason(cx))
+            } else {
+                Err(reason)
+            }
+        }
     }
 }
 
@@ -3836,7 +3943,6 @@ mod tests {
         });
     }
 
-
     /// Counts what reaches both the decoded and zero-copy streaming paths.
     struct IntegritySink {
         batches: Vec<usize>,
@@ -4129,6 +4235,567 @@ mod tests {
             assert_eq!(stats.poll_quota, 200);
             assert_eq!(stats.execution_timeout, Some(Duration::from_millis(40)));
         });
+    }
+
+    /// Exchanges that can remain pending forever, driven by Lab time rather
+    /// than a transport timeout. This catches a bound checked only between
+    /// HTTP calls: such a driver never wakes and never produces an outcome.
+    struct ExecutionBoundTransport {
+        submit_delay: Option<Duration>,
+        submit_answer: Scripted,
+        recovery_delay: Option<Duration>,
+        recovery_answer: Scripted,
+        poll_delay: Option<Duration>,
+        partition_delay: Duration,
+        submits: Mutex<Vec<SubmitHttpRequest>>,
+        polls: Mutex<Vec<StatementHandle>>,
+        cancels: Mutex<Vec<(StatementHandle, CancelKind)>>,
+        recoveries: Mutex<Vec<SubmitHttpRequest>>,
+    }
+
+    impl ExecutionBoundTransport {
+        fn new(submit_delay: Option<Duration>, submit_answer: Scripted) -> Self {
+            Self {
+                submit_delay,
+                submit_answer,
+                recovery_delay: Some(Duration::ZERO),
+                recovery_answer: Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+                poll_delay: None,
+                partition_delay: Duration::ZERO,
+                submits: Mutex::new(Vec::new()),
+                polls: Mutex::new(Vec::new()),
+                cancels: Mutex::new(Vec::new()),
+                recoveries: Mutex::new(Vec::new()),
+            }
+        }
+
+        async fn wait(cx: &Cx, delay: Option<Duration>) {
+            match delay {
+                Some(delay) if !delay.is_zero() => {
+                    asupersync::time::sleep(cx.now_for_observability(), delay).await;
+                }
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    impl StatementTransport for ExecutionBoundTransport {
+        async fn submit_statement(
+            &self,
+            cx: &Cx,
+            request: SubmitHttpRequest,
+        ) -> TransportOutcome<SubmitHttpResponse> {
+            let first = {
+                let mut submits = self.submits.lock().expect("submit log");
+                submits.push(request);
+                submits.len() == 1
+            };
+            let answer = if first {
+                Self::wait(cx, self.submit_delay).await;
+                self.submit_answer.clone()
+            } else {
+                Self::wait(cx, self.recovery_delay).await;
+                self.recovery_answer.clone()
+            };
+            match answer {
+                Scripted::Ok(status, body) => {
+                    TransportOutcome::ok(SubmitHttpResponse { status, body })
+                }
+                Scripted::Err => TransportOutcome::err(FakeTransport::transport_error()),
+                Scripted::Cancelled(reason) => TransportOutcome::cancelled(reason),
+                Scripted::Panicked(message) => {
+                    TransportOutcome::panicked(PanicPayload::new(message))
+                }
+            }
+        }
+
+        async fn poll_statement(
+            &self,
+            cx: &Cx,
+            request: PollHttpRequest,
+        ) -> TransportOutcome<PollHttpResponse> {
+            self.polls
+                .lock()
+                .expect("poll log")
+                .push(request.statement_handle);
+            Self::wait(cx, self.poll_delay).await;
+            TransportOutcome::ok(PollHttpResponse {
+                status: StatusClass::Completed,
+                body: RESP_200_SINGLE.to_vec(),
+            })
+        }
+
+        async fn fetch_partition(
+            &self,
+            cx: &Cx,
+            _request: PartitionHttpRequest,
+        ) -> TransportOutcome<PartitionBody> {
+            Self::wait(cx, Some(self.partition_delay)).await;
+            let body = br#"[["p1"]]"#.to_vec();
+            TransportOutcome::ok(PartitionBody {
+                status: StatusClass::Completed,
+                compression: CompressionEvidence {
+                    content_encoding: ContentEncoding::Identity,
+                    compressed_bytes: body.len() as u64,
+                    uncompressed_bytes: body.len() as u64,
+                },
+                body,
+            })
+        }
+
+        async fn cancel_after_local_cancel(
+            &self,
+            _cx: &Cx,
+            _auth: AuthorizationDescriptor,
+            handle: StatementHandle,
+            reason: CancelReason,
+        ) -> TransportOutcome<CancelHttpResponse> {
+            self.cancels
+                .lock()
+                .expect("cancel log")
+                .push((handle, reason.kind));
+            TransportOutcome::ok(CancelHttpResponse {
+                status: StatusClass::Completed,
+                body: Vec::new(),
+            })
+        }
+
+        async fn cancel_orphaned_statement(
+            &self,
+            _cx: &Cx,
+            _auth: AuthorizationDescriptor,
+            _handle: StatementHandle,
+        ) -> TransportOutcome<CancelHttpResponse> {
+            panic!("execution exhaustion must use the policy-routed cancel");
+        }
+
+        fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
+            self.recoveries.lock().expect("recovery log").push(request);
+        }
+    }
+
+    type BoundOutcome = std::sync::Arc<Mutex<Option<(StatementOutcome, DriverStats, Time)>>>;
+
+    fn execution_bound_plan(kind: CancelKind) -> PollPlan {
+        let plan = PollPlan::with_max_polls(20).with_poll_interval(MIN_POLL_INTERVAL);
+        match kind {
+            CancelKind::CostBudget => plan
+                .with_execution_timeout(Some(Duration::from_secs(10)))
+                .with_cost_quota(Some(CostQuota {
+                    microcredits_per_hour: 3_600_000,
+                    max_microcredits: 2_000,
+                    resumes_warehouse: false,
+                })),
+            _ => plan.with_execution_timeout(Some(Duration::from_secs(2))),
+        }
+    }
+
+    fn start_bounded_statement(
+        transport: &std::sync::Arc<ExecutionBoundTransport>,
+        sql: &str,
+        params: SubmitQueryParams,
+        plan: PollPlan,
+    ) -> (LabRuntime, BoundOutcome) {
+        let mut lab = LabRuntime::new(LabConfig::new(0x2b0_0d).max_steps(1_000));
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let transport = std::sync::Arc::clone(transport);
+        let slot = std::sync::Arc::new(Mutex::new(None));
+        let filled = std::sync::Arc::clone(&slot);
+        let request = SubmitStatementRequest::new(sql);
+        let (task, _handle) = lab
+            .state
+            .create_task(region, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("active lab task");
+                let (outcome, stats) = Box::pin(run_statement_with_stats(
+                    &cx,
+                    transport.as_ref(),
+                    fake_auth(),
+                    request,
+                    params,
+                    plan,
+                ))
+                .await;
+                *filled.lock().expect("outcome slot") =
+                    Some((outcome, stats, cx.now_for_observability()));
+            })
+            .expect("spawn bounded statement");
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_idle();
+        (lab, slot)
+    }
+
+    #[test]
+    fn execution_bounds_interrupt_unanswered_read_submits_and_cancel_recovered_handle() {
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            for asynchronous in [false, true] {
+                let transport = std::sync::Arc::new(ExecutionBoundTransport::new(
+                    None,
+                    Scripted::Ok(StatusClass::Completed, RESP_200_SINGLE.to_vec()),
+                ));
+                let params = SubmitQueryParams {
+                    asynchronous,
+                    ..idempotent_params()
+                };
+                let (mut lab, slot) = start_bounded_statement(
+                    &transport,
+                    "select 1",
+                    params.clone(),
+                    execution_bound_plan(kind),
+                );
+                assert_eq!(transport.submits.lock().expect("submit log").len(), 1);
+                lab.advance_time(1_999_999_999);
+                lab.run_until_idle();
+                assert!(slot.lock().expect("outcome slot").is_none());
+                lab.advance_time(1);
+                lab.run_until_quiescent();
+                let (outcome, stats, ended_at) = slot
+                    .lock()
+                    .expect("outcome slot")
+                    .take()
+                    .expect("the pending exchange wakes at the execution bound");
+                assert!(
+                    matches!(&outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind),
+                    "{outcome:?}"
+                );
+                assert_eq!(ended_at, Time::from_secs(2));
+                assert_eq!(stats.execution, Some(Duration::from_secs(2)));
+                let submits = transport.submits.lock().expect("submit log");
+                assert_eq!(submits.len(), 2);
+                assert_eq!(submits[0].body, submits[1].body);
+                assert_eq!(
+                    submits[1].route,
+                    submit_route(&SubmitQueryParams {
+                        asynchronous: true,
+                        ..params
+                    })
+                );
+                assert!(submits[1].retry_resubmit);
+                assert_eq!(
+                    *transport.cancels.lock().expect("cancel log"),
+                    [(fixture_handle(), kind)]
+                );
+                assert!(transport.polls.lock().expect("poll log").is_empty());
+                assert!(
+                    transport
+                        .recoveries
+                        .lock()
+                        .expect("recovery log")
+                        .is_empty()
+                );
+                assert!(lab.is_quiescent());
+                assert!(lab.check_invariants().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn execution_bounds_interrupt_unanswered_poll_exchanges() {
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            let transport = std::sync::Arc::new(ExecutionBoundTransport::new(
+                Some(Duration::ZERO),
+                Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+            ));
+            let (mut lab, slot) = start_bounded_statement(
+                &transport,
+                "select 1",
+                idempotent_params(),
+                execution_bound_plan(kind),
+            );
+            lab.advance_time(50_000_000);
+            lab.run_until_idle();
+            assert_eq!(
+                *transport.polls.lock().expect("poll log"),
+                [fixture_handle()]
+            );
+            lab.advance_time(1_950_000_000);
+            lab.run_until_quiescent();
+            let (outcome, stats, ended_at) = slot
+                .lock()
+                .expect("outcome slot")
+                .take()
+                .expect("a pending poll cannot evade the execution bound");
+            assert!(
+                matches!(&outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind),
+                "{outcome:?}"
+            );
+            assert_eq!(ended_at, Time::from_secs(2));
+            assert_eq!(stats.polls, 1);
+            assert_eq!(stats.execution, Some(Duration::from_secs(2)));
+            assert_eq!(
+                *transport.cancels.lock().expect("cancel log"),
+                [(fixture_handle(), kind)]
+            );
+            assert!(lab.is_quiescent());
+            assert!(lab.check_invariants().is_empty());
+        }
+    }
+
+    #[test]
+    fn terminal_poll_at_the_execution_boundary_preserves_cancellation() {
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            for arrives_before_bound in [true, false] {
+                let mut transport = ExecutionBoundTransport::new(
+                    Some(Duration::ZERO),
+                    Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+                );
+                let delay_ms = if arrives_before_bound { 1_949 } else { 1_950 };
+                transport.poll_delay = Some(Duration::from_millis(delay_ms));
+                let transport = std::sync::Arc::new(transport);
+                let (mut lab, slot) = start_bounded_statement(
+                    &transport,
+                    "select 1",
+                    idempotent_params(),
+                    execution_bound_plan(kind),
+                );
+                lab.advance_time(50_000_000);
+                lab.run_until_idle();
+                lab.advance_time(delay_ms * 1_000_000);
+                lab.run_until_quiescent();
+                let (outcome, _, _) = slot
+                    .lock()
+                    .expect("outcome slot")
+                    .take()
+                    .expect("the terminal poll is answered");
+                if arrives_before_bound {
+                    assert!(matches!(outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                } else {
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind),
+                        "{outcome:?}"
+                    );
+                }
+                assert!(
+                    transport.cancels.lock().expect("cancel log").is_empty(),
+                    "execution already ended"
+                );
+                assert!(lab.check_invariants().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_budget_handle_recovery_preserves_bound_and_pending_obligation() {
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            for recovery_answer in [
+                Scripted::Err,
+                Scripted::Ok(StatusClass::Unauthorized, Vec::new()),
+                Scripted::Ok(StatusClass::Running, b"{}".to_vec()),
+            ] {
+                let mut transport = ExecutionBoundTransport::new(None, Scripted::Err);
+                transport.recovery_answer = recovery_answer;
+                let transport = std::sync::Arc::new(transport);
+                let (mut lab, slot) = start_bounded_statement(
+                    &transport,
+                    "select 1",
+                    idempotent_params(),
+                    execution_bound_plan(kind),
+                );
+                lab.advance_time(2_000_000_000);
+                lab.run_until_quiescent();
+                let (outcome, _, _) = slot
+                    .lock()
+                    .expect("outcome slot")
+                    .take()
+                    .expect("terminal outcome");
+                assert!(
+                    matches!(&outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind),
+                    "{outcome:?}"
+                );
+                assert!(transport.cancels.lock().expect("cancel log").is_empty());
+                let submits = transport.submits.lock().expect("submit log");
+                let recoveries = transport.recoveries.lock().expect("recovery log");
+                assert_eq!(submits.len(), 2);
+                assert_eq!(recoveries.len(), 1, "acceptance is still uncertain");
+                assert_eq!(recoveries[0].route, submits[1].route);
+                assert_eq!(recoveries[0].body, submits[0].body);
+                assert!(lab.check_invariants().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn execution_bound_recovery_does_not_publish_late_completed_rows() {
+        let mut transport = ExecutionBoundTransport::new(None, Scripted::Err);
+        transport.recovery_answer = Scripted::Ok(StatusClass::Completed, RESP_200_SINGLE.to_vec());
+        let transport = std::sync::Arc::new(transport);
+        let (mut lab, slot) = start_bounded_statement(
+            &transport,
+            "select 1",
+            idempotent_params(),
+            execution_bound_plan(CancelKind::Deadline),
+        );
+        lab.advance_time(2_000_000_000);
+        lab.run_until_quiescent();
+        let (outcome, _, _) = slot
+            .lock()
+            .expect("outcome slot")
+            .take()
+            .expect("terminal outcome");
+        assert!(
+            matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::Deadline)
+        );
+        assert!(
+            transport.cancels.lock().expect("cancel log").is_empty(),
+            "execution already ended"
+        );
+        assert!(
+            transport
+                .recoveries
+                .lock()
+                .expect("recovery log")
+                .is_empty()
+        );
+        assert!(lab.check_invariants().is_empty());
+    }
+
+    #[test]
+    fn execution_bound_handle_recovery_retains_its_separate_cleanup_limit() {
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            let mut transport = ExecutionBoundTransport::new(None, Scripted::Err);
+            transport.recovery_delay = None;
+            let transport = std::sync::Arc::new(transport);
+            let (mut lab, slot) = start_bounded_statement(
+                &transport,
+                "select 1",
+                idempotent_params(),
+                execution_bound_plan(kind),
+            );
+            lab.advance_time(2_000_000_000);
+            lab.run_until_idle();
+            assert_eq!(transport.submits.lock().expect("submit log").len(), 2);
+            assert!(slot.lock().expect("outcome slot").is_none());
+            lab.advance_time(9_999_999_999);
+            lab.run_until_idle();
+            assert!(slot.lock().expect("outcome slot").is_none());
+            lab.advance_time(1);
+            lab.run_until_quiescent();
+            let (outcome, _, ended_at) = slot
+                .lock()
+                .expect("outcome slot")
+                .take()
+                .expect("the handle recovery cannot run indefinitely");
+            assert!(matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind));
+            assert_eq!(ended_at, Time::from_secs(12));
+            assert!(transport.cancels.lock().expect("cancel log").is_empty());
+            assert_eq!(transport.recoveries.lock().expect("recovery log").len(), 1);
+            assert!(lab.check_invariants().is_empty());
+        }
+    }
+
+    #[test]
+    fn non_replayable_submits_retain_their_response_obligation_past_execution_bound() {
+        for (sql, params) in [
+            ("insert into t values (1)", idempotent_params()),
+            ("select 1", SubmitQueryParams::default()),
+        ] {
+            let transport = std::sync::Arc::new(ExecutionBoundTransport::new(
+                Some(Duration::from_secs(3)),
+                Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+            ));
+            let (mut lab, slot) = start_bounded_statement(
+                &transport,
+                sql,
+                params,
+                execution_bound_plan(CancelKind::Deadline),
+            );
+            lab.advance_time(2_000_000_000);
+            lab.run_until_idle();
+            assert!(slot.lock().expect("outcome slot").is_none());
+            assert_eq!(transport.submits.lock().expect("submit log").len(), 1);
+            lab.advance_time(1_000_000_000);
+            lab.run_until_quiescent();
+            let (outcome, _, _) = slot
+                .lock()
+                .expect("outcome slot")
+                .take()
+                .expect("terminal outcome");
+            assert!(
+                matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::Deadline)
+            );
+            assert_eq!(
+                *transport.cancels.lock().expect("cancel log"),
+                [(fixture_handle(), CancelKind::Deadline)]
+            );
+            assert_eq!(
+                transport.submits.lock().expect("submit log").len(),
+                1,
+                "an uncertain write cannot be replayed"
+            );
+            assert!(
+                transport
+                    .recoveries
+                    .lock()
+                    .expect("recovery log")
+                    .is_empty()
+            );
+            assert!(lab.check_invariants().is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_result_downloads_are_outside_execution_bounds() {
+        let mut transport = ExecutionBoundTransport::new(
+            Some(Duration::ZERO),
+            Scripted::Ok(StatusClass::Completed, multi_partition_body(1, &[1])),
+        );
+        transport.partition_delay = Duration::from_secs(3);
+        let transport = std::sync::Arc::new(transport);
+        let (mut lab, slot) = start_bounded_statement(
+            &transport,
+            "select 1",
+            idempotent_params(),
+            execution_bound_plan(CancelKind::Deadline),
+        );
+        lab.advance_time(2_000_000_000);
+        lab.run_until_idle();
+        assert!(slot.lock().expect("outcome slot").is_none());
+        lab.advance_time(1_000_000_000);
+        lab.run_until_quiescent();
+        let (outcome, stats, _) = slot
+            .lock()
+            .expect("outcome slot")
+            .take()
+            .expect("terminal outcome");
+        let SnowflakeOutcome::Ok(done) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(column_values(&done), ["p0", "p1"]);
+        assert_eq!(stats.execution, Some(Duration::ZERO));
+        assert!(transport.cancels.lock().expect("cancel log").is_empty());
+        assert!(lab.check_invariants().is_empty());
+    }
+
+    #[test]
+    fn exhausted_execution_bounds_submit_nothing() {
+        for plan in [
+            PollPlan::default().with_execution_timeout(Some(Duration::ZERO)),
+            PollPlan::default().with_cost_quota(Some(CostQuota {
+                microcredits_per_hour: 3_600_000,
+                max_microcredits: 0,
+                resumes_warehouse: false,
+            })),
+        ] {
+            let transport = std::sync::Arc::new(ExecutionBoundTransport::new(None, Scripted::Err));
+            let (mut lab, slot) =
+                start_bounded_statement(&transport, "select 1", idempotent_params(), plan);
+            lab.run_until_quiescent();
+            let (outcome, _, _) = slot
+                .lock()
+                .expect("outcome slot")
+                .take()
+                .expect("terminal outcome");
+            assert!(matches!(outcome, SnowflakeOutcome::Cancelled(_)));
+            assert!(transport.submits.lock().expect("submit log").is_empty());
+            assert!(
+                transport
+                    .recoveries
+                    .lock()
+                    .expect("recovery log")
+                    .is_empty()
+            );
+            assert!(lab.check_invariants().is_empty());
+        }
     }
 
     #[test]
@@ -5319,19 +5986,16 @@ mod tests {
 
     #[test]
     fn failed_handle_lookup_keeps_the_original_cancel_reason() {
-        let cx = Cx::for_testing();
-        cx.cancel_with(CancelKind::User, Some("the caller gave up"));
+        let original = CancelReason::user("the caller gave up");
         let outcome = failed_submit_outcome::<()>(
-            &cx,
-            true,
+            Some(&original),
             SnowflakeOutcome::cancelled(CancelReason::deadline()),
         );
         assert!(
             matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::User)
         );
         let outcome = failed_submit_outcome::<()>(
-            &cx,
-            false,
+            None,
             SnowflakeOutcome::cancelled(CancelReason::deadline()),
         );
         assert!(
