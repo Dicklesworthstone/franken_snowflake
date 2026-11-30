@@ -9,7 +9,7 @@ use std::path::Path;
 
 use franken_snowflake_cache::{ContentAddress, ExportKind};
 use franken_snowflake_catalog::model::{
-    CatalogSnapshot, DataSourceClass, DatasetManifest, DtypeClass, FieldRole, Provenance,
+    DataSourceClass, DatasetManifest, DtypeClass, FieldRole, Provenance,
     RightsClass as CatalogRights,
 };
 use franken_snowflake_core::adapter::{
@@ -32,7 +32,7 @@ use franken_snowflake_core::ids::{
 use franken_snowflake_core::outcome::{DataSource, OutcomeKind};
 use franken_snowflake_core::redact::redact;
 
-use crate::catalog_surface::{DatasetLookupError, load_dataset};
+use crate::catalog_surface::{DatasetLookupError, current_catalog_snapshot, load_dataset};
 use crate::local_store::{self, Store};
 
 /// Reads an env handle by name; injectable so tests need not touch the
@@ -302,11 +302,17 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
     }
 
     fn catalog_discovery(&self, profile: &ProfileName) -> AdapterResult<CatalogDiscoveryContract> {
-        let record = self
-            .store
-            .cache
-            .latest_catalog_snapshot(profile.as_str(), None, None)
-            .map_err(cache_error)?
+        let (snapshot, record) = current_catalog_snapshot(&self.store, profile.as_str(), None, None)
+            .map_err(|error| match error {
+                DatasetLookupError::Cache(error) => cache_error(error),
+                DatasetLookupError::Corrupt(detail) => metadata_error(format!(
+                    "local catalog metadata is unreadable: {detail}"
+                )),
+                DatasetLookupError::NotFound { dataset_id, .. } => metadata_error(format!(
+                    "dataset `{dataset_id}` is unavailable in the current catalog"
+                )),
+                DatasetLookupError::Overlay(error) => metadata_error(error.message),
+            })?
             .ok_or_else(|| {
                 metadata_error(format!(
                     "no catalog snapshot for profile `{}` in the local store; run `franken-snowflake catalog scan {} --database <db> --schema <schema> --json`",
@@ -314,12 +320,10 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
                     profile.as_str()
                 ))
             })?;
-        let snapshot: CatalogSnapshot =
-            serde_json::from_str(&record.payload.canonical).map_err(|error| {
-                metadata_error(format!("the stored snapshot does not parse: {error}"))
-            })?;
         let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
-        let source = data_source(snapshot.provenance.data_source);
+        // The inventory is composed locally; original live/fixture provenance
+        // remains on its datasets, but this operation did not perform a scan.
+        let source = DataSource::Unspecified;
         Ok(Envelope::new(
             meta(
                 "adapter.catalog_discovery",

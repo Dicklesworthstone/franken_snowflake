@@ -363,11 +363,31 @@ pub fn apply_relation_results(
     let mut gaps = plan_gaps;
     let mut rows: BTreeMap<RelationSource, Vec<InformationSchemaRow>> = BTreeMap::new();
     let mut failed = BTreeSet::new();
+    let mut inventory_complete = BTreeMap::<RelationSource, bool>::new();
     let mut view_references = Vec::new();
     for (statement, outcome) in results {
         match outcome {
             RelationOutcome::Completed(completed) => {
                 let completed_rows = rows_from_completed(&completed);
+                if matches!(
+                    statement.source,
+                    RelationSource::Stages | RelationSource::FileFormats
+                ) {
+                    let gap = inventory_result_gap(
+                        statement.source,
+                        &completed,
+                        &completed_rows,
+                        snapshot.discovery_scope.as_ref(),
+                    );
+                    let proved = gap.is_none();
+                    inventory_complete
+                        .entry(statement.source)
+                        .and_modify(|complete| *complete &= proved)
+                        .or_insert(proved);
+                    if let Some(gap) = gap {
+                        gaps.push(gap);
+                    }
+                }
                 match statement.view {
                     Some(view) if statement.source == RelationSource::ObjectReferences => {
                         view_references.push((view, completed_rows));
@@ -380,6 +400,7 @@ pub fn apply_relation_results(
             }
             RelationOutcome::Failed(message) => {
                 failed.insert(statement.source);
+                inventory_complete.insert(statement.source, false);
                 let detail = match &statement.view {
                     Some(view) => format!("{}: {message}", view.qualified()),
                     None => message,
@@ -474,8 +495,88 @@ pub fn apply_relation_results(
         column.tags.dedup();
     }
     snapshot.tags = tags;
+    let inventory_proved = |source: RelationSource| {
+        inventory_complete.get(&source) == Some(&true)
+            && !gaps.iter().any(|gap| {
+                gap.source.eq_ignore_ascii_case(source.as_str())
+                    || gap.source.eq_ignore_ascii_case("relations")
+            })
+    };
+    snapshot.stage_inventory_complete = inventory_proved(RelationSource::Stages);
+    snapshot.file_format_inventory_complete = inventory_proved(RelationSource::FileFormats);
     snapshot.gaps = gaps;
     snapshot.relations_discovered = true;
+}
+
+fn inventory_result_gap(
+    source: RelationSource,
+    completed: &CompletedStatement,
+    rows: &[InformationSchemaRow],
+    scope: Option<&crate::model::CatalogDiscoveryScope>,
+) -> Option<DiscoveryGap> {
+    let required = match source {
+        RelationSource::Stages => ["STAGE_CATALOG", "STAGE_SCHEMA", "STAGE_NAME"],
+        RelationSource::FileFormats => [
+            "FILE_FORMAT_CATALOG",
+            "FILE_FORMAT_SCHEMA",
+            "FILE_FORMAT_NAME",
+        ],
+        _ => return None,
+    };
+    let gap = |kind, detail: &str| DiscoveryGap {
+        source: source.as_str().to_owned(),
+        kind,
+        detail: detail.to_owned(),
+    };
+    if completed.is_partial()
+        || usize::try_from(completed.result_set.total_rows()).ok() != Some(rows.len())
+    {
+        return Some(gap(
+            DiscoveryGapKind::Truncated,
+            "the inventory did not deliver every reported partition and row; observed objects remain usable but missing objects cannot be retired",
+        ));
+    }
+    if !required.iter().all(|name| {
+        completed
+            .result_set
+            .result_set_meta_data
+            .row_type
+            .iter()
+            .filter(|column| column.name.eq_ignore_ascii_case(name))
+            .count()
+            == 1
+    }) {
+        return Some(gap(
+            DiscoveryGapKind::Unresolved,
+            "inventory metadata is missing or duplicates required identity columns; absence is not authoritative",
+        ));
+    }
+    let mut identities = BTreeSet::new();
+    for row in rows {
+        let Some(object) = object_at(row, required[0], required[1], required[2]) else {
+            return Some(gap(
+                DiscoveryGapKind::Unresolved,
+                "an inventory row has a missing or empty object identity; absence is not authoritative",
+            ));
+        };
+        if scope.is_some_and(|scope| {
+            scope
+                .database
+                .as_deref()
+                .is_some_and(|name| name != object.database)
+                || scope
+                    .schema
+                    .as_deref()
+                    .is_some_and(|name| name != object.schema)
+        }) || !identities.insert(object)
+        {
+            return Some(gap(
+                DiscoveryGapKind::Unresolved,
+                "an inventory contains duplicate identities or objects outside its declared scope; absence is not authoritative",
+            ));
+        }
+    }
+    None
 }
 
 fn object_at(
@@ -1264,6 +1365,140 @@ mod tests {
     }
 
     #[test]
+    fn stage_and_format_completeness_requires_every_row_and_usable_identity() {
+        for source in [RelationSource::Stages, RelationSource::FileFormats] {
+            let columns = match source {
+                RelationSource::Stages => ["STAGE_CATALOG", "STAGE_SCHEMA", "STAGE_NAME"],
+                _ => [
+                    "FILE_FORMAT_CATALOG",
+                    "FILE_FORMAT_SCHEMA",
+                    "FILE_FORMAT_NAME",
+                ],
+            };
+            for case in 0..8 {
+                let input = input("DB", "PUBLIC");
+                let mut snapshot = base_snapshot(&input);
+                let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let mut result = completed(
+                    &columns,
+                    vec![vec![Some("DB"), Some("PUBLIC"), Some("OBJECT")]],
+                );
+                match case {
+                    0 => result.total_partitions += 1,
+                    1 => result.result_set.result_set_meta_data.num_rows += 1,
+                    2 => {
+                        result.result_set.result_set_meta_data.row_type[2].name =
+                            "WRONG_NAME".to_owned()
+                    }
+                    3 => {
+                        let duplicate = result.result_set.result_set_meta_data.row_type[2].clone();
+                        result
+                            .result_set
+                            .result_set_meta_data
+                            .row_type
+                            .push(duplicate);
+                        result.rows[0].push(Some("DUPLICATE".to_owned()));
+                    }
+                    4 => result.rows[0][2] = None,
+                    5 => result.rows[0][2] = Some(String::new()),
+                    6 => {
+                        result.rows.push(result.rows[0].clone());
+                        result.result_set.result_set_meta_data.num_rows = 2;
+                    }
+                    _ => result.rows[0][0] = Some("UNRELATED_DB".to_owned()),
+                }
+                apply_relation_results(
+                    &mut snapshot,
+                    Vec::new(),
+                    vec![(
+                        statement(&plan, source, None),
+                        RelationOutcome::Completed(result),
+                    )],
+                );
+                let proved = match source {
+                    RelationSource::Stages => snapshot.stage_inventory_complete,
+                    _ => snapshot.file_format_inventory_complete,
+                };
+                assert!(!proved, "{source:?} case {case} incorrectly proved absence");
+                assert!(
+                    snapshot
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.source == source.as_str()),
+                    "{source:?} case {case} did not report its incomplete inventory"
+                );
+                if case < 2 {
+                    let count = match source {
+                        RelationSource::Stages => snapshot.stages.len(),
+                        _ => snapshot.file_formats.len(),
+                    };
+                    assert_eq!(
+                        count, 1,
+                        "positive rows remain useful even when the full inventory is unavailable"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_inventory_is_complete_only_when_its_source_was_observed() {
+        let input = input("DB", "PUBLIC");
+        let mut snapshot = base_snapshot(&input);
+        let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+        let stage = statement(&plan, RelationSource::Stages, None);
+        let format = statement(&plan, RelationSource::FileFormats, None);
+        let stage_rows = completed(&["STAGE_CATALOG", "STAGE_SCHEMA", "STAGE_NAME"], vec![]);
+        let format_rows = completed(
+            &[
+                "FILE_FORMAT_CATALOG",
+                "FILE_FORMAT_SCHEMA",
+                "FILE_FORMAT_NAME",
+            ],
+            vec![],
+        );
+        apply_relation_results(
+            &mut snapshot,
+            Vec::new(),
+            vec![
+                (
+                    stage.clone(),
+                    RelationOutcome::Completed(stage_rows.clone()),
+                ),
+                (format.clone(), RelationOutcome::Completed(format_rows)),
+            ],
+        );
+        assert!(snapshot.stage_inventory_complete);
+        assert!(snapshot.file_format_inventory_complete);
+        assert!(snapshot.stages.is_empty() && snapshot.file_formats.is_empty());
+
+        apply_relation_results(
+            &mut snapshot,
+            Vec::new(),
+            vec![
+                (stage.clone(), RelationOutcome::Completed(stage_rows)),
+                (
+                    stage,
+                    RelationOutcome::Failed("source unavailable".to_owned()),
+                ),
+            ],
+        );
+        assert!(
+            !snapshot.stage_inventory_complete,
+            "a failed result must override an earlier successful result for its source"
+        );
+        assert!(
+            !snapshot.file_format_inventory_complete,
+            "a missing source is unknown"
+        );
+
+        let legacy = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        let legacy: CatalogSnapshot =
+            serde_json::from_value(legacy).expect("legacy snapshot deserializes");
+        assert!(!legacy.stage_inventory_complete && !legacy.file_format_inventory_complete);
+    }
+
+    #[test]
     fn documented_rows_become_keys_dependencies_stages_and_formats() {
         let input = input("DB", "PUBLIC");
         let mut snapshot = base_snapshot(&input);
@@ -1273,6 +1508,8 @@ mod tests {
         apply_relation_results(&mut snapshot, gaps, results);
 
         assert!(snapshot.relations_discovered);
+        assert!(snapshot.stage_inventory_complete);
+        assert!(snapshot.file_format_inventory_complete);
         let customers = ObjectRef::new("DB", "PUBLIC", "CUSTOMERS");
         let orders = ObjectRef::new("DB", "PUBLIC", "ORDERS");
         let v_orders = ObjectRef::new("DB", "PUBLIC", "V_ORDERS");

@@ -4,6 +4,9 @@
 //! it reads the local store that `catalog scan` populates and the built-in
 //! operator catalog. The live build reuses the same renderers after a scan.
 
+mod current_inventory;
+pub use current_inventory::current_catalog_snapshot;
+
 use franken_snowflake_cache::{CacheError, CatalogSnapshotRecord};
 use franken_snowflake_catalog::diff::CatalogDiff;
 use franken_snowflake_catalog::model::{
@@ -97,7 +100,7 @@ impl GraphQuery {
 const DEFAULT_RELATES_DEPTH: usize = 2;
 const MAX_RELATES_DEPTH: usize = 6;
 
-/// The newest snapshot for a scope, or the typed "scan first" / store error.
+/// The current inventory for a scope, or the typed "scan first" / store error.
 fn latest_snapshot(
     format: OutputFormat,
     command_id: &'static str,
@@ -117,11 +120,8 @@ fn latest_snapshot(
             &error,
         )
     })?;
-    let record = match store
-        .cache
-        .latest_catalog_snapshot(profile, database, schema)
-    {
-        Ok(Some(record)) => record,
+    let (snapshot, record) = match current_catalog_snapshot(&store, profile, database, schema) {
+        Ok(Some(current)) => current,
         Ok(None) => {
             let scan = format!(
                 "franken-snowflake catalog scan {profile} --database {} --schema {} --json",
@@ -147,32 +147,15 @@ fn latest_snapshot(
             ));
         }
         Err(error) => {
-            return Err(cache_error(
+            return Err(dataset_lookup_error_outcome(
                 format,
                 command_id,
                 contract_id,
                 request_id.to_owned(),
-                Some(profile.to_owned()),
-                &error,
+                error,
             ));
         }
     };
-    let snapshot =
-        serde_json::from_str::<CatalogSnapshot>(&record.payload.canonical).map_err(|error| {
-            typed_error(
-                format,
-                command_id,
-                contract_id,
-                request_id.to_owned(),
-                Some(profile.to_owned()),
-                SnowflakeErrorCode::MetadataError,
-                format!("stored snapshot is unreadable: {error}"),
-                vec![json_string("local store")],
-                vec![],
-                vec!["franken-snowflake doctor --json".to_string()],
-                vec![],
-            )
-        })?;
     Ok((snapshot, record))
 }
 
@@ -232,7 +215,7 @@ fn graph_node_json(graph: &CatalogGraph, key: &str) -> Json {
 }
 
 /// `catalog relates|lineage|cycles`: answer a graph question offline from the
-/// newest local snapshot. An empty answer is a success with an empty list; an
+/// current local inventory. An empty answer is a success with an empty list; an
 /// unknown object is FSNOW-7002 with suggestions, never an empty success.
 pub fn catalog_graph_query_outcome(
     format: OutputFormat,
@@ -395,6 +378,14 @@ pub fn catalog_graph_query_outcome(
         ("schema", option_json(schema)),
         ("snapshot", snapshot_meta_json(&record, "local_store")),
         (
+            "source_snapshot_ids",
+            string_array(snapshot.source_snapshot_ids.clone()),
+        ),
+        (
+            "catalog_gaps",
+            json_array(snapshot.gaps.iter().map(Json::from_value).collect()),
+        ),
+        (
             "edge_kinds",
             string_array(
                 graph
@@ -434,7 +425,7 @@ pub fn catalog_graph_query_outcome(
     }
 }
 
-/// `catalog search <profile> <query>`: rank the newest snapshot's datasets by
+/// `catalog search <profile> <query>`: rank the current inventory's datasets by
 /// the query's words in their names, columns, comments, and tags
 /// (reality-check bead oj0.36). Offline; nothing matching is an empty success.
 pub fn catalog_search_outcome(
@@ -501,6 +492,14 @@ pub fn catalog_search_outcome(
             ("schema", option_json(schema)),
             ("query", json_string(query)),
             ("snapshot", snapshot_meta_json(&record, "local_store")),
+            (
+                "source_snapshot_ids",
+                string_array(snapshot.source_snapshot_ids.clone()),
+            ),
+            (
+                "catalog_gaps",
+                json_array(snapshot.gaps.iter().map(Json::from_value).collect()),
+            ),
             ("count", Json::Number(hits.len() as i64)),
             (
                 "hits",
@@ -2145,6 +2144,14 @@ pub fn render_graph_outcome(
                     ("database", option_json(database)),
                     ("schema", option_json(schema)),
                     ("snapshot", snapshot_meta_json(snapshot_record, served_from)),
+                    (
+                        "source_snapshot_ids",
+                        string_array(snapshot.source_snapshot_ids.clone()),
+                    ),
+                    (
+                        "catalog_gaps",
+                        json_array(snapshot.gaps.iter().map(Json::from_value).collect()),
+                    ),
                     ("node_count", Json::Number(graph.node_count() as i64)),
                     ("edge_count", Json::Number(graph.edge_count() as i64)),
                     ("cycle_count", Json::Number(cycles.len() as i64)),
@@ -2162,7 +2169,7 @@ pub fn render_graph_outcome(
             ];
             if served_from == "local_store" {
                 envelope.warnings = vec![json_string(
-                    "rendered from the local catalog snapshot; run `catalog scan` to refresh",
+                    "rendered from the current local catalog inventory; run `catalog scan` to refresh a scope",
                 )];
             }
             Outcome {
@@ -2176,8 +2183,8 @@ pub fn render_graph_outcome(
     }
 }
 
-/// `catalog graph` from the local store (no transport): render the newest
-/// snapshot captured for this scope, or a typed "scan first" error.
+/// `catalog graph` from the local store: render the current inventory across
+/// scanned scopes, or a typed "scan first" error.
 #[cfg(not(feature = "live"))]
 pub fn catalog_graph_from_store_outcome(
     format: OutputFormat,
@@ -2187,77 +2194,17 @@ pub fn catalog_graph_from_store_outcome(
     schema: Option<String>,
     graph_output: GraphOutput,
 ) -> Outcome {
-    let store = match local_store::open_store() {
-        Ok(store) => store,
-        Err(error) => {
-            return store_error(
-                format,
-                "catalog.graph",
-                "fsnow.catalog.graph.v1",
-                request_id,
-                Some(profile),
-                &error,
-            );
-        }
-    };
-    let record = match store.cache.latest_catalog_snapshot(
+    let (snapshot, record) = match latest_snapshot(
+        format,
+        "catalog.graph",
+        "fsnow.catalog.graph.v1",
+        &request_id,
         &profile,
         database.as_deref(),
         schema.as_deref(),
     ) {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            let scan = format!(
-                "franken-snowflake catalog scan {profile} --database {} --schema {} --json",
-                database.as_deref().unwrap_or("<db>"),
-                schema.as_deref().unwrap_or("<schema>")
-            );
-            return typed_error(
-                format,
-                "catalog.graph",
-                "fsnow.catalog.graph.v1",
-                request_id,
-                Some(profile.clone()),
-                SnowflakeErrorCode::MetadataError,
-                format!(
-                    "no catalog snapshot for profile `{profile}` (database={}, schema={}) in the local store; run a catalog scan first (needs the live feature and credentials)",
-                    database.as_deref().unwrap_or("*"),
-                    schema.as_deref().unwrap_or("*")
-                ),
-                vec![json_string("local store")],
-                vec![scan.clone()],
-                vec![scan],
-                vec![],
-            );
-        }
-        Err(error) => {
-            return cache_error(
-                format,
-                "catalog.graph",
-                "fsnow.catalog.graph.v1",
-                request_id,
-                Some(profile),
-                &error,
-            );
-        }
-    };
-    let snapshot: CatalogSnapshot = match serde_json::from_str(&record.payload.canonical) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return typed_error(
-                format,
-                "catalog.graph",
-                "fsnow.catalog.graph.v1",
-                request_id,
-                Some(profile),
-                SnowflakeErrorCode::MetadataError,
-                format!("stored snapshot is unreadable: {error}"),
-                vec![json_string("local store")],
-                vec![],
-                vec!["franken-snowflake doctor --json".to_string()],
-                vec![],
-            );
-        }
+        Ok(current) => current,
+        Err(outcome) => return outcome,
     };
     render_graph_outcome(
         format,

@@ -20,6 +20,10 @@ pub struct CatalogSnapshot {
     /// distinguish an omitted scope from a quoted identifier named `*`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_scope: Option<CatalogDiscoveryScope>,
+    /// Original scan ids contributing to a composed current inventory. Empty
+    /// on a historical scan; dataset-level provenance always keeps its scan id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_snapshot_ids: Vec<String>,
     /// User-facing dataset manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datasets: Vec<DatasetManifest>,
@@ -34,6 +38,14 @@ pub struct CatalogSnapshot {
     /// means "not looked for", not "none".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relations_discovered: bool,
+    /// Every STAGES partition and row arrived with an unambiguous object
+    /// identity. Legacy snapshots omit this proof and cannot establish absence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage_inventory_complete: bool,
+    /// Every FILE_FORMATS partition and row arrived with an unambiguous object
+    /// identity. Independent of whether the other relation sources succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_format_inventory_complete: bool,
     /// Typed relations between catalog objects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<CatalogRelation>,
@@ -62,10 +74,13 @@ impl CatalogSnapshot {
             schema_version: SCHEMA_VERSION.to_owned(),
             provenance,
             discovery_scope: None,
+            source_snapshot_ids: Vec::new(),
             datasets: Vec::new(),
             columns: Vec::new(),
             operators: Vec::new(),
             relations_discovered: false,
+            stage_inventory_complete: false,
+            file_format_inventory_complete: false,
             relations: Vec::new(),
             primary_keys: Vec::new(),
             stages: Vec::new(),

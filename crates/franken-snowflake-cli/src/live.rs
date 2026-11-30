@@ -1567,16 +1567,27 @@ pub fn run_catalog_graph_outcome(
         )
     };
     if !refresh {
-        let cached = local_store::open_store().ok().and_then(|store| {
-            store
-                .cache
-                .latest_catalog_snapshot(&profile, database.as_deref(), schema.as_deref())
-                .ok()
-                .flatten()
-        });
-        if let Some(record) = cached
-            && let Ok(snapshot) = serde_json::from_str::<CatalogSnapshot>(&record.payload.canonical)
-        {
+        let cached = match local_store::open_store() {
+            Ok(store) => match catalog_surface::current_catalog_snapshot(
+                &store,
+                &profile,
+                database.as_deref(),
+                schema.as_deref(),
+            ) {
+                Ok(cached) => cached,
+                Err(error) => {
+                    return catalog_surface::dataset_lookup_error_outcome(
+                        format,
+                        "catalog.graph",
+                        "fsnow.catalog.graph.v1",
+                        request_id,
+                        error,
+                    );
+                }
+            },
+            Err(_) => None,
+        };
+        if let Some((snapshot, record)) = cached {
             return catalog_surface::render_graph_outcome(
                 format,
                 request_id,
@@ -6583,6 +6594,57 @@ mod tests {
             "{profile}"
         );
         assert_eq!(profile_script.submitted().len(), 1);
+    }
+
+    #[test]
+    fn live_graph_cache_combines_scopes_without_another_submission() {
+        for schema in ["FIRST", "SECOND"] {
+            let script = install(
+                "graph_scopes",
+                None,
+                None,
+                information_schema_script_with_scope("GRAPH_DB", schema),
+            );
+            let scanned = envelope(run_catalog_scan_outcome(
+                OutputFormat::Json,
+                format!("req-graph-scan-{schema}"),
+                "graph_scopes".to_owned(),
+                "GRAPH_DB".to_owned(),
+                schema.to_owned(),
+                false,
+                RelationOptions::default(),
+            ));
+            assert_eq!(scanned["ok"], true, "{scanned}");
+            assert_eq!(script.remaining(), 0);
+        }
+        let script = install("graph_scopes", None, None, Vec::new());
+        for schema in [None, Some("FIRST")] {
+            let graph = envelope(run_catalog_graph_outcome(
+                OutputFormat::Json,
+                "req-graph-current".to_owned(),
+                "graph_scopes".to_owned(),
+                Some("GRAPH_DB".to_owned()),
+                schema.map(str::to_owned),
+                GraphOutput::Json,
+                false,
+            ));
+            assert_eq!(graph["ok"], true, "{graph}");
+            assert_eq!(graph["data_source"], "cache", "{graph}");
+            let nodes = graph["data"]["nodes"].to_string();
+            assert!(nodes.contains("GRAPH_DB.FIRST.EVENTS"), "{graph}");
+            assert_eq!(
+                nodes.contains("GRAPH_DB.SECOND.EVENTS"),
+                schema.is_none(),
+                "{graph}"
+            );
+            assert!(
+                graph["data"]["snapshot"]["snapshot_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("inventory-")),
+                "{graph}"
+            );
+        }
+        assert!(script.submitted().is_empty());
     }
 
     #[test]

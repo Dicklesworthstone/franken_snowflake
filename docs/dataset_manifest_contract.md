@@ -233,6 +233,32 @@ Legacy snapshots with no scope cannot establish an object's absence. A missing
 `columns_complete` value remains unknown and retains legacy lookup behavior;
 it is omitted during serialization rather than relabeled as complete.
 
+## Current Catalog Across Scan Scopes
+
+Catalog search, cached graphs, relationships, lineage, cycles, and adapter
+catalog discovery compose the currently known objects across the profile's
+stored scans. Scanning a second schema does not hide the first. A database-wide
+scan can satisfy a narrower schema view, and a newer complete scan can retire
+objects previously seen in a narrower scope. A partial scan cannot establish
+that an unobserved object disappeared.
+
+Each object takes its dataset, columns, keys, tags, and owned relations from
+its winning source snapshot. The composed view keeps each dataset's original
+provenance and reports `source_snapshot_ids`. Its deterministic `inventory-*`
+identifier describes the requested scope and contributing payloads; it is not
+a newly executed or persisted historical scan. Catalog diff continues to
+compare the original stored snapshots. Incomplete column listings remain
+visible with an explicit gap, while dataset query planning still requires a
+usable column schema.
+
+Stage and file-format inventories record independent
+`stage_inventory_complete` and `file_format_inventory_complete` proofs.
+These default to false in older snapshots. A true proof requires every reported
+partition and row, unique required identity headers, and nonempty, unique object
+identities within the declared scope. Missing, failed, truncated, or malformed
+sources cannot erase earlier known stages or formats. Older relations to a target
+removed by a newer complete inventory are omitted with an explicit catalog gap.
+
 ## Relations
 
 Schema v2 snapshots carry the relation pass next to the three artifacts:
