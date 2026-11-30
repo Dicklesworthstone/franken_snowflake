@@ -411,11 +411,12 @@ fn execute_batch(
         .with_partition_concurrency(conn.partition_concurrency)
         .with_row_cap(row_cap)
         .with_execution_timeout(conn.execution_timeout_for(count))
-        .with_cost_quota(conn.cost_quota()?);
+        .with_cost_quota(statement_cost_quota(conn)?);
     let progress = conn.progress;
+    let observer_request_id = sql_api_request_id.clone();
     let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
-            let mut observer = RunObserver::new(progress);
+            let mut observer = RunObserver::for_request(progress, observer_request_id);
             let (outcome, stats) = run_multi_statement_hooked(
                 cx,
                 client,
@@ -2615,7 +2616,7 @@ fn execute_streaming<S: RowSink + 'static>(
         let mut sink = sink;
         let plan = PollPlan::with_max_polls(conn.max_polls)
             .with_execution_timeout(conn.execution_timeout())
-            .with_cost_quota(conn.cost_quota()?);
+            .with_cost_quota(statement_cost_quota(conn)?);
         let (mut done, stats, id) = script.execute(request, plan, &sql_api_request_id)?;
         let raw_partitions = std::mem::take(&mut done.raw_partitions);
         let rows = std::mem::take(&mut done.rows);
@@ -2638,13 +2639,14 @@ fn execute_streaming<S: RowSink + 'static>(
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
         .with_partition_concurrency(conn.partition_concurrency)
         .with_execution_timeout(conn.execution_timeout())
-        .with_cost_quota(conn.cost_quota()?);
+        .with_cost_quota(statement_cost_quota(conn)?);
     let progress = conn.progress;
+    let observer_request_id = sql_api_request_id.clone();
     let (outcome, stats, sink, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
             let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
             let mut sink = sink;
-            let mut observer = RunObserver::new(progress);
+            let mut observer = RunObserver::for_request(progress, observer_request_id);
             let hooks = StatementHooks {
                 sink: Some(&mut sink),
                 observer: Some(&mut observer),
@@ -3847,11 +3849,12 @@ fn signal_notice(signal: &str) {
     );
 }
 
-/// What one statement run learned beyond its outcome: the handle Snowflake
-/// issued (none when the statement was never accepted) and the answer to the
-/// remote cancel, when one was sent (reality-check bead E1).
+/// What one statement run learned beyond its outcome. An unanswered submit can
+/// have been accepted without returning a handle, so retain its request ID and
+/// distinguish unknown acceptance from a run that never entered the driver.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RunFacts {
+    sql_api_request_id: Option<String>,
     statement_handle: Option<String>,
     remote_cancel: Option<(bool, String)>,
 }
@@ -3874,11 +3877,24 @@ struct RunObserver {
 }
 
 impl RunObserver {
+    #[cfg(test)]
     fn new(progress: bool) -> Self {
         Self {
             started: Instant::now(),
             progress,
             facts: RunFacts::default(),
+            sink: PROGRESS_SINK.with(|slot| slot.borrow().clone()),
+        }
+    }
+
+    fn for_request(progress: bool, sql_api_request_id: String) -> Self {
+        Self {
+            started: Instant::now(),
+            progress,
+            facts: RunFacts {
+                sql_api_request_id: Some(sql_api_request_id),
+                ..RunFacts::default()
+            },
             sink: PROGRESS_SINK.with(|slot| slot.borrow().clone()),
         }
     }
@@ -3956,8 +3972,18 @@ fn execute_request(
     row_cap: Option<usize>,
     fixed_request_id: Option<String>,
 ) -> Result<(CompletedStatement, DriverStats, String), SnowflakeError> {
-    let cost_quota = conn.cost_quota()?;
+    let cost_quota = statement_cost_quota(conn)?;
     drive_request(conn, request, row_cap, fixed_request_id, cost_quota)
+}
+
+/// Resolving a credit cap can itself execute `SHOW WAREHOUSES`. Its handle and
+/// request ID belong to that probe, not to the user's subsequent statement.
+/// Clear those facts even when the probe fails, before recording its caller's
+/// terminal receipt.
+fn statement_cost_quota(conn: &LiveConn) -> Result<Option<CostQuota>, SnowflakeError> {
+    let quota = conn.cost_quota();
+    LAST_RUN.with(RefCell::take);
+    quota
 }
 
 /// [`execute_request`] with an explicit credit cap (the rate lookup's own
@@ -3987,10 +4013,11 @@ fn drive_request(
         nullable: None,
     };
     let progress = conn.progress;
+    let observer_request_id = sql_api_request_id.clone();
     let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
             let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
-            let mut observer = RunObserver::new(progress);
+            let mut observer = RunObserver::for_request(progress, observer_request_id);
             let hooks = StatementHooks {
                 sink: None,
                 observer: Some(&mut observer),
@@ -4085,7 +4112,7 @@ fn execute_authorized_write(
         .as_ref()
         .and_then(|parameters| parameters.get("QUERY_TAG"))
         .cloned();
-    let cost_quota = conn.cost_quota()?;
+    let cost_quota = statement_cost_quota(conn)?;
     let sql_api_request_id = fixed_request_id.unwrap_or_else(unique_request_id);
     LAST_RUN.with(RefCell::take);
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
@@ -4108,10 +4135,11 @@ fn execute_authorized_write(
     };
     let progress = conn.progress;
     let grant_clone = grant.clone();
+    let observer_request_id = sql_api_request_id.clone();
     let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
             let write_cx = grant_clone.enter_write_cx(cx);
-            let mut observer = RunObserver::new(progress);
+            let mut observer = RunObserver::for_request(progress, observer_request_id);
             let hooks = StatementHooks {
                 sink: None,
                 observer: Some(&mut observer),
@@ -4247,7 +4275,7 @@ fn with_terminal_receipt(
         trace_id,
         sql_preview_redacted: &preview,
         statement_handle: run.statement_handle.as_deref(),
-        sql_api_request_id: None,
+        sql_api_request_id: run.sql_api_request_id.as_deref(),
         query_tag: conn.query_tag.as_deref(),
         row_count: 0,
         partitions: &[],
@@ -4273,6 +4301,25 @@ fn with_terminal_receipt(
             local_store::record_execution(&store, &facts).map_err(|error| error.to_string())
         });
     if let crate::Body::Envelope { envelope, .. } = &mut outcome.body {
+        if let Json::Object(data) = &mut envelope.data {
+            data.push((
+                "submission".to_owned(),
+                Json::from_value(&terminal_run_json(&run)),
+            ));
+        }
+        if run.statement_handle.is_none()
+            && run.sql_api_request_id.is_some()
+            && !matches!(
+                error.code,
+                SnowflakeErrorCode::StatementTimeout
+                    | SnowflakeErrorCode::StatementFailed
+                    | SnowflakeErrorCode::MutationRefused
+            )
+        {
+            envelope.warnings.push(json_string(
+                "Snowflake acceptance could not be confirmed. If the request reached Snowflake, the statement may still be running; reconcile the recorded SQL API request ID before retrying.",
+            ));
+        }
         if run.statement_handle.is_some() {
             envelope.statement_handle.clone_from(&run.statement_handle);
             envelope.query_id.clone_from(&run.statement_handle);
@@ -4292,12 +4339,23 @@ fn with_terminal_receipt(
     outcome
 }
 
-/// The terminal receipt's account of the run: whether Snowflake ever accepted
-/// the statement (a run cancelled while connecting never was) and, when a
-/// remote cancel was sent, whether Snowflake acknowledged it.
+/// A missing handle is not evidence that Snowflake rejected a submission. The
+/// request may have been accepted before the connection or handle recovery
+/// failed. `null` preserves that uncertainty; `false` is reserved for failures
+/// before the statement driver started. The request ID lets operators reconcile
+/// an uncertain attempt without accidentally issuing a second statement.
 fn terminal_run_json(run: &RunFacts) -> serde_json::Value {
+    let (accepted, status) = if run.statement_handle.is_some() {
+        (Some(true), "accepted")
+    } else if run.sql_api_request_id.is_some() {
+        (None, "unconfirmed")
+    } else {
+        (Some(false), "not_started")
+    };
     let mut extra = serde_json::json!({
-        "accepted_by_snowflake": run.statement_handle.is_some(),
+        "accepted_by_snowflake": accepted,
+        "submission_status": status,
+        "sql_api_request_id": run.sql_api_request_id,
     });
     if let (Some((acknowledged, detail)), Some(body)) = (&run.remote_cancel, extra.as_object_mut())
     {
@@ -5283,11 +5341,16 @@ mod test_support {
             poll_plan: PollPlan,
             sql_api_request_id: &str,
         ) -> Result<(CompletedStatement, DriverStats, String), SnowflakeError> {
+            LAST_RUN.with(|slot| {
+                *slot.borrow_mut() = RunFacts {
+                    sql_api_request_id: Some(sql_api_request_id.to_owned()),
+                    ..RunFacts::default()
+                };
+            });
             let mut state = self.0.borrow_mut();
             state.submitted.push(request);
             state.row_caps.push(poll_plan.row_cap);
             state.request_ids.push(sql_api_request_id.to_owned());
-            let ordinal = state.submitted.len();
             match state.responses.pop_front() {
                 Some(Ok(done)) => Ok((
                     done,
@@ -5299,7 +5362,7 @@ mod test_support {
                         cost_quota: poll_plan.cost_quota,
                         execution: None,
                     },
-                    format!("scripted-request-{ordinal}"),
+                    sql_api_request_id.to_owned(),
                 )),
                 Some(Err(error)) => Err(error),
                 None => Err(SnowflakeError::new(
@@ -5895,7 +5958,7 @@ mod tests {
 
     #[test]
     fn scripted_query_failure_is_a_typed_error_envelope_with_a_failed_receipt() {
-        install(
+        let script = install(
             "demo",
             None,
             None,
@@ -5939,6 +6002,21 @@ mod tests {
         assert_eq!(
             shown["data"]["receipt"]["error"]["code"], "FSNOW-4002",
             "{shown}"
+        );
+        let request_ids = script.request_ids();
+        assert_eq!(
+            shown["data"]["receipt"]["sql_api_request_id"].as_str(),
+            request_ids.first().map(String::as_str),
+            "{shown}"
+        );
+        assert_eq!(
+            env["data"]["submission"]["submission_status"],
+            "unconfirmed"
+        );
+        assert!(env["data"]["submission"]["accepted_by_snowflake"].is_null());
+        assert!(
+            !env["warnings"].to_string().contains("may still be running"),
+            "a definitive server failure must not imply the query remains live: {env}"
         );
     }
 
@@ -7474,14 +7552,16 @@ mod tests {
             RunFacts {
                 statement_handle: Some("01b2-handle".to_owned()),
                 remote_cancel: Some((true, "completed".to_owned())),
+                ..RunFacts::default()
             }
         );
         let extra = terminal_run_json(&observer.facts);
         assert_eq!(extra["accepted_by_snowflake"], true);
         assert_eq!(extra["remote_cancel"]["acknowledged"], true);
-        // Never accepted (cancelled while connecting): no handle, no cancel.
+        // The driver never started: no handle, request ID, or cancel.
         let never = terminal_run_json(&RunFacts::default());
         assert_eq!(never["accepted_by_snowflake"], false);
+        assert_eq!(never["submission_status"], "not_started");
         assert!(never.get("remote_cancel").is_none());
         let line = progress_line(
             &DriverEvent::RemoteCancel {
@@ -7492,6 +7572,42 @@ mod tests {
             3,
         );
         assert!(line.contains(r#""event":"remote_cancel""#), "{line}");
+    }
+
+    #[test]
+    fn an_unanswered_submit_preserves_unknown_acceptance_and_its_request_id() {
+        let observer = RunObserver::for_request(false, "original-request-id".to_owned());
+        let extra = terminal_run_json(&observer.facts);
+        assert!(extra["accepted_by_snowflake"].is_null());
+        assert_eq!(extra["submission_status"], "unconfirmed");
+        assert_eq!(extra["sql_api_request_id"], "original-request-id");
+        assert!(extra.get("remote_cancel").is_none());
+    }
+
+    #[test]
+    fn credit_probe_failure_cannot_attribute_its_handle_to_an_unsubmitted_query() {
+        install("quota-failure", None, None, Vec::new());
+        let conn = test_support::scripted_conn("quota-failure", &SessionOverrides::default())
+            .expect("scripted profile");
+        assert!(
+            conn.cost_quota
+                .set(Err(SnowflakeError::new(
+                    SnowflakeErrorCode::StatementFailed,
+                    "warehouse rate probe failed",
+                )))
+                .is_ok()
+        );
+        LAST_RUN.with(|slot| {
+            *slot.borrow_mut() = RunFacts {
+                sql_api_request_id: Some("probe-request".to_owned()),
+                statement_handle: Some("probe-handle".to_owned()),
+                remote_cancel: None,
+            };
+        });
+        assert!(statement_cost_quota(&conn).is_err());
+        let run = LAST_RUN.with(RefCell::take);
+        assert_eq!(run, RunFacts::default());
+        assert_eq!(terminal_run_json(&run)["submission_status"], "not_started");
     }
 
     /// Bead w0i.11: a run on a thread with a progress sink hands every driver

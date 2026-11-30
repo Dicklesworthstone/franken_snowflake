@@ -1090,6 +1090,134 @@ fn sigint_mid_submit_cancels_a_read_without_waiting_for_the_answer() {
     );
 }
 
+/// A failed handle-recovery request cannot prove that the original submit was
+/// rejected. Preserve cancellation and the original idempotency key all the
+/// way through the binary's response and durable receipt.
+#[cfg(unix)]
+#[test]
+fn failed_cancel_recovery_records_unknown_acceptance_and_the_original_request_id() {
+    for status_code in [401, 404] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_submit() {
+                if request.query("async") == Some("true") {
+                    return json(
+                        status_code,
+                        &serde_json::json!({"code": "390001", "message": "recovery refused"}),
+                    );
+                }
+                // The mock accepted the request, but its answer never arrived.
+                return unanswered();
+            }
+            not_found()
+        });
+        let h = Harness::new(&format!("unconfirmed-submit-{status_code}"), &cert);
+        let args = [
+            "query",
+            "run",
+            "--profile",
+            "sock",
+            "--sql",
+            "select system$wait(600)",
+            "--json",
+        ];
+        let child = h
+            .command(server.port, &args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        server.wait_for("the original accepted submit", |seen| {
+            seen.iter().any(Seen::is_submit)
+        });
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .expect("send SIGINT")
+                .success()
+        );
+        let run = h.finish(
+            &args,
+            child.wait_with_output().expect("cancelled binary exits"),
+        );
+        assert_eq!(run.exit, 130, "{}", run.context());
+        assert_eq!(
+            run.envelope["outcome_kind"],
+            "cancelled",
+            "{}",
+            run.context()
+        );
+        let seen = server.seen();
+        let submits: Vec<&Seen> = seen.iter().filter(|request| request.is_submit()).collect();
+        assert!(submits.len() >= 2, "recovery was attempted: {seen:?}");
+        let request_id = submits[0].query("requestId").expect("original request ID");
+        assert!(
+            submits
+                .iter()
+                .all(|request| request.query("requestId") == Some(request_id))
+        );
+        assert!(
+            seen.iter()
+                .all(|request| !request.path().ends_with("/cancel")),
+            "an unknown handle must never be invented: {seen:?}"
+        );
+        let submission = &run.envelope["data"]["submission"];
+        assert_eq!(
+            submission["submission_status"],
+            "unconfirmed",
+            "{}",
+            run.context()
+        );
+        assert!(
+            submission["accepted_by_snowflake"].is_null(),
+            "{}",
+            run.context()
+        );
+        assert_eq!(
+            submission["sql_api_request_id"],
+            request_id,
+            "{}",
+            run.context()
+        );
+        assert!(
+            run.envelope["warnings"]
+                .to_string()
+                .contains("may still be running")
+        );
+
+        let receipt_hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("terminal receipt");
+        let shown = h.run(server.port, &["receipt", "show", receipt_hash, "--json"]);
+        let receipt = &shown.envelope["data"]["receipt"];
+        assert_eq!(
+            receipt["sql_api_request_id"],
+            request_id,
+            "{}",
+            shown.context()
+        );
+        assert_eq!(
+            receipt["extra"]["submission_status"],
+            "unconfirmed",
+            "{}",
+            shown.context()
+        );
+        assert!(
+            receipt["extra"]["accepted_by_snowflake"].is_null(),
+            "{}",
+            shown.context()
+        );
+        assert_eq!(receipt["outcome_kind"], "cancelled", "{}", shown.context());
+        assert!(receipt["statement_handle"].is_null(), "{}", shown.context());
+        assert!(
+            receipt["extra"].get("remote_cancel").is_none(),
+            "{}",
+            shown.context()
+        );
+    }
+}
+
 /// A caller can drop the driver future without cancelling its Cx, and its
 /// runtime can disappear before the unanswered submit returns. Exercise the
 /// production TLS transport directly so the detached requestId recovery must
@@ -2373,8 +2501,7 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
     let captured_audit = Arc::clone(&audit_at_submit);
     let server = MockServer::start(&cert, move |request, _| {
         if request.is_submit() {
-            *captured_audit.lock().expect("audit capture") =
-                fs::read_to_string(&ledger_path).ok();
+            *captured_audit.lock().expect("audit capture") = fs::read_to_string(&ledger_path).ok();
             return inserted_one(HANDLE);
         }
         not_found()

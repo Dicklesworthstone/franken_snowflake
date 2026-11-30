@@ -80,7 +80,7 @@ Every JSON envelope includes:
 | `schema_version` | Envelope schema version. |
 | `data_source` | `live` (a statement ran against Snowflake in this invocation), `cache` (served from the local store: snapshots, manifests, receipts), `fixture`, or `empty`. |
 | `profile_id` | Profile used (never a secret). |
-| `request_id` | Client-generated, UUID-shaped, unique per invocation (the envelope trace id). The SQL API idempotency `requestId` is a separate per-statement id reported as `data.sql_api_request_id`. |
+| `request_id` | Client-generated, UUID-shaped, unique per invocation (the envelope trace id). The SQL API idempotency `requestId` is a separate per-statement id reported as `data.sql_api_request_id` on success and `data.submission.sql_api_request_id` on terminal failure. |
 | `query_id` | Snowflake `query_id`, when applicable. |
 | `statement_handle` | SQL API statement handle, when applicable. |
 | `receipt_hash` | BLAKE3 content address of the query receipt written to the local store by every live statement: a completed one (`receipt_state = completed`) and one that ended without rows (`failed`, `cancelled`, or `timed_out`, with the error code and cancel kind in the receipt). `null` for offline commands, for refusals before execution (usage, profile, SQL guard), and when the store could not be written (a warning says so). |
@@ -111,6 +111,28 @@ cancel policy: 5 for deadline, timeout, poll-quota, shutdown and drain kinds,
 cancel. A panic inside a statement task is `FSNOW-9001` with its redacted
 payload summary. A statement that exceeds `STATEMENT_TIMEOUT_IN_SECONDS` on the
 server is `FSNOW-4003` with `outcome_kind = timeout`.
+
+## Terminal submission status
+
+A terminal live envelope includes `data.submission`; the durable receipt repeats
+these facts in `extra` and stores the SQL API idempotency key in its top-level
+`sql_api_request_id`. That key is distinct from the CLI invocation's `request_id`.
+
+| `submission_status` | `accepted_by_snowflake` | Meaning |
+|---|---|---|
+| `not_started` | `false` | The statement driver was never entered. |
+| `unconfirmed` | `null` | The driver was entered, but no statement handle was learned. The request may have been accepted before its response or handle recovery failed. |
+| `accepted` | `true` | A statement handle was learned. |
+
+An unconfirmed submission retains its original SQL API request ID. When an
+uncertain transport outcome leaves the statement's state unknown, the envelope
+warns that it may still be running and asks the operator to reconcile that
+attempt before retrying. Definitive statement failures, server timeouts, and
+mutation refusals retain their terminal error without that warning. The absence
+of a handle alone does not establish rejection. `remote_cancel`, when present,
+records whether the cancel request was acknowledged; local cancellation alone
+never proves remote termination. Errors in a preliminary warehouse-rate lookup
+do not attach that lookup's handle to the user's unsubmitted query.
 
 ## Exit Codes
 

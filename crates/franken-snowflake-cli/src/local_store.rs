@@ -350,8 +350,9 @@ pub struct ExecutionFacts<'a> {
     pub profile: &'a str,
     pub trace_id: &'a str,
     pub sql_preview_redacted: &'a str,
-    /// `None` when the statement never got a handle (it failed or was
-    /// cancelled before the SQL API accepted it).
+    /// `None` when no handle was learned. An unanswered submission may already
+    /// have been accepted; the terminal receipt's extra facts retain that
+    /// uncertainty and its SQL API request ID for reconciliation.
     pub statement_handle: Option<&'a str>,
     pub sql_api_request_id: Option<&'a str>,
     /// The QUERY_TAG the statement ran with (reality-check bead L5).
