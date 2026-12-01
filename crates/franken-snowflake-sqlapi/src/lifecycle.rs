@@ -90,7 +90,11 @@ impl CostQuota {
 /// `GET`s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PollPlan {
-    /// Maximum number of poll `GET`s before [`LifecycleErrorCode::PollQuotaExhausted`].
+    /// Maximum number of poll `GET`s. The async driver enforces this before
+    /// each request, including authentication retries, and shares the ceiling
+    /// across a multi-statement parent and its children. The pure lifecycle
+    /// machine refuses responses beyond its own quota with
+    /// [`LifecycleErrorCode::PollQuotaExhausted`].
     pub max_polls: u32,
     /// Wall-clock delay the async driver waits between successive poll `GET`s on a
     /// still-running (`202`) handle. The pure machine carries this as data only;
@@ -562,6 +566,16 @@ impl StatementMachine {
         body: &[u8],
     ) -> Result<Progress, LifecycleError> {
         self.ensure_not_terminal()?;
+        if self.polls_done >= self.poll_plan.max_polls {
+            self.phase = Phase::Done;
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::PollQuotaExhausted,
+                format!(
+                    "poll quota exhausted after {} polls",
+                    self.poll_plan.max_polls
+                ),
+            ));
+        }
         self.polls_done = self.polls_done.saturating_add(1);
         match class {
             ResponseClass::Completed => {
@@ -584,15 +598,6 @@ impl StatementMachine {
             // Still running, or a transient 429 the transport will have backed off
             // on: keep polling unless the quota is spent.
             ResponseClass::Running | ResponseClass::RateLimited => {
-                if self.polls_done > self.poll_plan.max_polls {
-                    return Err(LifecycleError::new(
-                        LifecycleErrorCode::PollQuotaExhausted,
-                        format!(
-                            "statement still running after {} polls",
-                            self.poll_plan.max_polls
-                        ),
-                    ));
-                }
                 let status = parse_query_status(body)?;
                 self.observe_handle(&status.statement_handle)?;
                 Ok(Progress::PollAgain(status.statement_handle))
@@ -1228,6 +1233,37 @@ mod tests {
                 Ok(())
             }
             Ok(progress) => Err(format!("expected quota error, got {progress:?}")),
+        }
+    }
+
+    #[test]
+    fn completed_responses_cannot_bypass_the_poll_quota() {
+        let running = br#"{"code":"333334","statementHandle":"h3"}"#;
+        let complete = br#"{
+            "resultSetMetaData":{"numRows":0,"format":"jsonv2","rowType":[]},
+            "data":[],"code":"090001","statementHandle":"h3"
+        }"#;
+        for quota in [0, 1, 2] {
+            let mut machine = StatementMachine::new(PollPlan {
+                max_polls: quota,
+                ..PollPlan::default()
+            });
+            for _ in 0..quota {
+                machine
+                    .on_poll(ResponseClass::Running, running)
+                    .expect("permitted poll");
+            }
+            // Even a valid terminal result cannot legitimize a GET beyond the
+            // configured ceiling, including when no poll was permitted.
+            let error = machine
+                .on_poll(ResponseClass::Completed, complete)
+                .expect_err("no response may exceed the poll ceiling");
+            assert_eq!(error.code, LifecycleErrorCode::PollQuotaExhausted);
+            assert_eq!(machine.polls_done(), quota);
+            let terminal = machine
+                .on_poll(ResponseClass::Running, running)
+                .expect_err("exhausted machine is terminal");
+            assert_eq!(terminal.code, LifecycleErrorCode::UnexpectedStatus);
         }
     }
 

@@ -301,7 +301,8 @@ pub struct DriverStats {
     pub polls: u32,
     /// Number of non-inline partitions fetched.
     pub partitions_fetched: u32,
-    /// The poll quota it ran under ([`PollPlan::max_polls`]).
+    /// The total poll quota it ran under ([`PollPlan::max_polls`]), shared by
+    /// the parent and all children of a multi-statement request.
     pub poll_quota: u32,
     /// The client-side execution bound it ran under, if any
     /// ([`PollPlan::execution_timeout`]).
@@ -594,8 +595,9 @@ pub struct MultiStatementResult {
 /// bead L1): the parent statement, then each statement fetched by the handle
 /// the parent lists (`GET /api/v2/statements/{handle}`), in statement order.
 /// Each statement assembles like a single one (polls, partitions, the plan's
-/// row cap). A failing statement fails the request with `422` before any
-/// result is fetched. The observer sees every step.
+/// row cap), sharing one poll quota across the parent and every child,
+/// including authentication retries. A failing statement fails the request
+/// with `422` before any result is fetched. The observer sees every step.
 pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
     cx: &Cx,
     client: &T,
@@ -1383,6 +1385,15 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 }
                 if let Some(reason) = bounds.passed() {
                     return cancel_locally(cx, client, &auth, &handle, reason).await;
+                }
+                // Spend the quota before issuing another GET, not after a
+                // still-running response. `stats` belongs to the whole logical
+                // request, so reauthentication and multi-statement children
+                // cannot reset the allowance. A terminal answer from the last
+                // permitted GET still completes normally.
+                if stats.polls >= poll_plan.max_polls {
+                    return cancel_locally(cx, client, &auth, &handle, CancelReason::poll_quota())
+                        .await;
                 }
                 // Pace the 202 poll loop: a still-running statement returns 202
                 // immediately (the transport only backs off on retryable 429/5xx),
@@ -3373,6 +3384,179 @@ mod tests {
 
     fn fixture_handle() -> StatementHandle {
         StatementHandle::new("01b2c3d4-0000-0000-0000-000000000002")
+    }
+
+    #[test]
+    fn poll_quota_stops_before_the_first_disallowed_get_and_cancels_the_handle() {
+        for quota in [0, 1, 2] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport.polls.borrow_mut().extend(
+                    (0..quota).map(|_| Scripted::Ok(StatusClass::Running, RESP_202.to_vec())),
+                );
+                // This result must remain unread. A terminal answer from an
+                // extra GET cannot bypass a depleted poll budget.
+                transport.polls.borrow_mut().push(Scripted::Ok(
+                    StatusClass::Completed,
+                    response_for_handle(RESP_200_SINGLE, &fixture_handle()),
+                ));
+                let (outcome, stats) = run_statement_with_stats(
+                    &Cx::for_testing(),
+                    &transport,
+                    fake_auth(),
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(quota),
+                )
+                .await;
+                assert!(
+                    matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                        if reason.kind == CancelKind::PollQuota),
+                    "{outcome:?}"
+                );
+                assert_eq!(stats.polls, quota);
+                assert_eq!(stats.poll_quota, quota);
+                assert_eq!(transport.polled.borrow().len(), quota as usize);
+                assert_eq!(transport.polls.borrow().len(), 1);
+                assert_eq!(
+                    transport.cancels_after_local.borrow().as_slice(),
+                    [(fixture_handle(), CancelKind::PollQuota)],
+                );
+                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn the_last_permitted_poll_can_complete_the_statement() {
+        for quota in [1, 2] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport.polls.borrow_mut().extend(
+                    (1..quota).map(|_| Scripted::Ok(StatusClass::Running, RESP_202.to_vec())),
+                );
+                transport.polls.borrow_mut().push(Scripted::Ok(
+                    StatusClass::Completed,
+                    response_for_handle(RESP_200_SINGLE, &fixture_handle()),
+                ));
+                let (outcome, stats) = run_statement_with_stats(
+                    &Cx::for_testing(),
+                    &transport,
+                    fake_auth(),
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(quota),
+                )
+                .await;
+                assert!(matches!(&outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                assert_eq!(stats.polls, quota);
+                assert!(transport.polls.borrow().is_empty());
+                assert!(transport.cancels_after_local.borrow().is_empty());
+                assert!(transport.orphan_cancels.borrow().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn authentication_retries_consume_the_same_poll_quota() {
+        asupersync::test_utils::run_test(|| async {
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            *transport.polls.borrow_mut() = vec![
+                unauthorized(),
+                Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+                unauthorized(),
+                Scripted::Ok(
+                    StatusClass::Completed,
+                    response_for_handle(RESP_200_SINGLE, &fixture_handle()),
+                ),
+            ];
+            let mut auth = FakeAuth::resigning();
+            let (outcome, stats) = run_statement_with_auth(
+                &Cx::for_testing(),
+                &transport,
+                &mut auth,
+                SubmitStatementRequest::new("select 1"),
+                SubmitQueryParams::default(),
+                fast_poll_plan(3),
+            )
+            .await;
+            assert!(
+                matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                    if reason.kind == CancelKind::PollQuota),
+                "{outcome:?}"
+            );
+            assert_eq!(stats.polls, 3);
+            assert_eq!(transport.polled.borrow().len(), 3);
+            assert_eq!(transport.polls.borrow().len(), 1);
+            assert_eq!(
+                transport.cancels_after_local.borrow().as_slice(),
+                [(fixture_handle(), CancelKind::PollQuota)],
+            );
+            assert!(transport.orphan_cancels.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn multi_statement_parent_and_children_share_one_poll_quota() {
+        const PARENT: &str = "01b2c3d4-0000-0000-0000-0000000000a0";
+        const FIRST: &str = "01b2c3d4-0000-0000-0000-0000000000a1";
+        const SECOND: &str = "01b2c3d4-0000-0000-0000-0000000000a2";
+        for quota in [2, 3] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport = FakeTransport::new(Scripted::Ok(
+                    StatusClass::Running,
+                    response_for_handle(RESP_202, &StatementHandle::new(PARENT)),
+                ));
+                *transport.polls.borrow_mut() = vec![
+                    Scripted::Ok(StatusClass::Completed, multi_parent(&[FIRST, SECOND])),
+                    one_value_result(FIRST, "first"),
+                    one_value_result(SECOND, "second"),
+                ];
+                let (outcome, stats) = run_multi_statement_hooked(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut fake_auth(),
+                    SubmitStatementRequest::new("select 'first'; select 'second'"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(quota),
+                    None,
+                )
+                .await;
+                assert_eq!(stats.polls, quota);
+                assert_eq!(stats.poll_quota, quota);
+                if quota == 2 {
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                            if reason.kind == CancelKind::PollQuota),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(transport.polled.borrow().as_slice(), [PARENT, FIRST]);
+                    assert_eq!(transport.polls.borrow().len(), 1);
+                    assert_eq!(
+                        transport.cancels_after_local.borrow().as_slice(),
+                        [(StatementHandle::new(SECOND), CancelKind::PollQuota)],
+                    );
+                } else {
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("the final permitted child GET must complete: {outcome:?}");
+                    };
+                    let values: Vec<_> = done.statements.iter().map(column_values).collect();
+                    assert_eq!(values, [["first"], ["second"]]);
+                    assert_eq!(
+                        transport.polled.borrow().as_slice(),
+                        [PARENT, FIRST, SECOND]
+                    );
+                    assert!(transport.polls.borrow().is_empty());
+                    assert!(transport.cancels_after_local.borrow().is_empty());
+                }
+                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            });
+        }
     }
 
     #[test]
