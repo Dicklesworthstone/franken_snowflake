@@ -685,6 +685,19 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
     Ok(receipt_id)
 }
 
+/// Nonsecret destination and session settings of a mutating statement.
+/// Optional fields preserve an offline plan with incomplete configuration.
+/// Values are used only in the keyed digest, never serialized into the audit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteConfirmationTarget {
+    pub account: Option<String>,
+    pub user: Option<String>,
+    pub warehouse: Option<String>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub role: Option<String>,
+}
+
 /// A dry run the write ladder issued a confirmation token for (reality-check
 /// bead B4). Recorded on the append-only audit log; a `--confirm` must name one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -693,7 +706,8 @@ pub struct IssuedConfirmation {
     /// confirmed write submits it as the SQL API `requestId`.
     pub confirm_id: String,
     pub profile: String,
-    /// Keyed digest of the exact statement ([`keyed_sql_digest`]).
+    /// Keyed digest of the exact statement and destination/session settings
+    /// ([`keyed_write_digest`]); the stored field name supports legacy reads.
     pub sql_digest: String,
     /// Statement-kind token (`insert`, `merge`, ...).
     pub statement_kind: String,
@@ -703,9 +717,9 @@ pub struct IssuedConfirmation {
 const DRY_RUN_EVENT: &str = "write_dry_run";
 const CONSUMED_EVENT: &str = "write_confirm_consumed";
 const CONFIRM_KEY_FILE: &str = "write_confirm.key";
-/// Confirmation records using this format bind exact SQL bytes. Older records
-/// hashed whitespace-collapsed SQL and must not authorize another statement.
-pub const EXACT_SQL_DIGEST_PREFIX: &str = "exact-sql-v1:";
+/// Confirmation records using this format bind exact SQL bytes and the
+/// resolved destination/session. Earlier formats did not bind the target.
+pub const EXACT_WRITE_DIGEST_PREFIX: &str = "exact-write-v2:";
 
 /// A fresh random UUID-shaped id from the OS random source.
 ///
@@ -760,21 +774,42 @@ fn confirm_key(store: &Store) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Versioned HMAC-SHA256 of length-framed `profile` and exact statement bytes, so
-/// the audit log binds a token to one statement without letting anyone who
-/// reads the log test guesses at a secret inside it.
+/// Versioned HMAC-SHA256 of the profile, exact SQL, and nonsecret execution
+/// target. Presence and length framing distinguish missing settings and field
+/// boundaries without normalizing quoted SQL identifiers. The audit log keeps
+/// only this digest, so it cannot be used to test guesses at a secret in SQL.
 ///
 /// # Errors
 /// The key could not be created or read.
-pub fn keyed_sql_digest(store: &Store, profile: &str, sql: &str) -> Result<String, String> {
+pub fn keyed_write_digest(
+    store: &Store,
+    profile: &str,
+    sql: &str,
+    target: &WriteConfirmationTarget,
+) -> Result<String, String> {
     use hmac::{Hmac, KeyInit, Mac};
     let key = confirm_key(store)?;
     let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key)
         .map_err(|error| format!("bad confirmation key: {error}"))?;
-    mac.update(b"franken-snowflake/write-confirmation/exact-sql-v1\0");
-    for part in [profile, sql] {
-        mac.update(&(part.len() as u64).to_be_bytes());
-        mac.update(part.as_bytes());
+    mac.update(b"franken-snowflake/write-confirmation/exact-write-v2\0");
+    for part in [
+        Some(profile),
+        Some(sql),
+        target.account.as_deref(),
+        target.user.as_deref(),
+        target.warehouse.as_deref(),
+        target.database.as_deref(),
+        target.schema.as_deref(),
+        target.role.as_deref(),
+    ] {
+        match part {
+            Some(value) => {
+                mac.update(&[1]);
+                mac.update(&(value.len() as u64).to_be_bytes());
+                mac.update(value.as_bytes());
+            }
+            None => mac.update(&[0]),
+        }
     }
     let digest: String = mac
         .finalize()
@@ -782,7 +817,7 @@ pub fn keyed_sql_digest(store: &Store, profile: &str, sql: &str) -> Result<Strin
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok(format!("{EXACT_SQL_DIGEST_PREFIX}{digest}"))
+    Ok(format!("{EXACT_WRITE_DIGEST_PREFIX}{digest}"))
 }
 
 /// Record a dry run's confirmation on the audit log.
@@ -1053,44 +1088,47 @@ mod tests {
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "4");
 
-        let digest = keyed_sql_digest(&store, "p", "insert into t values (1)")?;
-        assert_eq!(digest.len(), EXACT_SQL_DIGEST_PREFIX.len() + 64);
-        assert!(digest.starts_with(EXACT_SQL_DIGEST_PREFIX));
+        let target = WriteConfirmationTarget::default();
+        let digest = keyed_write_digest(&store, "p", "insert into t values (1)", &target)?;
+        assert_eq!(digest.len(), EXACT_WRITE_DIGEST_PREFIX.len() + 64);
+        assert!(digest.starts_with(EXACT_WRITE_DIGEST_PREFIX));
         // Stable for the same statement under the same key...
         assert_eq!(
             digest,
-            keyed_sql_digest(&store, "p", "insert into t values (1)")?
+            keyed_write_digest(&store, "p", "insert into t values (1)", &target)?
         );
         // ...different for another statement or profile...
         assert_ne!(
             digest,
-            keyed_sql_digest(&store, "p", "insert into t values (2)")?
+            keyed_write_digest(&store, "p", "insert into t values (2)", &target)?
         );
         assert_ne!(
             digest,
-            keyed_sql_digest(&store, "q", "insert into t values (1)")?
+            keyed_write_digest(&store, "q", "insert into t values (1)", &target)?
         );
         // ...and keyed: not the plain SHA-256 of the input.
         use sha2::Digest as _;
         let mut unkeyed = sha2::Sha256::new();
-        unkeyed.update(b"franken-snowflake/write-confirmation/exact-sql-v1\0");
+        unkeyed.update(b"franken-snowflake/write-confirmation/exact-write-v2\0");
         for part in ["p", "insert into t values (1)"] {
+            unkeyed.update([1]);
             unkeyed.update((part.len() as u64).to_be_bytes());
             unkeyed.update(part.as_bytes());
         }
+        unkeyed.update([0; 6]);
         let plain: String = unkeyed
             .finalize()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_ne!(
-            digest.strip_prefix(EXACT_SQL_DIGEST_PREFIX),
+            digest.strip_prefix(EXACT_WRITE_DIGEST_PREFIX),
             Some(plain.as_str())
         );
         // Profile/statement boundaries are unambiguous even with separator bytes.
         assert_ne!(
-            keyed_sql_digest(&store, "p\x1fq", "s")?,
-            keyed_sql_digest(&store, "p", "q\x1fs")?
+            keyed_write_digest(&store, "p\x1fq", "s", &target)?,
+            keyed_write_digest(&store, "p", "q\x1fs", &target)?
         );
         #[cfg(unix)]
         {
@@ -1118,6 +1156,76 @@ mod tests {
             Some("receipt-1")
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_digest_binds_each_target_setting_and_presence() -> Result<(), String> {
+        let store = open_store().map_err(|error| error.message())?;
+        let target = WriteConfirmationTarget {
+            account: Some("ACCOUNT_SENTINEL".to_owned()),
+            user: Some("USER_SENTINEL".to_owned()),
+            warehouse: Some("WH".to_owned()),
+            database: Some("\"CaseSensitiveDb\"".to_owned()),
+            schema: Some("PUBLIC".to_owned()),
+            role: Some("WRITER".to_owned()),
+        };
+        let sql = "insert into t values (1)";
+        let digest = keyed_write_digest(&store, "p", sql, &target)?;
+        for field in 0..6 {
+            let mut changed = target.clone();
+            let setting = match field {
+                0 => &mut changed.account,
+                1 => &mut changed.user,
+                2 => &mut changed.warehouse,
+                3 => &mut changed.database,
+                4 => &mut changed.schema,
+                _ => &mut changed.role,
+            };
+            *setting = Some("OTHER".to_owned());
+            assert_ne!(
+                digest,
+                keyed_write_digest(&store, "p", sql, &changed)?,
+                "target field {field} must bind the confirmation"
+            );
+        }
+        let mut missing = target.clone();
+        missing.role = None;
+        let mut empty = missing.clone();
+        empty.role = Some(String::new());
+        assert_ne!(
+            keyed_write_digest(&store, "p", sql, &missing)?,
+            keyed_write_digest(&store, "p", sql, &empty)?
+        );
+        let mut other_case = target.clone();
+        other_case.database = Some("\"casesensitivedb\"".to_owned());
+        assert_ne!(digest, keyed_write_digest(&store, "p", sql, &other_case)?);
+        let mut left = target.clone();
+        left.database = Some("a\x1fb".to_owned());
+        left.schema = Some("c".to_owned());
+        let mut right = target.clone();
+        right.database = Some("a".to_owned());
+        right.schema = Some("b\x1fc".to_owned());
+        assert_ne!(
+            keyed_write_digest(&store, "p", sql, &left)?,
+            keyed_write_digest(&store, "p", sql, &right)?
+        );
+        let issued = IssuedConfirmation {
+            confirm_id: random_id()?,
+            profile: "p".to_owned(),
+            sql_digest: digest,
+            statement_kind: "insert".to_owned(),
+            issued_at_ms: now_unix_ms(),
+        };
+        record_dry_run(&store, "target-digest", &issued).map_err(|error| error.to_string())?;
+        let events = audit_events_of(&store, DRY_RUN_EVENT);
+        let recorded = events
+            .iter()
+            .find(|event| event["confirm_id"] == issued.confirm_id)
+            .ok_or("missing confirmation audit record")?
+            .to_string();
+        assert!(!recorded.contains("ACCOUNT_SENTINEL"), "{recorded}");
+        assert!(!recorded.contains("USER_SENTINEL"), "{recorded}");
         Ok(())
     }
 

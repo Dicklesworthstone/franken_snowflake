@@ -4725,6 +4725,7 @@ fn query_write_outcome(
     }
     let allowlist_id = cli_allowlist_id(statement_kind);
     let store = local_store::open_store().ok();
+    let target = write_confirmation_target(&profile);
 
     // The ladder's request id. A confirmed write reuses the random id its dry
     // run issued, after the token is checked against the audit log (same
@@ -4733,7 +4734,14 @@ fn query_write_outcome(
     // Tokens are no longer derived from the SQL, so they reveal nothing about it.
     let ladder_request_id = match &confirm {
         Some(token) => {
-            match verify_confirmation(store.as_ref(), &profile, &sql_text, statement_kind, token) {
+            match verify_confirmation(
+                store.as_ref(),
+                &profile,
+                &sql_text,
+                statement_kind,
+                token,
+                &target,
+            ) {
                 Ok(id) => id,
                 Err(reason) => {
                     return confirmation_refusal(format, request_id, profile, &sql_text, &reason);
@@ -4780,10 +4788,12 @@ fn query_write_outcome(
                     &sql_text,
                     statement_kind,
                     &ladder_request_id,
+                    &target,
                 ),
                 None => Err("the local store is unavailable".to_owned()),
             };
-            let mut outcome = write_plan_outcome(format, request_id, profile, &sql_text, &plan);
+            let mut outcome =
+                write_plan_outcome(format, request_id, profile, &sql_text, &plan, &target);
             if let (Err(reason), Body::Envelope { envelope, .. }) = (recorded, &mut outcome.body) {
                 envelope.warnings.push(json_string(format!(
                     "the confirmation token was not recorded, so --confirm cannot use it: {reason}"
@@ -4810,6 +4820,36 @@ fn query_write_outcome(
     outcome
 }
 
+/// Normalize an environment setting identically for offline plans and live
+/// connection resolution. Identifier case and internal whitespace are exact.
+fn normalized_env_setting(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Capture only the nonsecret destination and session settings. An offline
+/// dry run needs no auth lane, token or private key; missing target settings
+/// remain missing in its digest and require a new dry run after configuration.
+fn write_confirmation_target(profile: &str) -> local_store::WriteConfirmationTarget {
+    let prefix = profile_env_prefix(profile);
+    write_confirmation_target_with(|key| env::var(format!("{prefix}_{key}")).ok())
+}
+
+fn write_confirmation_target_with(
+    mut read: impl FnMut(&str) -> Option<String>,
+) -> local_store::WriteConfirmationTarget {
+    let mut setting = |key| normalized_env_setting(read(key));
+    local_store::WriteConfirmationTarget {
+        account: setting("ACCOUNT"),
+        user: setting("USER"),
+        warehouse: setting("WAREHOUSE"),
+        database: setting("DATABASE"),
+        schema: setting("SCHEMA"),
+        role: setting("ROLE"),
+    }
+}
+
 /// Default lifetime of a confirmation token (`<PREFIX>_WRITE_TOKEN_TTL_SECONDS`).
 const DEFAULT_WRITE_TOKEN_TTL_SECONDS: u64 = 900;
 
@@ -4820,11 +4860,12 @@ fn record_issued_confirmation(
     sql: &str,
     statement_kind: WriteStatementKind,
     confirm_id: &str,
+    target: &local_store::WriteConfirmationTarget,
 ) -> Result<(), String> {
     let issued = local_store::IssuedConfirmation {
         confirm_id: confirm_id.to_owned(),
         profile: profile.to_owned(),
-        sql_digest: local_store::keyed_sql_digest(store, profile, sql)?,
+        sql_digest: local_store::keyed_write_digest(store, profile, sql, target)?,
         statement_kind: statement_kind.as_token().to_owned(),
         issued_at_ms: local_store::now_unix_ms(),
     };
@@ -4834,15 +4875,17 @@ fn record_issued_confirmation(
 }
 
 /// Check a supplied `--confirm` against the dry run it names (reality-check
-/// bead B4): issued by this data directory, for this profile and exactly this
-/// statement and kind, within its lifetime, and not already used by a
-/// completed write. Returns the confirmation id.
+/// bead B4): issued by this data directory, for this profile, exact SQL and
+/// destination/session, within its lifetime, and not already used by a
+/// completed write. The live boundary supplies the actual submitting
+/// connection's target, so a settings change after the early check is refused.
 fn verify_confirmation(
     store: Option<&local_store::Store>,
     profile: &str,
     sql: &str,
     statement_kind: WriteStatementKind,
     token: &str,
+    target: &local_store::WriteConfirmationTarget,
 ) -> Result<String, String> {
     let Some(store) = store else {
         return Err("the local store is unavailable, so the token cannot be verified".to_owned());
@@ -4861,13 +4904,13 @@ fn verify_confirmation(
     };
     if !issued
         .sql_digest
-        .starts_with(local_store::EXACT_SQL_DIGEST_PREFIX)
+        .starts_with(local_store::EXACT_WRITE_DIGEST_PREFIX)
     {
-        return Err("the token uses an older confirmation format that did not preserve exact SQL; run `query write --dry-run` again".to_owned());
+        return Err("the token uses an older confirmation format that did not bind the execution target; run `query write --dry-run` again".to_owned());
     }
-    let digest = local_store::keyed_sql_digest(store, profile, sql)?;
+    let digest = local_store::keyed_write_digest(store, profile, sql, target)?;
     if issued.profile != profile || issued.sql_digest != digest || issued.statement_kind != kind {
-        return Err("the token was issued for a different statement or profile".to_owned());
+        return Err("the token was issued for a different statement, profile, or execution target/session; run `query write --dry-run` again with the intended target settings".to_owned());
     }
     let ttl_seconds = profile_env_u64(profile, "WRITE_TOKEN_TTL_SECONDS")
         .unwrap_or(DEFAULT_WRITE_TOKEN_TTL_SECONDS);
@@ -5051,7 +5094,17 @@ fn write_plan_outcome(
     profile: String,
     sql: &str,
     plan: &WriteIntentPlan,
+    target: &local_store::WriteConfirmationTarget,
 ) -> Outcome {
+    let target_configured =
+        target.account.is_some() && target.user.is_some() && target.warehouse.is_some();
+    let warnings = if target_configured {
+        vec![]
+    } else {
+        vec![json_string(
+            "this offline plan has incomplete target settings; configure ACCOUNT, USER and WAREHOUSE, then dry-run again before confirming",
+        )]
+    };
     let token = plan.required_confirmation_token.as_str().to_string();
     let confirm_command = format!(
         "franken-snowflake query write --profile {} --sql {} --confirm {} --json",
@@ -5092,10 +5145,12 @@ fn write_plan_outcome(
                 json_string(plan.receipt.request_id.as_str().to_string()),
             ),
             ("required_confirmation_token", json_string(token)),
+            ("confirmation_scope", json_string("exact_sql_profile_and_target")),
+            ("target_configured", Json::Bool(target_configured)),
             ("next_required_stages", next_stages),
             ("confirm_command", json_string(confirm_command.clone())),
         ]),
-        vec![],
+        warnings,
         vec![confirm_command],
     )
 }
@@ -9292,11 +9347,14 @@ mod tests {
         let store = local_store::open_store().map_err(|error| error.message())?;
         let sql = "insert into spent_check values (1)";
         let kind = WriteStatementKind::Insert;
+        let target = write_confirmation_target("spent_profile");
         let id = local_store::random_id()?;
-        record_issued_confirmation(&store, "trace-spent", "spent_profile", sql, kind, &id)?;
+        record_issued_confirmation(
+            &store, "trace-spent", "spent_profile", sql, kind, &id, &target,
+        )?;
         let token = format!("confirm:insert:{id}");
         assert_eq!(
-            verify_confirmation(Some(&store), "spent_profile", sql, kind, &token),
+            verify_confirmation(Some(&store), "spent_profile", sql, kind, &token, &target),
             Ok(id.clone())
         );
         let other = verify_confirmation(
@@ -9305,6 +9363,7 @@ mod tests {
             "insert into spent_check values (2)",
             kind,
             &token,
+            &target,
         );
         assert!(
             other
@@ -9318,6 +9377,7 @@ mod tests {
             sql,
             kind,
             "confirm:insert:00000000-0000-4000-8000-000000000000",
+            &target,
         );
         assert!(
             forged
@@ -9327,14 +9387,14 @@ mod tests {
         );
         local_store::record_confirmation_consumed(&store, "trace-spent-2", &id, Some("receipt-x"))
             .map_err(|error| error.to_string())?;
-        let spent = verify_confirmation(Some(&store), "spent_profile", sql, kind, &token);
+        let spent = verify_confirmation(Some(&store), "spent_profile", sql, kind, &token, &target);
         assert!(
             spent.as_ref().is_err_and(
                 |reason| reason.contains("already used") && reason.contains("receipt-x")
             ),
             "{spent:?}"
         );
-        assert!(verify_confirmation(None, "spent_profile", sql, kind, &token).is_err());
+        assert!(verify_confirmation(None, "spent_profile", sql, kind, &token, &target).is_err());
         Ok(())
     }
 
@@ -9343,6 +9403,7 @@ mod tests {
         let store = local_store::open_store().map_err(|error| error.message())?;
         let profile = "exact_binding_profile";
         let kind = WriteStatementKind::Insert;
+        let target = write_confirmation_target(profile);
         let cases = [
             (
                 "insert into exact_confirmation values ('left  right')",
@@ -9364,14 +9425,16 @@ mod tests {
         for (original, changed) in cases {
             assert_eq!(compact_sql(original), compact_sql(changed));
             let id = local_store::random_id()?;
-            record_issued_confirmation(&store, "trace-exact-sql", profile, original, kind, &id)?;
+            record_issued_confirmation(
+                &store, "trace-exact-sql", profile, original, kind, &id, &target,
+            )?;
             let token = format!("confirm:insert:{id}");
             assert_eq!(
-                verify_confirmation(Some(&store), profile, original, kind, &token),
+                verify_confirmation(Some(&store), profile, original, kind, &token, &target),
                 Ok(id)
             );
             assert!(
-                verify_confirmation(Some(&store), profile, changed, kind, &token)
+                verify_confirmation(Some(&store), profile, changed, kind, &token, &target)
                     .is_err_and(|reason| reason.contains("different statement"))
             );
             let outcome = execute(
@@ -9402,6 +9465,94 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn confirmation_target_reads_only_nonsecret_settings_with_live_normalization() {
+        let mut read = Vec::new();
+        let target = write_confirmation_target_with(|key| {
+            read.push(key.to_owned());
+            Some(
+                match key {
+                    "ACCOUNT" => "  acme-prod  ",
+                    "USER" => "  SVC_USER ",
+                    "WAREHOUSE" => " WH ",
+                    "DATABASE" => "  \"Case Sensitive Db\"  ",
+                    "SCHEMA" => " ",
+                    "ROLE" => "",
+                    _ => panic!("confirmation identity must not read credential setting {key}"),
+                }
+                .to_owned(),
+            )
+        });
+        assert_eq!(read, ["ACCOUNT", "USER", "WAREHOUSE", "DATABASE", "SCHEMA", "ROLE"]);
+        assert_eq!(
+            target,
+            local_store::WriteConfirmationTarget {
+                account: Some("acme-prod".to_owned()),
+                user: Some("SVC_USER".to_owned()),
+                warehouse: Some("WH".to_owned()),
+                database: Some("\"Case Sensitive Db\"".to_owned()),
+                schema: None,
+                role: None,
+            }
+        );
+        assert_eq!(
+            write_confirmation_target_with(|_| None),
+            local_store::WriteConfirmationTarget::default()
+        );
+    }
+
+    #[test]
+    fn confirmation_refuses_changed_account_database_or_schema() -> Result<(), String> {
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let profile = "target_binding_profile";
+        let sql = "insert into t values (1)";
+        let target = write_confirmation_target_with(|key| {
+            Some(
+                match key {
+                    "ACCOUNT" => "org-original",
+                    "USER" => "SVC_USER",
+                    "WAREHOUSE" => "WH",
+                    "DATABASE" => "DB",
+                    "SCHEMA" => "PUBLIC",
+                    "ROLE" => "WRITER",
+                    _ => unreachable!(),
+                }
+                .to_owned(),
+            )
+        });
+        let id = local_store::random_id()?;
+        let kind = WriteStatementKind::Insert;
+        record_issued_confirmation(&store, "target-issued", profile, sql, kind, &id, &target)?;
+        let token = format!("confirm:insert:{id}");
+        assert_eq!(
+            verify_confirmation(Some(&store), profile, sql, kind, &token, &target),
+            Ok(id)
+        );
+        for key in ["ACCOUNT", "USER", "WAREHOUSE", "DATABASE", "SCHEMA", "ROLE"] {
+            let changed = write_confirmation_target_with(|candidate| {
+                if candidate == key {
+                    return Some("CHANGED".to_owned());
+                }
+                match candidate {
+                    "ACCOUNT" => target.account.clone(),
+                    "USER" => target.user.clone(),
+                    "WAREHOUSE" => target.warehouse.clone(),
+                    "DATABASE" => target.database.clone(),
+                    "SCHEMA" => target.schema.clone(),
+                    "ROLE" => target.role.clone(),
+                    _ => unreachable!(),
+                }
+            });
+            assert!(
+                verify_confirmation(Some(&store), profile, sql, kind, &token, &changed)
+                    .is_err_and(|reason| reason.contains("execution target/session")
+                        && reason.contains("dry-run")),
+                "{key}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn confirmation_command_sql_round_trips_without_shell_expansion() -> Result<(), String> {
@@ -9426,27 +9577,30 @@ mod tests {
     #[test]
     fn legacy_confirmation_digest_requires_a_new_dry_run() -> Result<(), String> {
         let store = local_store::open_store().map_err(|error| error.message())?;
-        let id = local_store::random_id()?;
-        let issued = local_store::IssuedConfirmation {
-            confirm_id: id.clone(),
-            profile: "legacy_confirmation_profile".to_owned(),
-            // Legacy records contain an unversioned 64-character HMAC.
-            sql_digest: "a".repeat(64),
-            statement_kind: "insert".to_owned(),
-            issued_at_ms: local_store::now_unix_ms(),
-        };
-        local_store::record_dry_run(&store, "trace-legacy-confirmation", &issued)
-            .map_err(|error| error.to_string())?;
-        assert!(
-            verify_confirmation(
-                Some(&store),
-                &issued.profile,
-                "insert into legacy_confirmation values (1)",
-                WriteStatementKind::Insert,
-                &format!("confirm:insert:{id}"),
-            )
-            .is_err_and(|reason| reason.contains("older confirmation format"))
-        );
+        for sql_digest in ["a".repeat(64), format!("exact-sql-v1:{}", "a".repeat(64))] {
+            let id = local_store::random_id()?;
+            let issued = local_store::IssuedConfirmation {
+                confirm_id: id.clone(),
+                profile: "legacy_confirmation_profile".to_owned(),
+                sql_digest,
+                statement_kind: "insert".to_owned(),
+                issued_at_ms: local_store::now_unix_ms(),
+            };
+            local_store::record_dry_run(&store, "trace-legacy-confirmation", &issued)
+                .map_err(|error| error.to_string())?;
+            assert!(
+                verify_confirmation(
+                    Some(&store),
+                    &issued.profile,
+                    "insert into legacy_confirmation values (1)",
+                    WriteStatementKind::Insert,
+                    &format!("confirm:insert:{id}"),
+                    &write_confirmation_target(&issued.profile),
+                )
+                .is_err_and(|reason| reason.contains("older confirmation format")
+                    && reason.contains("dry-run"))
+            );
+        }
         Ok(())
     }
 
@@ -9479,6 +9633,7 @@ mod tests {
             "demo".to_string(),
             "insert into staging.events values (1)",
             &plan,
+            &local_store::WriteConfirmationTarget::default(),
         );
         assert_eq!(outcome.status.code(), 0);
         let rendered = render_outcome(outcome);
@@ -9493,6 +9648,8 @@ mod tests {
         assert!(rendered.contains("\"will_submit\":false"));
         assert!(rendered.contains("\"statement_kind\":\"insert\""));
         assert!(rendered.contains("\"required_confirmation_token\""));
+        assert!(rendered.contains("\"target_configured\":false"));
+        assert!(rendered.contains("incomplete target settings"));
         assert!(rendered.contains(&token));
         assert!(rendered.contains("--confirm"));
         Ok(())

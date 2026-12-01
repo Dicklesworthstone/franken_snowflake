@@ -943,6 +943,35 @@ pub fn run_write_outcome(
             );
         }
     };
+    if let Some(confirm_id) = &write.confirmed_request_id {
+        // The early CLI check used profile settings. Recheck against this
+        // exact resolved connection, which is also passed to execution below:
+        // configuration or session overrides cannot redirect a confirmed write.
+        let store = local_store::open_store().ok();
+        let kind = write.grant.plan().statement_kind;
+        let token = format!("confirm:{}:{confirm_id}", kind.as_token());
+        let verified = if confirm_id == &write.idempotency_request_id {
+            crate::verify_confirmation(
+                store.as_ref(),
+                &profile,
+                write.sql,
+                kind,
+                &token,
+                &conn.confirmation_target(),
+            )
+        } else {
+            Err("the confirmed request ID does not match the submission; dry-run again".to_owned())
+        };
+        if let Err(reason) = verified {
+            return crate::confirmation_refusal(
+                format,
+                request_id,
+                profile,
+                write.sql,
+                &reason,
+            );
+        }
+    }
     // The ladder's audit intent is not evidence that the store accepted a
     // record. Refuse before transport if this append fails, and record the
     // actual SQL API requestId even for a write without a confirmation token.
@@ -3375,6 +3404,19 @@ struct LiveConn {
 }
 
 impl LiveConn {
+    /// The settings used by this connection, without any credential material.
+    /// Confirmation verification uses this same instance before submission.
+    fn confirmation_target(&self) -> local_store::WriteConfirmationTarget {
+        local_store::WriteConfirmationTarget {
+            account: Some(self.account.clone()),
+            user: Some(self.user.clone()),
+            warehouse: Some(self.warehouse.clone()),
+            database: self.database.clone(),
+            schema: self.schema.clone(),
+            role: self.role.clone(),
+        }
+    }
+
     /// The client-side execution bound: the statement timeout plus a margin
     /// (`0`, Snowflake's "no limit", sets none).
     fn execution_timeout(&self) -> Option<Duration> {
@@ -5247,10 +5289,7 @@ fn name(prefix: &str, key: &str) -> String {
 }
 
 fn env_value(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    crate::normalized_env_setting(std::env::var(key).ok())
 }
 
 fn env_u32(key: &str) -> Option<u32> {
@@ -7603,6 +7642,101 @@ mod tests {
         assert!(shown.contains("fsnow:query.run:req-tag-1"), "{shown}");
     }
 
+    #[test]
+    fn confirmed_write_rechecks_actual_target_before_any_submission() {
+        let profile = "confirmed_target";
+        let sql = "insert into t values (1)";
+        for field in [
+            "account",
+            "user",
+            "warehouse",
+            "database",
+            "schema",
+            "role",
+            "database_override",
+            "schema_override",
+        ] {
+            let script = install(
+                profile,
+                Some("DB"),
+                Some("PUBLIC"),
+                vec![Ok(completed(
+                    "01b2c3d4-0000-0000-0000-00000000aa72",
+                    &[("number of rows inserted", "FIXED")],
+                    &[vec![Some("1")]],
+                ))],
+            );
+            let mut issued_target = LiveConn::resolve(profile, &SessionOverrides::default())
+                .unwrap()
+                .confirmation_target();
+            match field {
+                "account" => issued_target.account = Some("org-previous".to_owned()),
+                "user" => issued_target.user = Some("PREVIOUS_USER".to_owned()),
+                "warehouse" => issued_target.warehouse = Some("PREVIOUS_WH".to_owned()),
+                "database" => issued_target.database = Some("PREVIOUS_DB".to_owned()),
+                "schema" => issued_target.schema = Some("PREVIOUS_SCHEMA".to_owned()),
+                "role" => issued_target.role = Some("PREVIOUS_ROLE".to_owned()),
+                "database_override" | "schema_override" => {}
+                _ => unreachable!(),
+            }
+            let confirm_id = local_store::random_id().unwrap();
+            let token = format!("confirm:insert:{confirm_id}");
+            let grant = crate::tests::authorized_insert().unwrap();
+            let store = local_store::open_store().unwrap();
+            crate::record_issued_confirmation(
+                &store,
+                "target-plan",
+                profile,
+                sql,
+                grant.plan().statement_kind,
+                &confirm_id,
+                &issued_target,
+            )
+            .unwrap();
+            // The initial check succeeded before the profile or an override
+            // changed. The live boundary must independently check its target.
+            assert_eq!(
+                crate::verify_confirmation(
+                    Some(&store),
+                    profile,
+                    sql,
+                    grant.plan().statement_kind,
+                    &token,
+                    &issued_target,
+                ),
+                Ok(confirm_id.clone()),
+            );
+            let write = AuthorizedWrite {
+                grant: &grant,
+                sql,
+                statement_kind: "insert",
+                safety_class: "dml",
+                idempotency_request_id: confirm_id.clone(),
+                confirmed_request_id: Some(confirm_id.clone()),
+                database: (field == "database_override").then(|| "OTHER_DB".to_owned()),
+                schema: (field == "schema_override").then(|| "OTHER_SCHEMA".to_owned()),
+            };
+            let outcome = envelope(run_write_outcome(
+                OutputFormat::Json,
+                format!("target-{field}"),
+                profile.to_owned(),
+                &write,
+            ));
+            assert_eq!(outcome["ok"], false, "{field}: {outcome}");
+            assert_eq!(outcome["error"]["code"], "FSNOW-3008", "{field}: {outcome}");
+            assert!(script.submitted().is_empty(), "{field} must refuse before I/O");
+            assert_eq!(script.remaining(), 1);
+            assert_eq!(local_store::confirmation_consumed_by(&store, &confirm_id), None);
+            assert!(
+                !store.cache.audit_events().unwrap().iter().any(|event| {
+                    event.event_kind == "write_submitted"
+                        && event.event_json.contains(&confirm_id)
+                }),
+                "{field} must not claim a submission"
+            );
+        }
+    }
+
     /// Reality-check bead B4: a confirmed write submits its dry run's id as the
     /// SQL API requestId (with retry=true a replay returns the first result
     /// instead of writing twice) and marks the confirmation used once it
@@ -7620,6 +7754,20 @@ mod tests {
         let confirm_id = local_store::random_id().unwrap();
         let bare_id = local_store::random_id().unwrap();
         let grant = crate::tests::authorized_insert().unwrap();
+        let store = local_store::open_store().unwrap();
+        let target = LiveConn::resolve("demo", &SessionOverrides::default())
+            .unwrap()
+            .confirmation_target();
+        crate::record_issued_confirmation(
+            &store,
+            "req-write-dry-run",
+            "demo",
+            "insert into t values (1)",
+            grant.plan().statement_kind,
+            &confirm_id,
+            &target,
+        )
+        .unwrap();
         let write = |id: &str, confirmed: bool| AuthorizedWrite {
             grant: &grant,
             sql: "insert into t values (1)",
