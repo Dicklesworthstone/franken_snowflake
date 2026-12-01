@@ -1249,7 +1249,21 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     stats.execution_timeout = poll_plan.execution_timeout;
     stats.cost_quota = poll_plan.cost_quota;
     let started = asupersync::time::wall_now();
-    let mut bounds = ExecutionBounds::new(started, &poll_plan);
+    // Child handles belong to a successfully completed SQL batch. Fetching
+    // their existing results is transfer time, like later partition GETs, not
+    // a new warehouse execution. Keep the caller's context/HTTP bounds and
+    // shared poll quota, but do not restart execution or credit timers.
+    // https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses
+    // (consulted 2026-12-01).
+    let execution_plan = match &start {
+        Start::Submit { .. } => poll_plan,
+        Start::Handle(_) => PollPlan {
+            execution_timeout: None,
+            cost_quota: None,
+            ..poll_plan
+        },
+    };
+    let mut bounds = ExecutionBounds::new(started, &execution_plan);
     let cost_quota = poll_plan.cost_quota;
     let mut machine = StatementMachine::new(poll_plan);
     // A statement resumed by its handle has already run: poll it at once.
@@ -4920,6 +4934,80 @@ mod tests {
         let stats = slot.lock().expect("batch stats").take().expect("completed");
         assert_eq!(stats.polls, 2);
         assert_eq!(stats.execution, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn completed_batch_result_reads_do_not_restart_execution_or_credit_budgets() {
+        const FIRST: &str = "01b2c3d4-0000-0000-0000-0000000000a1";
+        const SECOND: &str = "01b2c3d4-0000-0000-0000-0000000000a2";
+        for kind in [CancelKind::Deadline, CancelKind::CostBudget] {
+            let mut lab = LabRuntime::new(LabConfig::new(0xba7c5).max_steps(1_000));
+            let region = lab.state.create_root_region(Budget::INFINITE);
+            let plan = execution_bound_plan(kind);
+            let mut transport = ExecutionBoundTransport::new(
+                Some(Duration::from_secs(1)),
+                Scripted::Ok(StatusClass::Completed, multi_parent(&[FIRST, SECOND])),
+            );
+            transport.poll_delay = Some(Duration::from_secs(3));
+            let transport = std::sync::Arc::new(transport);
+            let used = std::sync::Arc::clone(&transport);
+            let slot = std::sync::Arc::new(Mutex::new(None));
+            let filled = std::sync::Arc::clone(&slot);
+            let (task, _handle) = lab
+                .state
+                .create_task(region, Budget::INFINITE, async move {
+                    let cx = Cx::current().expect("active lab task");
+                    let (outcome, stats) = Box::pin(run_multi_statement_hooked(
+                        &cx,
+                        used.as_ref(),
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select 1; select 2"),
+                        SubmitQueryParams::default(),
+                        plan,
+                        None,
+                    ))
+                    .await;
+                    *filled.lock().expect("batch outcome") =
+                        Some((outcome, stats, cx.now_for_observability()));
+                })
+                .expect("spawn batch");
+            lab.scheduler.lock().schedule(task, 0);
+            lab.run_until_idle();
+            // Parent completes at t=1, inside its two-second execution/credit
+            // bound. Each child transfer takes three seconds, so a restarted
+            // timer would incorrectly cancel it at t=3 or t=6.
+            for elapsed in [1_000_000_000, 2_000_000_000, 1_000_000_000, 2_000_000_000] {
+                lab.advance_time(elapsed);
+                lab.run_until_idle();
+                assert!(
+                    slot.lock().expect("batch outcome").is_none(),
+                    "completed result transfer must not consume the execution bound"
+                );
+            }
+            lab.advance_time(1_000_000_000);
+            lab.run_until_quiescent();
+            let (outcome, stats, ended_at) = slot
+                .lock()
+                .expect("batch outcome")
+                .take()
+                .expect("both child results arrived");
+            let SnowflakeOutcome::Ok(done) = outcome else {
+                panic!("completed child results must remain retrievable: {outcome:?}");
+            };
+            assert_eq!(ended_at, Time::from_secs(7));
+            assert_eq!(done.statements.len(), 2);
+            assert_eq!(
+                transport.polls.lock().expect("poll log").as_slice(),
+                [StatementHandle::new(FIRST), StatementHandle::new(SECOND)]
+            );
+            assert_eq!(stats.polls, 2);
+            assert_eq!(stats.execution, Some(Duration::from_secs(1)));
+            assert_eq!(stats.execution_timeout, plan.execution_timeout);
+            assert_eq!(stats.cost_quota, plan.cost_quota);
+            assert!(transport.cancels.lock().expect("cancel log").is_empty());
+            assert!(transport.recoveries.lock().expect("recovery log").is_empty());
+            assert!(lab.check_invariants().is_empty());
+        }
     }
 
     #[test]

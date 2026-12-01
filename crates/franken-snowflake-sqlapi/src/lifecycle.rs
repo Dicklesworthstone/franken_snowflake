@@ -109,15 +109,16 @@ pub struct PollPlan {
     /// assembled. The statement then completes early and reports itself
     /// partial (`CompletedStatement::is_partial`).
     pub row_cap: Option<usize>,
-    /// Client-side bound on execution, from submit (or resume) to a terminal
-    /// status: past it the driver cancels the statement with
+    /// Client-side bound on execution, from submission to a terminal status:
+    /// past it the driver cancels the statement with
     /// `CancelKind::Deadline`, remote cancel included. A backstop for the
     /// server's own statement timeout. Read submissions carrying the retry
     /// contract and all poll exchanges are interrupted at this bound, followed
     /// by bounded handle recovery/cancellation. A write or non-idempotent
     /// submission asks for an asynchronous handle up front and waits for its
-    /// original response to avoid replaying an uncertain operation. Partition
-    /// downloads after completion are excluded.
+    /// original response to avoid replaying an uncertain operation. Result
+    /// downloads after completion, including child results of a successfully
+    /// completed multi-statement batch, are excluded.
     pub execution_timeout: Option<Duration>,
     /// Advisory credit cap: past its time bound the driver cancels with
     /// `CancelKind::CostBudget`, remote cancel included.
