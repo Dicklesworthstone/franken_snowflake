@@ -226,7 +226,7 @@ impl ZeroCopyJsonv2Scanner {
                         b'"' => {
                             pos += 1;
                             let start = pos;
-                            let hit = find_quote_or_escape(&bytes[pos..]);
+                            let hit = find_string_boundary(&bytes[pos..]).map_err(&mut map_err)?;
                             let Some(rel_hit) = hit else {
                                 return Err(map_err(Jsonv2ScanError::Decode {
                                     reason: "unterminated string quote in cell",
@@ -418,7 +418,7 @@ impl ZeroCopyJsonv2Scanner {
                         b'"' => {
                             pos += 1;
                             let start = pos;
-                            let hit = find_quote_or_escape(&bytes[pos..]).ok_or(
+                            let hit = find_string_boundary(&bytes[pos..])?.ok_or(
                                 Jsonv2ScanError::Decode {
                                     reason: "unterminated string quote in cell",
                                 },
@@ -541,9 +541,9 @@ fn match_null(bytes: &[u8]) -> bool {
 
 /// SWAR (SIMD Within A Register) fast byte scanner.
 ///
-/// Checks 8 bytes per iteration for `"` (0x22) or `\` (0x5c).
+/// Stop at a quote or backslash, rejecting unescaped JSON control bytes in the same pass.
 #[inline(always)]
-fn find_quote_or_escape(bytes: &[u8]) -> Option<usize> {
+fn find_string_boundary(bytes: &[u8]) -> Result<Option<usize>, Jsonv2ScanError> {
     let mut i = 0usize;
     while i + 8 <= bytes.len() {
         let chunk_slice = match bytes.get(i..i + 8) {
@@ -558,11 +558,19 @@ fn find_quote_or_escape(bytes: &[u8]) -> Option<usize> {
         let m2 = chunk ^ 0x5c5c_5c5c_5c5c_5c5c_u64;
         let r1 = m1.wrapping_sub(0x0101_0101_0101_0101_u64) & !m1;
         let r2 = m2.wrapping_sub(0x0101_0101_0101_0101_u64) & !m2;
-        if (r1 | r2) & 0x8080_8080_8080_8080_u64 != 0 {
+        // The high bit detects a byte below 0x20. A borrow between lanes can
+        // produce an extra candidate, so confirm individual bytes below.
+        let controls = chunk.wrapping_sub(0x2020_2020_2020_2020_u64) & !chunk;
+        if (r1 | r2 | controls) & 0x8080_8080_8080_8080_u64 != 0 {
             for j in 0..8 {
                 let b = bytes[i + j];
+                if b < 0x20 {
+                    return Err(Jsonv2ScanError::Decode {
+                        reason: "unescaped control character in cell string",
+                    });
+                }
                 if b == b'"' || b == b'\\' {
-                    return Some(i + j);
+                    return Ok(Some(i + j));
                 }
             }
         }
@@ -571,13 +579,38 @@ fn find_quote_or_escape(bytes: &[u8]) -> Option<usize> {
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b < 0x20 {
+            return Err(Jsonv2ScanError::Decode {
+                reason: "unescaped control character in cell string",
+            });
+        }
         if b == b'"' || b == b'\\' {
-            return Some(i);
+            return Ok(Some(i));
         }
         i += 1;
     }
 
-    None
+    Ok(None)
+}
+
+// The caller has checked that exactly four bytes are available. Parsing a
+// signed-looking sequence with from_str_radix would accept a leading '+'.
+fn hex_quad(digits: &[u8]) -> Result<u16, Jsonv2ScanError> {
+    let mut value = 0_u16;
+    for &byte in digits {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => {
+                return Err(Jsonv2ScanError::Decode {
+                    reason: "invalid hex digits in unicode escape",
+                });
+            }
+        };
+        value = (value << 4) | u16::from(digit);
+    }
+    Ok(value)
 }
 
 fn decode_escapes_into(
@@ -621,35 +654,12 @@ fn decode_escapes_into(
                         reason: "unterminated unicode escape",
                     });
                 }
-                let hex_slice = bytes.get(pos + 1..pos + 5).ok_or(Jsonv2ScanError::Decode {
-                    reason: "unterminated unicode escape",
-                })?;
-                let hex_str =
-                    core::str::from_utf8(hex_slice).map_err(|_| Jsonv2ScanError::Decode {
-                        reason: "invalid UTF-8 in unicode escape",
-                    })?;
-                let code =
-                    u16::from_str_radix(hex_str, 16).map_err(|_| Jsonv2ScanError::Decode {
-                        reason: "invalid hex digits in unicode escape",
-                    })?;
+                let code = hex_quad(&bytes[pos + 1..pos + 5])?;
                 pos += 4;
 
                 if (0xd800..=0xdbff).contains(&code) {
                     if pos + 6 < len && bytes[pos + 1] == b'\\' && bytes[pos + 2] == b'u' {
-                        let low_slice =
-                            bytes.get(pos + 3..pos + 7).ok_or(Jsonv2ScanError::Decode {
-                                reason: "unterminated low surrogate escape",
-                            })?;
-                        let low_str = core::str::from_utf8(low_slice).map_err(|_| {
-                            Jsonv2ScanError::Decode {
-                                reason: "invalid UTF-8 in low surrogate",
-                            }
-                        })?;
-                        let low_code = u16::from_str_radix(low_str, 16).map_err(|_| {
-                            Jsonv2ScanError::Decode {
-                                reason: "invalid hex in low surrogate",
-                            }
-                        })?;
+                        let low_code = hex_quad(&bytes[pos + 3..pos + 7])?;
                         if (0xdc00..=0xdfff).contains(&low_code) {
                             pos += 6;
                             let scalar = 0x10000
@@ -692,7 +702,7 @@ fn decode_escapes_into(
         }
         pos += 1;
 
-        let rel_hit = find_quote_or_escape(&bytes[pos..]).ok_or(Jsonv2ScanError::Decode {
+        let rel_hit = find_string_boundary(&bytes[pos..])?.ok_or(Jsonv2ScanError::Decode {
             reason: "unterminated string after escape",
         })?;
 
@@ -710,6 +720,81 @@ fn decode_escapes_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_arrays_reject_malformed_strings_on_both_row_paths() {
+        let mut scanner = ZeroCopyJsonv2Scanner::new();
+        let mut reject = |bytes: &[u8]| {
+            assert!(scanner.decode_partition_rows(bytes).is_err());
+            let mut visits = 0;
+            let result = scanner.scan_rows_with(
+                bytes,
+                0,
+                1,
+                |e| e,
+                |_, _, _| {
+                    visits += 1;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(visits, 0);
+        };
+        // Exercise every byte lane, the scalar tail, and segments that follow
+        // a valid escape, which itself may decode to a control character.
+        for control in 0..0x20_u8 {
+            for length in 0..16 {
+                for prefix in ["", r"\t"] {
+                    let mut wire = format!("[[\"{prefix}{}", "x".repeat(length)).into_bytes();
+                    wire.push(control);
+                    wire.extend_from_slice(b"\"]]");
+                    reject(&wire);
+                }
+            }
+        }
+        for invalid in [
+            br#"[["\u+abc"]]"#.as_slice(),
+            br#"[["\uD800\u+fff"]]"#,
+            br#"[["\uDC00"]]"#,
+            br#"[["\x41"]]"#,
+            b"[[\"\xff\"]]",
+            b"[[\"ab\xff\\n\"]]",
+            b"[[\"\\n\xffab\"]]",
+        ] {
+            reject(invalid);
+        }
+    }
+
+    #[test]
+    fn large_valid_strings_remain_borrowed_and_escapes_round_trip() {
+        let plain = "éSnow雪 ".repeat(16_384);
+        let expected = format!("{plain}\n\0💡");
+        let wire = format!(r#"[["{plain}","{plain}\n\u0000\uD83D\uDCA1"]]"#);
+        let mut scanner = ZeroCopyJsonv2Scanner::new();
+        let count = scanner.scan_rows_with(
+            wire.as_bytes(),
+            0,
+            2,
+            |e| e,
+            |_, column, cell| {
+                if column == 0 {
+                    assert_eq!(cell, CellSlice::Borrowed(&plain));
+                    assert_eq!(
+                        cell.as_str().map(str::as_ptr),
+                        Some(wire.as_bytes()[3..].as_ptr())
+                    );
+                } else {
+                    assert_eq!(cell, CellSlice::Unescaped(&expected));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(count, Ok(1));
+        assert_eq!(
+            scanner.decode_partition_rows(wire.as_bytes()),
+            Ok(vec![vec![Some(plain), Some(expected)]])
+        );
+    }
 
     #[test]
     fn malformed_or_ambiguous_envelopes_fail_before_rows_escape() {
