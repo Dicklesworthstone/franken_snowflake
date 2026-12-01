@@ -81,7 +81,7 @@ use franken_snowflake_sqlapi::request::{Binding, SubmitQueryParams, SubmitStatem
 use franken_snowflake_sqlapi::response::ResultSet;
 
 use crate::catalog_surface::{self, DATA_SOURCE_CACHE, ExportPlanSpec};
-use crate::local_store::{self, ExecutionFacts, ResultCompleteness, Store};
+use crate::local_store::{self, ExecutionFacts, RequestIdentity, ResultCompleteness, Store};
 pub(crate) use crate::query_options::ROW_EMIT_CAP;
 #[cfg(test)]
 use crate::query_options::{DEFAULT_STATEMENT_TIMEOUT_SECONDS, is_safe_env_name};
@@ -144,6 +144,7 @@ struct LiveRows {
     completed: CompletedStatement,
     /// The QUERY_TAG the statement ran with, for the receipt.
     query_tag: Option<String>,
+    request_identity: Option<RequestIdentity>,
 }
 
 impl LiveRows {
@@ -386,6 +387,7 @@ fn execute_batch(
         .parameters
         .get_or_insert_with(BTreeMap::new)
         .insert("MULTI_STATEMENT_COUNT".to_owned(), count.to_string());
+    let identity = request_identity(conn, &request);
     let query_tag = request
         .parameters
         .as_ref()
@@ -413,9 +415,11 @@ fn execute_batch(
         .with_cost_quota(statement_cost_quota(conn)?);
     let progress = conn.progress;
     let observer_request_id = sql_api_request_id.clone();
+    let observer_identity = identity.clone();
     let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
-            let mut observer = RunObserver::for_request(progress, observer_request_id);
+            let mut observer = RunObserver::for_request(progress, observer_request_id)
+                .with_request_identity(observer_identity);
             let (outcome, stats) = run_multi_statement_hooked(
                 cx,
                 client,
@@ -442,6 +446,7 @@ fn execute_batch(
         .collect();
     let mut parent = into_rows(result.parent, stats, sql_api_request_id);
     parent.query_tag = query_tag;
+    parent.request_identity = Some(identity);
     parent.total_rows = statements.iter().map(|rows| rows.total_rows).sum();
     Ok((parent, statements))
 }
@@ -1201,8 +1206,7 @@ fn scan_catalog(
         }
         let mut request = discovery.request;
         apply_session(conn, &mut request);
-        let (completed, stats, sql_api_request_id) = execute_request(conn, request, None, None)?;
-        let rows = into_rows(completed, stats, sql_api_request_id);
+        let rows = into_request_rows(execute_request(conn, request, None, None)?);
         match discovery.kind {
             DiscoveryStatementKind::Tables => tables = Some(rows),
             DiscoveryStatementKind::Columns => columns = Some(rows),
@@ -1230,9 +1234,9 @@ fn scan_catalog(
         let mut request = statement.request.clone();
         apply_session(conn, &mut request);
         let outcome = match execute_request(conn, request, None, None) {
-            Ok((completed, stats, _)) => {
-                relation_polls = relation_polls.saturating_add(stats.polls);
-                RelationOutcome::Completed(completed)
+            Ok(execution) => {
+                relation_polls = relation_polls.saturating_add(execution.stats.polls);
+                RelationOutcome::Completed(execution.completed)
             }
             Err(error) if error.code == SnowflakeErrorCode::StatementFailed => {
                 RelationOutcome::Failed(error.message)
@@ -2716,6 +2720,7 @@ fn execute_streaming<S: RowSink + 'static>(
 ) -> Result<(LiveRows, S), SnowflakeError> {
     let fixed_request_id = options.sql_api_request_id.clone();
     let request = build_request(conn, sql, options);
+    let identity = request_identity(conn, &request);
     let query_tag = request
         .parameters
         .as_ref()
@@ -2729,7 +2734,9 @@ fn execute_streaming<S: RowSink + 'static>(
         let plan = PollPlan::with_max_polls(conn.max_polls)
             .with_execution_timeout(conn.execution_timeout())
             .with_cost_quota(statement_cost_quota(conn)?);
-        let (mut done, stats, id) = script.execute(request, plan, &sql_api_request_id)?;
+        let outcome = script.execute(request, plan, &sql_api_request_id);
+        LAST_RUN.with(|slot| slot.borrow_mut().request_identity = Some(identity.clone()));
+        let (mut done, stats, id) = outcome?;
         let raw_partitions = std::mem::take(&mut done.raw_partitions);
         let rows = std::mem::take(&mut done.rows);
         let delivered = if !raw_partitions.is_empty() {
@@ -2740,6 +2747,7 @@ fn execute_streaming<S: RowSink + 'static>(
         delivered.unwrap_or_else(|| sink.accept(&done.result_set, rows))?;
         let mut live = into_rows(done, stats, id);
         live.query_tag = query_tag;
+        live.request_identity = Some(identity);
         return Ok((live, sink));
     }
     let params = SubmitQueryParams {
@@ -2754,11 +2762,13 @@ fn execute_streaming<S: RowSink + 'static>(
         .with_cost_quota(statement_cost_quota(conn)?);
     let progress = conn.progress;
     let observer_request_id = sql_api_request_id.clone();
+    let observer_identity = identity.clone();
     let (outcome, stats, sink, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
             let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
             let mut sink = sink;
-            let mut observer = RunObserver::for_request(progress, observer_request_id);
+            let mut observer = RunObserver::for_request(progress, observer_request_id)
+                .with_request_identity(observer_identity);
             let hooks = StatementHooks {
                 sink: Some(&mut sink),
                 observer: Some(&mut observer),
@@ -2780,6 +2790,7 @@ fn execute_streaming<S: RowSink + 'static>(
     let done = outcome_into_result(outcome, "the statement", true)?;
     let mut live = into_rows(done, stats, sql_api_request_id);
     live.query_tag = query_tag;
+    live.request_identity = Some(identity);
     Ok((live, sink))
 }
 
@@ -3882,6 +3893,7 @@ fn signal_notice(signal: &str) {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RunFacts {
     sql_api_request_id: Option<String>,
+    request_identity: Option<RequestIdentity>,
     statement_handle: Option<String>,
     remote_cancel: Option<(bool, String)>,
 }
@@ -3924,6 +3936,13 @@ impl RunObserver {
             },
             sink: PROGRESS_SINK.with(|slot| slot.borrow().clone()),
         }
+    }
+}
+
+impl RunObserver {
+    fn with_request_identity(mut self, identity: RequestIdentity) -> Self {
+        self.facts.request_identity = Some(identity);
+        self
     }
 }
 
@@ -3990,15 +4009,26 @@ fn progress_line(event: &DriverEvent, elapsed_ms: u64) -> String {
     value.to_string()
 }
 
-/// Submit one prepared request and drive it to completion under the profile's
-/// bounds and credit cap. Returns the completed statement, the driver's
-/// stats, and the SQL API `requestId`.
+struct ExecutedRequest {
+    completed: CompletedStatement,
+    stats: DriverStats,
+    request_id: String,
+    identity: RequestIdentity,
+}
+
+fn into_request_rows(execution: ExecutedRequest) -> LiveRows {
+    let mut rows = into_rows(execution.completed, execution.stats, execution.request_id);
+    rows.request_identity = Some(execution.identity);
+    rows
+}
+
+/// Submit one prepared request and retain its exact identity beside the result.
 fn execute_request(
     conn: &LiveConn,
     request: SubmitStatementRequest,
     row_cap: Option<usize>,
     fixed_request_id: Option<String>,
-) -> Result<(CompletedStatement, DriverStats, String), SnowflakeError> {
+) -> Result<ExecutedRequest, SnowflakeError> {
     let cost_quota = statement_cost_quota(conn)?;
     drive_request(conn, request, row_cap, fixed_request_id, cost_quota)
 }
@@ -4021,7 +4051,8 @@ fn drive_request(
     row_cap: Option<usize>,
     fixed_request_id: Option<String>,
     cost_quota: Option<CostQuota>,
-) -> Result<(CompletedStatement, DriverStats, String), SnowflakeError> {
+) -> Result<ExecutedRequest, SnowflakeError> {
+    let identity = request_identity(conn, &request);
     let sql_api_request_id = fixed_request_id.unwrap_or_else(unique_request_id);
     LAST_RUN.with(RefCell::take);
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
@@ -4031,7 +4062,14 @@ fn drive_request(
         .with_cost_quota(cost_quota);
     #[cfg(test)]
     if let Some(script) = &conn.script {
-        return script.execute(request, poll_plan, &sql_api_request_id);
+        let outcome = script.execute(request, poll_plan, &sql_api_request_id);
+        LAST_RUN.with(|slot| slot.borrow_mut().request_identity = Some(identity.clone()));
+        return outcome.map(|(completed, stats, request_id)| ExecutedRequest {
+            completed,
+            stats,
+            request_id,
+            identity,
+        });
     }
     let params = SubmitQueryParams {
         request_id: Some(sql_api_request_id.clone()),
@@ -4041,10 +4079,12 @@ fn drive_request(
     };
     let progress = conn.progress;
     let observer_request_id = sql_api_request_id.clone();
+    let observer_identity = identity.clone();
     let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
             let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
-            let mut observer = RunObserver::for_request(progress, observer_request_id);
+            let mut observer = RunObserver::for_request(progress, observer_request_id)
+                .with_request_identity(observer_identity);
             let hooks = StatementHooks {
                 sink: None,
                 observer: Some(&mut observer),
@@ -4063,8 +4103,12 @@ fn drive_request(
         })
     })?;
     LAST_RUN.with(|slot| *slot.borrow_mut() = facts);
-    outcome_into_result(outcome, "the statement", true)
-        .map(|done| (done, stats, sql_api_request_id))
+    outcome_into_result(outcome, "the statement", true).map(|completed| ExecutedRequest {
+        completed,
+        stats,
+        request_id: sql_api_request_id,
+        identity,
+    })
 }
 
 /// Carry the driver's four-valued outcome onto the CLI error channel without
@@ -4116,9 +4160,7 @@ fn execute(
         .as_ref()
         .and_then(|parameters| parameters.get("QUERY_TAG"))
         .cloned();
-    let (done, stats, sql_api_request_id) =
-        execute_request(conn, request, row_cap, fixed_request_id)?;
-    let mut rows = into_rows(done, stats, sql_api_request_id);
+    let mut rows = into_request_rows(execute_request(conn, request, row_cap, fixed_request_id)?);
     rows.query_tag = query_tag;
     Ok(rows)
 }
@@ -4134,6 +4176,7 @@ fn execute_authorized_write(
     let row_cap = options.row_cap;
     let fixed_request_id = options.sql_api_request_id.clone();
     let request = build_request(conn, sql, options);
+    let identity = request_identity(conn, &request);
     let query_tag = request
         .parameters
         .as_ref()
@@ -4149,9 +4192,12 @@ fn execute_authorized_write(
         .with_cost_quota(cost_quota);
     #[cfg(test)]
     if let Some(script) = &conn.script {
-        let (done, stats, id) = script.execute(request, poll_plan, &sql_api_request_id)?;
+        let outcome = script.execute(request, poll_plan, &sql_api_request_id);
+        LAST_RUN.with(|slot| slot.borrow_mut().request_identity = Some(identity.clone()));
+        let (done, stats, id) = outcome?;
         let mut rows = into_rows(done, stats, id);
         rows.query_tag = query_tag;
+        rows.request_identity = Some(identity);
         return Ok(rows);
     }
     let params = SubmitQueryParams {
@@ -4163,10 +4209,12 @@ fn execute_authorized_write(
     let progress = conn.progress;
     let grant_clone = grant.clone();
     let observer_request_id = sql_api_request_id.clone();
+    let observer_identity = identity.clone();
     let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
         Box::pin(async move {
             let write_cx = grant_clone.enter_write_cx(cx);
-            let mut observer = RunObserver::for_request(progress, observer_request_id);
+            let mut observer = RunObserver::for_request(progress, observer_request_id)
+                .with_request_identity(observer_identity);
             let hooks = StatementHooks {
                 sink: None,
                 observer: Some(&mut observer),
@@ -4189,6 +4237,7 @@ fn execute_authorized_write(
     let done = outcome_into_result(outcome, "the statement", true)?;
     let mut rows = into_rows(done, stats, sql_api_request_id);
     rows.query_tag = query_tag;
+    rows.request_identity = Some(identity);
     Ok(rows)
 }
 
@@ -4266,6 +4315,7 @@ fn record_receipt_with_result(
         profile: &conn.profile,
         trace_id,
         sql_preview_redacted: &preview,
+        request_identity: rows.request_identity.as_ref(),
         statement_handle: Some(&rows.statement_handle),
         sql_api_request_id: Some(&rows.sql_api_request_id),
         query_tag: rows.query_tag.as_deref(),
@@ -4318,6 +4368,7 @@ fn with_terminal_receipt(
         profile: &conn.profile,
         trace_id,
         sql_preview_redacted: &preview,
+        request_identity: run.request_identity.as_ref(),
         statement_handle: run.statement_handle.as_deref(),
         sql_api_request_id: run.sql_api_request_id.as_deref(),
         query_tag: conn.query_tag.as_deref(),
@@ -4508,8 +4559,7 @@ fn warehouse_rate(conn: &LiveConn) -> Result<(u64, bool), SnowflakeError> {
     let wanted = quoted.map_or_else(|| conn.warehouse.clone(), |name| name.replace("\"\"", "\""));
     let sql = format!("SHOW WAREHOUSES LIKE '{}'", wanted.replace('\'', "''"));
     let request = build_request(conn, &sql, QueryRequestOptions::default());
-    let (done, stats, id) = drive_request(conn, request, None, None, None)?;
-    let listed = into_rows(done, stats, id);
+    let listed = into_request_rows(drive_request(conn, request, None, None, None)?);
     let column = |name: &str| {
         listed
             .columns
@@ -4745,6 +4795,52 @@ fn build_auth_profile(prefix: &str, lane: &str) -> Result<AuthProfile, Snowflake
     }
 }
 
+/// Fingerprint exact SQL, values and resolved execution context before they
+/// leave the process. Canonical JSON preserves boundaries and literal bytes;
+/// only the digest and binding types enter durable state. QUERY_TAG is trace
+/// metadata, so a new invocation of the same query keeps the same identity.
+fn request_identity(conn: &LiveConn, request: &SubmitStatementRequest) -> RequestIdentity {
+    let parameters: BTreeMap<_, _> = request
+        .parameters
+        .iter()
+        .flat_map(|parameters| parameters.iter())
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("QUERY_TAG"))
+        .collect();
+    let bindings: BTreeMap<_, _> = request
+        .bindings
+        .iter()
+        .flat_map(|bindings| bindings.iter())
+        .collect();
+    let binding_shapes: BTreeMap<_, _> = bindings
+        .iter()
+        .map(|(position, binding)| {
+            (
+                *position,
+                serde_json::json!({"type": binding.value_type, "value_redacted": true}),
+            )
+        })
+        .collect();
+    let canonical = serde_json::json!({
+        "schema_version": "fsnow.submitted_request.v1",
+        "profile": conn.profile,
+        "account": conn.account,
+        "user": conn.user,
+        "statement": request.statement,
+        "bindings": bindings,
+        "database": request.database,
+        "schema": request.schema,
+        "warehouse": request.warehouse,
+        "role": request.role,
+        "timeout": request.timeout,
+        "parameters": parameters,
+    });
+    RequestIdentity {
+        sql_hash: local_store::blake3_hex(&request.statement),
+        request_fingerprint: local_store::blake3_hex(&canonical.to_string()),
+        bindings_shape_json: serde_json::json!(binding_shapes).to_string(),
+    }
+}
+
 fn build_request(
     conn: &LiveConn,
     sql: &str,
@@ -4894,6 +4990,7 @@ fn into_rows(done: CompletedStatement, stats: DriverStats, sql_api_request_id: S
         rows: done.rows.clone(),
         completed: done,
         query_tag: None,
+        request_identity: None,
     }
 }
 
@@ -5762,6 +5859,173 @@ mod tests {
                 .contains("missing required env handles"),
             "{env}"
         );
+    }
+
+    #[test]
+    fn submitted_request_identity_preserves_exact_sql_bindings_and_context() {
+        install("identity-unit", Some("DB"), Some("PUBLIC"), Vec::new());
+        let mut conn = test_support::scripted_conn("identity-unit", &SessionOverrides::default())
+            .expect("scripted profile");
+        let mut request = build_request(
+            &conn,
+            "SELECT ?, 'a  b'",
+            QueryRequestOptions {
+                bindings: Some(BTreeMap::from([(
+                    "1".to_owned(),
+                    Binding::new("TEXT", "private tenant alpha"),
+                )])),
+                ..QueryRequestOptions::default()
+            },
+        );
+        let original = request_identity(&conn, &request);
+        let mut different_sql = request.clone();
+        different_sql.statement = "SELECT ?, 'a b'".to_owned();
+        assert_eq!(
+            crate::compact_sql(&request.statement),
+            crate::compact_sql(&different_sql.statement),
+            "the old display-preview identity collapsed these distinct literals"
+        );
+        let different_sql = request_identity(&conn, &different_sql);
+        assert_ne!(original.sql_hash, different_sql.sql_hash);
+        assert_ne!(
+            original.request_fingerprint,
+            different_sql.request_fingerprint
+        );
+
+        let mut different_binding = request.clone();
+        different_binding.bindings = Some(BTreeMap::from([(
+            "1".to_owned(),
+            Binding::new("TEXT", "private tenant beta"),
+        )]));
+        assert_ne!(
+            original.request_fingerprint,
+            request_identity(&conn, &different_binding).request_fingerprint
+        );
+        let mut different_role = request.clone();
+        different_role.role = Some(RoleName::new("OTHER_ROLE"));
+        assert_ne!(
+            original.request_fingerprint,
+            request_identity(&conn, &different_role).request_fingerprint
+        );
+        conn.user = "OTHER_SERVICE_USER".to_owned();
+        assert_ne!(
+            original.request_fingerprint,
+            request_identity(&conn, &request).request_fingerprint
+        );
+        conn.user = "SVC_TEST".to_owned();
+        conn.account = "another-account".to_owned();
+        assert_ne!(
+            original.request_fingerprint,
+            request_identity(&conn, &request).request_fingerprint
+        );
+        conn.account = "xy12345.us-east-1".to_owned();
+
+        request
+            .parameters
+            .get_or_insert_with(BTreeMap::new)
+            .insert("QUERY_TAG".to_owned(), "fsnow:new-invocation".to_owned());
+        assert_eq!(original, request_identity(&conn, &request));
+        let shapes: serde_json::Value =
+            serde_json::from_str(&original.bindings_shape_json).expect("binding shapes");
+        assert_eq!(
+            shapes,
+            serde_json::json!({"1": {"type": "TEXT", "value_redacted": true}})
+        );
+        let retained = format!("{original:?}");
+        for value in ["private tenant alpha", "SVC_TEST", "xy12345", "SELECT"] {
+            assert!(
+                !retained.contains(value),
+                "request identity retained raw input"
+            );
+        }
+    }
+
+    #[test]
+    fn bound_query_receipts_distinguish_requests_and_preserve_failed_identity() -> Result<(), String> {
+        let mut responses: Vec<_> = (0..4)
+            .map(|index| {
+                Ok(completed(
+                    &format!("identity-{index}"),
+                    &[("VALUE", "TEXT")],
+                    &[],
+                ))
+            })
+            .collect();
+        responses.push(Err(SnowflakeError::new(
+            SnowflakeErrorCode::StatementFailed,
+            "scripted query failure",
+        )));
+        install("identity-receipts", Some("DB"), Some("PUBLIC"), responses);
+        let cases = [
+            ("private tenant alpha", "ANALYST"),
+            ("private tenant alpha", "ANALYST"),
+            ("private tenant beta", "ANALYST"),
+            ("private tenant alpha", "OTHER_ROLE"),
+            ("private tenant alpha", "ANALYST"),
+        ];
+        let mut identities = Vec::new();
+        for (index, (value, role)) in cases.into_iter().enumerate() {
+            let options = QueryRunOptions {
+                role: Some(role.to_owned()),
+                bindings_json: Some(
+                    serde_json::json!({
+                        "1": {"type": "TEXT", "value": value}
+                    })
+                    .to_string(),
+                ),
+                ..QueryRunOptions::default()
+            };
+            let env = envelope(run_query_outcome(
+                OutputFormat::Json,
+                format!("identity-request-{index}"),
+                "identity-receipts".to_owned(),
+                "SELECT ? AS VALUE",
+                &options,
+            ));
+            assert_eq!(env["ok"], index != 4, "{env}");
+            let hash = env["receipt_hash"].as_str().ok_or("receipt missing")?;
+            let store = local_store::open_store().map_err(|error| error.message())?;
+            let receipt = store
+                .cache
+                .query_receipt(hash)
+                .map_err(|error| error.to_string())?
+                .ok_or("stored receipt missing")?;
+            let body: serde_json::Value = serde_json::from_str(&receipt.receipt.canonical)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(body["identity_basis"], "submitted_request.v1");
+            assert_eq!(body["request_fingerprint"], receipt.plan_id);
+            assert_eq!(
+                body["normalized_sql_hash"],
+                local_store::blake3_hex("SELECT ? AS VALUE")
+            );
+            let plan = store
+                .cache
+                .query_plan(&receipt.plan_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("stored plan missing")?;
+            let shapes: serde_json::Value =
+                serde_json::from_str(&plan.bindings_shape_json).map_err(|error| error.to_string())?;
+            assert_eq!(
+                shapes,
+                serde_json::json!({"1": {"type": "TEXT", "value_redacted": true}})
+            );
+            for private in ["private tenant alpha", "private tenant beta"] {
+                assert!(!receipt.receipt.canonical.contains(private));
+                assert!(!format!("{plan:?}").contains(private));
+            }
+            identities.push(receipt.plan_id);
+        }
+        assert_eq!(
+            identities[0], identities[1],
+            "invocation tags and request IDs are not query identity"
+        );
+        assert_ne!(identities[0], identities[2], "bindings change query identity");
+        assert_ne!(identities[0], identities[3], "roles change query identity");
+        assert_eq!(
+            identities[0], identities[4],
+            "a failed submission retains the same prepared identity"
+        );
+        Ok(())
     }
 
     #[test]
@@ -7976,6 +8240,7 @@ mod tests {
                 sql_api_request_id: Some("probe-request".to_owned()),
                 statement_handle: Some("probe-handle".to_owned()),
                 remote_cancel: None,
+                request_identity: None,
             };
         });
         assert!(statement_cost_quota(&conn).is_err());

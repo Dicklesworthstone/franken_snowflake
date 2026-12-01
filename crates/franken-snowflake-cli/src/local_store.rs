@@ -335,9 +335,18 @@ fn redact_json_strings(value: &mut serde_json::Value) {
 }
 
 /// BLAKE3 hex of any text (used for normalized-SQL hashes and plan ids).
-#[cfg(feature = "live")]
 pub fn blake3_hex(text: &str) -> String {
     ContentAddress::blake3(text.as_bytes()).digest_hex
+}
+
+/// Secret-free identity captured from the exact prepared SQL API request.
+/// Only hashes and binding types survive submission; values are never stored.
+#[cfg(feature = "live")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestIdentity {
+    pub sql_hash: String,
+    pub request_fingerprint: String,
+    pub bindings_shape_json: String,
 }
 
 /// Facts about one completed live execution, turned into a content-addressed
@@ -350,6 +359,7 @@ pub struct ExecutionFacts<'a> {
     pub profile: &'a str,
     pub trace_id: &'a str,
     pub sql_preview_redacted: &'a str,
+    pub request_identity: Option<&'a RequestIdentity>,
     /// `None` when no handle was learned. An unanswered submission may already
     /// have been accepted; the terminal receipt's extra facts retain that
     /// uncertainty and its SQL API request ID for reconciliation.
@@ -434,15 +444,29 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
         },
         |failure| failure.outcome_kind,
     );
-    let normalized_sql_hash = blake3_hex(facts.sql_preview_redacted);
-    let plan_id = blake3_hex(&format!(
-        "{}|{}|{}|{}|{}",
-        facts.profile,
-        facts.database.unwrap_or(""),
-        facts.schema.unwrap_or(""),
-        facts.warehouse.unwrap_or(""),
-        normalized_sql_hash
-    ));
+    // A display preview can collapse literal whitespace or redact distinct
+    // values to the same text. It is never the identity of a submitted query.
+    let normalized_sql_hash = facts.request_identity.map_or_else(
+        || blake3_hex(facts.sql_preview_redacted),
+        |identity| identity.sql_hash.clone(),
+    );
+    let plan_id = facts.request_identity.map_or_else(
+        || {
+            blake3_hex(
+                &serde_json::json!({
+                    "identity_basis": "unsubmitted_preview.v1",
+                    "profile": facts.profile,
+                    "database": facts.database,
+                    "schema": facts.schema,
+                    "warehouse": facts.warehouse,
+                    "role": facts.role,
+                    "sql_preview_hash": normalized_sql_hash,
+                })
+                .to_string(),
+            )
+        },
+        |identity| identity.request_fingerprint.clone(),
+    );
     store.cache.upsert_query_plan(QueryPlanRecord {
         plan_id: plan_id.clone(),
         profile_id: facts.profile.to_owned(),
@@ -450,7 +474,10 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
         mode: "raw_sql".to_owned(),
         normalized_sql_hash: normalized_sql_hash.clone(),
         normalized_sql_redacted: facts.sql_preview_redacted.to_owned(),
-        bindings_shape_json: "{}".to_owned(),
+        bindings_shape_json: facts.request_identity.map_or_else(
+            || "{}".to_owned(),
+            |identity| identity.bindings_shape_json.clone(),
+        ),
         safety_class: if facts.command_id == "query.write" {
             "write".to_owned()
         } else {
@@ -487,6 +514,12 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
         "trace_id": facts.trace_id,
         "plan_id": plan_id,
         "normalized_sql_hash": normalized_sql_hash,
+        "identity_basis": if facts.request_identity.is_some() {
+            "submitted_request.v1"
+        } else {
+            "unsubmitted_preview.v1"
+        },
+        "request_fingerprint": facts.request_identity.map(|identity| &identity.request_fingerprint),
         "sql_preview_redacted": facts.sql_preview_redacted,
         "statement_handle": facts.statement_handle,
         "snowflake_query_id": facts.statement_handle,
@@ -879,6 +912,7 @@ mod tests {
             profile: "demo",
             trace_id: "trace-1",
             sql_preview_redacted: "select 1",
+            request_identity: None,
             statement_handle: Some("01aa-handle"),
             sql_api_request_id: Some("req-1"),
             query_tag: Some("fsnow:query.run:trace-1"),
