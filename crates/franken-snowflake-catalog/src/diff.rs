@@ -53,6 +53,9 @@ pub struct CatalogDiffSummary {
     pub relations_added: usize,
     #[serde(default)]
     pub relations_removed: usize,
+    /// One-sided observations whose absence the opposite scan could not establish.
+    #[serde(default)]
+    pub unverified_differences: usize,
     /// True if any change is potentially breaking (e.g. dropped dataset, dropped column,
     /// column made non-nullable, or incompatible dtype change).
     pub has_breaking_changes: bool,
@@ -144,6 +147,7 @@ impl CatalogDiff {
                 columns_modified: 0,
                 relations_added: target.relations.len(),
                 relations_removed: 0,
+                unverified_differences: 0,
                 has_breaking_changes: false,
                 is_identical: false,
             },
@@ -159,6 +163,12 @@ impl CatalogDiff {
     #[must_use]
     pub fn has_changes(&self) -> bool {
         !self.summary.is_identical
+            && (self.summary.unverified_differences == 0
+                || !self.datasets_added.is_empty()
+                || !self.datasets_removed.is_empty()
+                || !self.datasets_modified.is_empty()
+                || !self.relations_added.is_empty()
+                || !self.relations_removed.is_empty())
     }
 
     /// True if any changes could break existing consumers.
@@ -173,6 +183,14 @@ impl CatalogDiff {
         if self.summary.is_identical {
             return "No changes detected (identical catalog)".to_string();
         }
+        let incomplete = if self.summary.unverified_differences > 0 {
+            format!(
+                " | Unverified differences: {}",
+                self.summary.unverified_differences
+            )
+        } else {
+            String::new()
+        };
         let breaking_tag = if self.summary.has_breaking_changes {
             " [BREAKING]"
         } else {
@@ -187,7 +205,7 @@ impl CatalogDiff {
             String::new()
         };
         format!(
-            "Datasets: +{} -{} ~{} | Columns: +{} -{} ~{}{relations}{}",
+            "Datasets: +{} -{} ~{} | Columns: +{} -{} ~{}{relations}{}{incomplete}",
             self.summary.datasets_added,
             self.summary.datasets_removed,
             self.summary.datasets_modified,
@@ -197,6 +215,65 @@ impl CatalogDiff {
             breaking_tag
         )
     }
+}
+
+// Historical snapshots predate recorded scope and retain the original diff
+// semantics. For new scans, a session-default database is not account-wide.
+fn covers(snapshot: &CatalogSnapshot, database: &str, schema: &str, object: &str) -> bool {
+    snapshot.discovery_scope.as_ref().is_none_or(|scope| {
+        scope.database.as_deref() == Some(database)
+            && scope.schema.as_deref().is_none_or(|name| name == schema)
+            && scope.object.as_deref().is_none_or(|name| name == object)
+    })
+}
+
+fn covers_dataset(snapshot: &CatalogSnapshot, dataset: &DatasetManifest) -> bool {
+    snapshot
+        .discovery_scope
+        .as_ref()
+        .is_none_or(|scope| scope.tables_complete)
+        && covers(
+            snapshot,
+            &dataset.database,
+            &dataset.schema,
+            &dataset.object,
+        )
+}
+
+fn covers_relation(snapshot: &CatalogSnapshot, relation: &CatalogRelation) -> bool {
+    let (owner, sources): (_, &[&str]) = match relation {
+        CatalogRelation::ForeignKey { from, .. } => (
+            from,
+            &[
+                "table_constraints",
+                "referential_constraints",
+                "foreign_keys",
+            ],
+        ),
+        CatalogRelation::ViewDependsOn { view, .. } => (view, &["object_references"]),
+        CatalogRelation::UsesStage { object, .. } => (object, &["external_tables", "stages"]),
+        CatalogRelation::UsesFileFormat { object, .. } => (object, &["external_tables"]),
+        CatalogRelation::StageUsesFileFormat { stage, .. } => (stage, &["stages"]),
+    };
+    // Per-view queries and the external-table query are planned from TABLES.
+    // A partial table list can omit that query entirely, with no source error.
+    if matches!(
+        relation,
+        CatalogRelation::ViewDependsOn { .. }
+            | CatalogRelation::UsesStage { .. }
+            | CatalogRelation::UsesFileFormat { .. }
+    ) && snapshot
+        .discovery_scope
+        .as_ref()
+        .is_some_and(|scope| !scope.tables_complete)
+    {
+        return false;
+    }
+    covers(snapshot, &owner.database, &owner.schema, &owner.name)
+        && !snapshot
+            .gaps
+            .iter()
+            .any(|gap| gap.source == "relations" || sources.contains(&gap.source.as_str()))
 }
 
 /// Diff two catalog snapshots and produce a structured drift report.
@@ -211,17 +288,27 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
     let mut datasets_removed = Vec::new();
     let mut datasets_modified = Vec::new();
 
+    let mut unverified_differences = 0;
+
     // Added datasets
     for (id, manifest) in &target_datasets {
         if !base_datasets.contains_key(*id) {
-            datasets_added.push((*manifest).clone());
+            if covers_dataset(base, manifest) {
+                datasets_added.push((*manifest).clone());
+            } else {
+                unverified_differences += 1;
+            }
         }
     }
 
     // Removed datasets (always breaking)
     for (id, manifest) in &base_datasets {
         if !target_datasets.contains_key(*id) {
-            datasets_removed.push((*manifest).clone());
+            if covers_dataset(target, manifest) {
+                datasets_removed.push((*manifest).clone());
+            } else {
+                unverified_differences += 1;
+            }
         }
     }
 
@@ -242,14 +329,30 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             // Find added columns
             for t_col in &target_cols {
                 if !base_cols.iter().any(|b_col| b_col.column == t_col.column) {
-                    cols_added.push((*t_col).clone());
+                    if base
+                        .discovery_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.columns_complete == Some(false))
+                    {
+                        unverified_differences += 1;
+                    } else {
+                        cols_added.push((*t_col).clone());
+                    }
                 }
             }
 
             // Find removed columns
             for b_col in &base_cols {
                 if !target_cols.iter().any(|t_col| t_col.column == b_col.column) {
-                    cols_removed.push((*b_col).clone());
+                    if target
+                        .discovery_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.columns_complete == Some(false))
+                    {
+                        unverified_differences += 1;
+                    } else {
+                        cols_removed.push((*b_col).clone());
+                    }
                 }
             }
 
@@ -424,10 +527,20 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             (
                 target_relations
                     .difference(&base_relations)
+                    .filter(|relation| {
+                        let covered = covers_relation(base, relation);
+                        unverified_differences += usize::from(!covered);
+                        covered
+                    })
                     .map(|relation| (*relation).clone())
                     .collect::<Vec<_>>(),
                 base_relations
                     .difference(&target_relations)
+                    .filter(|relation| {
+                        let covered = covers_relation(target, relation);
+                        unverified_differences += usize::from(!covered);
+                        covered
+                    })
                     .map(|relation| (*relation).clone())
                     .collect::<Vec<_>>(),
             )
@@ -437,7 +550,8 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
 
     let has_breaking_changes =
         !datasets_removed.is_empty() || datasets_modified.iter().any(|d| d.is_breaking);
-    let is_identical = datasets_added.is_empty()
+    let is_identical = unverified_differences == 0
+        && datasets_added.is_empty()
         && datasets_removed.is_empty()
         && datasets_modified.is_empty()
         && relations_added.is_empty()
@@ -456,6 +570,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             columns_modified: total_columns_modified,
             relations_added: relations_added.len(),
             relations_removed: relations_removed.len(),
+            unverified_differences,
             has_breaking_changes,
             is_identical,
         },
@@ -777,6 +892,62 @@ mod tests {
         let diff = diff_snapshots(&base, &target);
         assert!(diff.relations_added.is_empty());
         assert!(diff.summary.is_identical);
+    }
+
+    #[test]
+    fn missing_rows_are_drift_only_if_the_opposite_scan_covers_them() {
+        use crate::model::{CatalogDiscoveryScope, DiscoveryGap, DiscoveryGapKind, ObjectRef};
+        let mut full = CatalogSnapshot::empty(dummy_provenance("full"));
+        full.discovery_scope = Some(CatalogDiscoveryScope {
+            database: Some("ANALYTICS".into()),
+            schema: None,
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        full.relations_discovered = true;
+        full.datasets = vec![
+            dummy_dataset("orders", None),
+            dummy_dataset("customers", None),
+        ];
+        full.columns.push(dummy_column(
+            "orders",
+            "ID",
+            "NUMBER",
+            DtypeClass::Number,
+            false,
+        ));
+        full.relations.push(CatalogRelation::ForeignKey {
+            from: ObjectRef::new("ANALYTICS", "PUBLIC", "ORDERS"),
+            to: ObjectRef::new("ANALYTICS", "PUBLIC", "CUSTOMERS"),
+            constraint: "FK".into(),
+        });
+        let mut partial = full.clone();
+        partial.provenance = dummy_provenance("partial");
+        let scope = partial.discovery_scope.as_mut().expect("scan scope");
+        scope.object = Some("ORDERS".into());
+        scope.columns_complete = Some(false);
+        partial.datasets.truncate(1);
+        partial.columns.clear();
+        partial.relations.clear();
+        partial.gaps.push(DiscoveryGap {
+            source: "table_constraints".into(),
+            kind: DiscoveryGapKind::Truncated,
+            detail: "row cap".into(),
+        });
+        for diff in [partial.diff_from(&full), full.diff_from(&partial)] {
+            assert_eq!(diff.summary.unverified_differences, 3);
+            assert!(!diff.has_changes() && !diff.is_breaking() && !diff.summary.is_identical);
+            assert!(diff.summary_text().contains("Unverified differences: 3"));
+        }
+        partial.discovery_scope = full.discovery_scope.clone();
+        partial.gaps.clear();
+        let diff = partial.diff_from(&full);
+        assert_eq!(diff.summary.unverified_differences, 0);
+        assert_eq!(diff.summary.datasets_removed, 1);
+        assert_eq!(diff.summary.columns_removed, 1);
+        assert_eq!(diff.summary.relations_removed, 1);
+        assert!(diff.has_changes() && diff.is_breaking());
     }
 
     #[test]

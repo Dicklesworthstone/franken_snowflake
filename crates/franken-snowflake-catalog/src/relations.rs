@@ -362,31 +362,27 @@ pub fn apply_relation_results(
 ) {
     let mut gaps = plan_gaps;
     let mut rows: BTreeMap<RelationSource, Vec<InformationSchemaRow>> = BTreeMap::new();
-    let mut failed = BTreeSet::new();
-    let mut inventory_complete = BTreeMap::<RelationSource, bool>::new();
+    let mut complete = BTreeMap::<RelationSource, bool>::new();
     let mut view_references = Vec::new();
     for (statement, outcome) in results {
         match outcome {
             RelationOutcome::Completed(completed) => {
                 let completed_rows = rows_from_completed(&completed);
-                if matches!(
+                let gap = relation_result_gap(
                     statement.source,
-                    RelationSource::Stages | RelationSource::FileFormats
-                ) {
-                    let gap = inventory_result_gap(
-                        statement.source,
-                        &completed,
-                        &completed_rows,
-                        snapshot.discovery_scope.as_ref(),
-                    );
-                    let proved = gap.is_none();
-                    inventory_complete
-                        .entry(statement.source)
-                        .and_modify(|complete| *complete &= proved)
-                        .or_insert(proved);
-                    if let Some(gap) = gap {
-                        gaps.push(gap);
+                    &completed,
+                    &completed_rows,
+                    snapshot.discovery_scope.as_ref(),
+                );
+                complete
+                    .entry(statement.source)
+                    .and_modify(|complete| *complete &= gap.is_none())
+                    .or_insert(gap.is_none());
+                if let Some(mut gap) = gap {
+                    if let Some(view) = &statement.view {
+                        gap.detail = format!("{}: {}", view.qualified(), gap.detail);
                     }
+                    gaps.push(gap);
                 }
                 match statement.view {
                     Some(view) if statement.source == RelationSource::ObjectReferences => {
@@ -399,8 +395,7 @@ pub fn apply_relation_results(
                 }
             }
             RelationOutcome::Failed(message) => {
-                failed.insert(statement.source);
-                inventory_complete.insert(statement.source, false);
+                complete.insert(statement.source, false);
                 let detail = match &statement.view {
                     Some(view) => format!("{}: {message}", view.qualified()),
                     None => message,
@@ -415,7 +410,12 @@ pub fn apply_relation_results(
     }
     let source_rows = |source| rows.get(&source).map(Vec::as_slice).unwrap_or_default();
 
-    snapshot.primary_keys = primary_keys(source_rows(RelationSource::PrimaryKeys));
+    // An omitted row may be another column of any composite key.
+    snapshot.primary_keys = if complete.get(&RelationSource::PrimaryKeys) == Some(&true) {
+        primary_keys(source_rows(RelationSource::PrimaryKeys))
+    } else {
+        Vec::new()
+    };
     snapshot.stages = source_rows(RelationSource::Stages)
         .iter()
         .filter_map(stage_entry)
@@ -426,9 +426,9 @@ pub fn apply_relation_results(
         .collect();
 
     let mut relations = BTreeSet::new();
-    if !failed.contains(&RelationSource::TableConstraints)
-        && !failed.contains(&RelationSource::ReferentialConstraints)
-    {
+    // Uniqueness of a constraint name depends on the *whole* table-constraint
+    // inventory. Referential rows, in contrast, are independent positive facts.
+    if complete.get(&RelationSource::TableConstraints) == Some(&true) {
         let (foreign_keys, unresolved) = foreign_keys(
             source_rows(RelationSource::TableConstraints),
             source_rows(RelationSource::ReferentialConstraints),
@@ -450,8 +450,15 @@ pub fn apply_relation_results(
             relations.insert(rel);
         }
     }
+    // A missing stage may be a more specific URL match. Named @stage references
+    // remain usable even when URL inference is unavailable.
+    let stage_candidates = if complete.get(&RelationSource::Stages) == Some(&true) {
+        snapshot.stages.as_slice()
+    } else {
+        &[]
+    };
     for row in source_rows(RelationSource::ExternalTables) {
-        relations.extend(external_table_relations(row, &snapshot.stages));
+        relations.extend(external_table_relations(row, stage_candidates));
     }
     for (view, references) in &view_references {
         for row in references {
@@ -496,7 +503,7 @@ pub fn apply_relation_results(
     }
     snapshot.tags = tags;
     let inventory_proved = |source: RelationSource| {
-        inventory_complete.get(&source) == Some(&true)
+        complete.get(&source) == Some(&true)
             && !gaps.iter().any(|gap| {
                 gap.source.eq_ignore_ascii_case(source.as_str())
                     || gap.source.eq_ignore_ascii_case("relations")
@@ -508,21 +515,12 @@ pub fn apply_relation_results(
     snapshot.relations_discovered = true;
 }
 
-fn inventory_result_gap(
+fn relation_result_gap(
     source: RelationSource,
     completed: &CompletedStatement,
     rows: &[InformationSchemaRow],
     scope: Option<&crate::model::CatalogDiscoveryScope>,
 ) -> Option<DiscoveryGap> {
-    let required = match source {
-        RelationSource::Stages => ["STAGE_CATALOG", "STAGE_SCHEMA", "STAGE_NAME"],
-        RelationSource::FileFormats => [
-            "FILE_FORMAT_CATALOG",
-            "FILE_FORMAT_SCHEMA",
-            "FILE_FORMAT_NAME",
-        ],
-        _ => return None,
-    };
     let gap = |kind, detail: &str| DiscoveryGap {
         source: source.as_str().to_owned(),
         kind,
@@ -533,9 +531,18 @@ fn inventory_result_gap(
     {
         return Some(gap(
             DiscoveryGapKind::Truncated,
-            "the inventory did not deliver every reported partition and row; observed objects remain usable but missing objects cannot be retired",
+            "the source did not deliver every reported partition and row",
         ));
     }
+    let required = match source {
+        RelationSource::Stages => ["STAGE_CATALOG", "STAGE_SCHEMA", "STAGE_NAME"],
+        RelationSource::FileFormats => [
+            "FILE_FORMAT_CATALOG",
+            "FILE_FORMAT_SCHEMA",
+            "FILE_FORMAT_NAME",
+        ],
+        _ => return None,
+    };
     if !required.iter().all(|name| {
         completed
             .result_set
@@ -1361,6 +1368,64 @@ mod tests {
                 .statements
                 .iter()
                 .any(|s| s.source == RelationSource::ExternalTables)
+        );
+    }
+
+    #[test]
+    fn partial_relation_results_cannot_prove_composite_keys_or_unique_joins() {
+        let input = input("DB", "PUBLIC");
+        let mut snapshot = base_snapshot(&input);
+        let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+        let mut outcomes = results(&plan);
+        for (statement, outcome) in &mut outcomes {
+            let RelationOutcome::Completed(result) = outcome else {
+                continue;
+            };
+            match statement.source {
+                RelationSource::PrimaryKeys => {
+                    // Missing the final row of a composite key.
+                    result.rows.pop();
+                }
+                RelationSource::TableConstraints => {
+                    // The omitted row makes SYS_CONSTRAINT_1 ambiguous.
+                    result.rows.pop();
+                    result.total_partitions += 1;
+                }
+                RelationSource::Stages => result.total_partitions += 1,
+                RelationSource::ObjectReferences
+                    if statement.view.as_ref().is_some_and(|v| v.name == "V_TOP") =>
+                {
+                    result.result_set.result_set_meta_data.num_rows += 1;
+                }
+                _ => {}
+            }
+        }
+        apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+        assert!(snapshot.primary_keys.is_empty());
+        assert!(!snapshot.relations.iter().any(|edge| matches!(
+            edge,
+            CatalogRelation::ForeignKey { .. } | CatalogRelation::UsesStage { .. }
+        )));
+        assert!(snapshot.relations.iter().any(|edge| matches!(
+            edge, CatalogRelation::ViewDependsOn { view, source, .. }
+                if view.name == "V_TOP" && source.name == "ORDERS"
+        )));
+        for source in [
+            "primary_keys",
+            "table_constraints",
+            "stages",
+            "object_references",
+        ] {
+            assert!(snapshot.gaps.iter().any(|gap| gap.source == source
+                && gap.kind == DiscoveryGapKind::Truncated
+                && (source != "object_references" || gap.detail.contains("DB.PUBLIC.V_TOP"))));
+        }
+        assert!(!snapshot.stages.is_empty());
+        assert!(
+            snapshot
+                .relations
+                .iter()
+                .any(|edge| matches!(edge, CatalogRelation::UsesFileFormat { .. }))
         );
     }
 
