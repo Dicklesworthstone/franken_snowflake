@@ -410,6 +410,29 @@ pub fn apply_relation_results(
     }
     let source_rows = |source| rows.get(&source).map(Vec::as_slice).unwrap_or_default();
 
+    // Row counts alone cannot prove a key or the uniqueness of a constraint
+    // name: silently dropping a malformed row could change either conclusion.
+    for source in [
+        RelationSource::PrimaryKeys,
+        RelationSource::TableConstraints,
+        RelationSource::ReferentialConstraints,
+    ] {
+        if rows.contains_key(&source)
+            && let Some(detail) = key_relation_rows_gap(
+                source,
+                source_rows(source),
+                snapshot.discovery_scope.as_ref(),
+            )
+        {
+            complete.insert(source, false);
+            gaps.push(DiscoveryGap {
+                source: source.as_str().to_owned(),
+                kind: DiscoveryGapKind::Unresolved,
+                detail: detail.to_owned(),
+            });
+        }
+    }
+
     // An omitted row may be another column of any composite key.
     snapshot.primary_keys = if complete.get(&RelationSource::PrimaryKeys) == Some(&true) {
         primary_keys(source_rows(RelationSource::PrimaryKeys))
@@ -427,8 +450,14 @@ pub fn apply_relation_results(
 
     let mut relations = BTreeSet::new();
     // Uniqueness of a constraint name depends on the *whole* table-constraint
-    // inventory. Referential rows, in contrast, are independent positive facts.
-    if complete.get(&RelationSource::TableConstraints) == Some(&true) {
+    // inventory. Truncated referential rows remain independent positive facts,
+    // provided their identities are usable; the join rejects ambiguous targets.
+    if complete.get(&RelationSource::TableConstraints) == Some(&true)
+        && !gaps.iter().any(|gap| {
+            gap.source == RelationSource::ReferentialConstraints.as_str()
+                && gap.kind == DiscoveryGapKind::Unresolved
+        })
+    {
         let (foreign_keys, unresolved) = foreign_keys(
             source_rows(RelationSource::TableConstraints),
             source_rows(RelationSource::ReferentialConstraints),
@@ -526,6 +555,9 @@ fn relation_result_gap(
         kind,
         detail: detail.to_owned(),
     };
+    if let Some(detail) = key_relation_schema_gap(source, completed) {
+        return Some(gap(DiscoveryGapKind::Unresolved, detail));
+    }
     if completed.is_partial()
         || usize::try_from(completed.result_set.total_rows()).ok() != Some(rows.len())
     {
@@ -586,6 +618,194 @@ fn relation_result_gap(
     None
 }
 
+/// Identity columns are required even for empty results. A duplicate column
+/// label must not let rows_from_completed choose which identity to retain.
+fn key_relation_schema_gap(
+    source: RelationSource,
+    completed: &CompletedStatement,
+) -> Option<&'static str> {
+    let required: &[&str] = match source {
+        RelationSource::PrimaryKeys => &[
+            "DATABASE_NAME",
+            "SCHEMA_NAME",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "KEY_SEQUENCE",
+            "CONSTRAINT_NAME",
+        ],
+        RelationSource::TableConstraints => &[
+            "CONSTRAINT_CATALOG",
+            "CONSTRAINT_SCHEMA",
+            "CONSTRAINT_NAME",
+            "TABLE_CATALOG",
+            "TABLE_SCHEMA",
+            "TABLE_NAME",
+            "CONSTRAINT_TYPE",
+        ],
+        RelationSource::ReferentialConstraints => &[
+            "CONSTRAINT_CATALOG",
+            "CONSTRAINT_SCHEMA",
+            "CONSTRAINT_NAME",
+            "UNIQUE_CONSTRAINT_CATALOG",
+            "UNIQUE_CONSTRAINT_SCHEMA",
+            "UNIQUE_CONSTRAINT_NAME",
+        ],
+        _ => return None,
+    };
+    let columns = &completed.result_set.result_set_meta_data.row_type;
+    if !required.iter().all(|name| {
+        columns
+            .iter()
+            .filter(|column| column.name.eq_ignore_ascii_case(name))
+            .count()
+            == 1
+    }) {
+        return Some(
+            "key metadata is missing or duplicates required identity columns; key relationships are not authoritative",
+        );
+    }
+    if completed.rows.iter().any(|row| row.len() != columns.len()) {
+        return Some(
+            "a key metadata row does not match its declared column layout; key relationships are not authoritative",
+        );
+    }
+    None
+}
+
+/// Documented identity/sequence semantics consulted 2026-12-01:
+/// https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys
+/// https://docs.snowflake.com/en/sql-reference/info-schema/table_constraints
+/// https://docs.snowflake.com/en/sql-reference/info-schema/referential_constraints
+/// Nullable descriptive fields are not identities; a primary key's optional
+/// constraint name does not affect its column membership or ordering.
+fn key_relation_rows_gap(
+    source: RelationSource,
+    rows: &[InformationSchemaRow],
+    scope: Option<&crate::model::CatalogDiscoveryScope>,
+) -> Option<&'static str> {
+    let outside_scope = |database: &str, schema: &str, include_schema: bool| {
+        scope.is_some_and(|scope| {
+            scope.database.as_deref().is_some_and(|name| name != database)
+                || (include_schema
+                    && scope.schema.as_deref().is_some_and(|name| name != schema))
+        })
+    };
+    match source {
+        RelationSource::PrimaryKeys => {
+            type KeyIdentity<'a> = (Option<&'a str>, BTreeSet<u32>, BTreeSet<&'a str>);
+            let mut keys: BTreeMap<ObjectRef, KeyIdentity<'_>> = BTreeMap::new();
+            for row in rows {
+                let (Some(object), Some(column), Some(sequence)) = (
+                    object_at(row, "DATABASE_NAME", "SCHEMA_NAME", "TABLE_NAME"),
+                    non_empty(row.get("COLUMN_NAME")),
+                    row.get("KEY_SEQUENCE")
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .filter(|sequence| *sequence > 0),
+                ) else {
+                    return Some(
+                        "a primary-key row is missing an object, column, or positive key sequence; composite keys cannot be proved",
+                    );
+                };
+                if outside_scope(&object.database, &object.schema, true) {
+                    return Some("a primary-key row is outside its declared discovery scope");
+                }
+                let (constraint, sequences, columns) = keys.entry(object).or_default();
+                if let Some(name) = non_empty(row.get("CONSTRAINT_NAME")) {
+                    if constraint.is_some_and(|previous| previous != name) {
+                        return Some("one table has conflicting primary-key constraint names");
+                    }
+                    *constraint = Some(name);
+                }
+                if !sequences.insert(sequence) || !columns.insert(column) {
+                    return Some("a primary key repeats a column or key sequence");
+                }
+            }
+            if keys.values().any(|(_, sequences, _)| {
+                sequences.iter().enumerate().any(|(index, sequence)| {
+                    usize::try_from(*sequence).ok() != Some(index + 1)
+                })
+            }) {
+                return Some(
+                    "primary-key sequences are not contiguous from one; a composite key may be missing columns",
+                );
+            }
+        }
+        RelationSource::TableConstraints => {
+            let mut identities = BTreeSet::new();
+            for row in rows {
+                let (Some(id), Some(table), Some(kind)) = (
+                    constraint_id(
+                        row,
+                        "CONSTRAINT_CATALOG",
+                        "CONSTRAINT_SCHEMA",
+                        "CONSTRAINT_NAME",
+                    ),
+                    object_at(row, "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"),
+                    non_empty(row.get("CONSTRAINT_TYPE")),
+                ) else {
+                    return Some(
+                        "a table-constraint row is missing an identity or type; constraint-name uniqueness cannot be proved",
+                    );
+                };
+                // The query intentionally spans every schema in the database:
+                // a foreign key may reference a key in another schema.
+                if outside_scope(&table.database, &table.schema, false)
+                    || id.0 != table.database
+                    || id.1 != table.schema
+                {
+                    return Some(
+                        "a table-constraint identity is inconsistent or outside its database scope",
+                    );
+                }
+                if !matches!(
+                    kind.to_ascii_uppercase().as_str(),
+                    "PRIMARY KEY" | "FOREIGN KEY" | "UNIQUE" | "UNIQUE KEY" | "CHECK" | "NOT NULL"
+                ) {
+                    return Some(
+                        "a table-constraint row has an unknown type; constraint-name uniqueness cannot be proved",
+                    );
+                }
+                // Names may repeat on different tables (including clones).
+                // Repeating a constraint on the same table is not a new row.
+                if !identities.insert((id, table)) {
+                    return Some(
+                        "the table-constraint inventory repeats a constraint on the same table",
+                    );
+                }
+            }
+        }
+        RelationSource::ReferentialConstraints => {
+            for row in rows {
+                let (Some(id), Some(_referenced)) = (
+                    constraint_id(
+                        row,
+                        "CONSTRAINT_CATALOG",
+                        "CONSTRAINT_SCHEMA",
+                        "CONSTRAINT_NAME",
+                    ),
+                    constraint_id(
+                        row,
+                        "UNIQUE_CONSTRAINT_CATALOG",
+                        "UNIQUE_CONSTRAINT_SCHEMA",
+                        "UNIQUE_CONSTRAINT_NAME",
+                    ),
+                ) else {
+                    return Some(
+                        "a referential-constraint row has a missing or empty constraint identity",
+                    );
+                };
+                if outside_scope(&id.0, &id.1, true) {
+                    return Some(
+                        "a referential-constraint row is outside its declared discovery scope",
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 fn object_at(
     row: &InformationSchemaRow,
     database: &str,
@@ -618,12 +838,15 @@ fn primary_keys(rows: &[InformationSchemaRow]) -> Vec<PrimaryKey> {
             object_at(row, "DATABASE_NAME", "SCHEMA_NAME", "TABLE_NAME"),
             non_empty(row.get("COLUMN_NAME")),
         ) else {
-            continue;
+            return Vec::new();
         };
-        let sequence = row
+        let Some(sequence) = row
             .get("KEY_SEQUENCE")
             .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or(u32::MAX);
+            .filter(|sequence| *sequence > 0)
+        else {
+            return Vec::new();
+        };
         let entry = keys.entry(object).or_default();
         if entry.constraint.is_none() {
             entry.constraint = non_empty(row.get("CONSTRAINT_NAME")).map(str::to_owned);
@@ -704,14 +927,15 @@ fn foreign_keys(
             "FOREIGN KEY" => {
                 foreign.entry(id).or_default().insert(table);
             }
-            "PRIMARY KEY" | "UNIQUE" => {
+            "PRIMARY KEY" | "UNIQUE" | "UNIQUE KEY" => {
                 unique.entry(id).or_default().insert(table);
             }
             _ => {}
         }
     }
-    let mut resolved = Vec::new();
-    let mut unresolved = Vec::new();
+    // Repeated names can belong to different constraints, including on
+    // cloned tables. Resolve only when all rows agree on one referenced key.
+    let mut targets: BTreeMap<ConstraintId, BTreeSet<ConstraintId>> = BTreeMap::new();
     for row in referential {
         let (Some(id), Some(referenced)) = (
             constraint_id(
@@ -729,11 +953,20 @@ fn foreign_keys(
         ) else {
             continue;
         };
+        targets.entry(id).or_default().insert(referenced);
+    }
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
+    for (id, references) in targets {
+        let Some(referenced) = references.iter().next().filter(|_| references.len() == 1) else {
+            unresolved.push(format!("{}.{}.{}", id.0, id.1, id.2));
+            continue;
+        };
         let single = |tables: Option<&BTreeSet<ObjectRef>>| match tables {
             Some(tables) if tables.len() == 1 => tables.iter().next().cloned(),
             _ => None,
         };
-        match (single(foreign.get(&id)), single(unique.get(&referenced))) {
+        match (single(foreign.get(&id)), single(unique.get(referenced))) {
             (Some(from), Some(to)) => resolved.push(CatalogRelation::ForeignKey {
                 from,
                 to,
@@ -1427,6 +1660,429 @@ mod tests {
                 .iter()
                 .any(|edge| matches!(edge, CatalogRelation::UsesFileFormat { .. }))
         );
+    }
+
+    fn relation_result_mut(
+        outcomes: &mut [(RelationStatement, RelationOutcome)],
+        source: RelationSource,
+    ) -> &mut CompletedStatement {
+        let (_, outcome) = outcomes
+            .iter_mut()
+            .find(|(statement, _)| statement.source == source)
+            .expect("scripted relation source");
+        let RelationOutcome::Completed(result) = outcome else {
+            panic!("scripted source completed");
+        };
+        result
+    }
+
+    fn synchronize_relation_rows(result: &mut CompletedStatement) {
+        result.result_set.result_set_meta_data.num_rows = result.rows.len() as i64;
+        result.result_set.result_set_meta_data.partition_info[0].row_count =
+            result.rows.len() as i64;
+        result.result_set.data = result.rows.clone();
+    }
+
+    fn has_foreign_key(snapshot: &CatalogSnapshot) -> bool {
+        snapshot
+            .relations
+            .iter()
+            .any(|edge| matches!(edge, CatalogRelation::ForeignKey { .. }))
+    }
+
+    fn has_key_identity_gap(snapshot: &CatalogSnapshot, source: RelationSource) -> bool {
+        snapshot.gaps.iter().any(|gap| {
+            gap.source == source.as_str() && gap.kind == DiscoveryGapKind::Unresolved
+        })
+    }
+
+    #[test]
+    fn key_sources_refuse_missing_duplicate_or_misaligned_identity_columns() {
+        let input = input("DB", "PUBLIC");
+        for source in [
+            RelationSource::PrimaryKeys,
+            RelationSource::TableConstraints,
+            RelationSource::ReferentialConstraints,
+        ] {
+            for defect in ["missing header", "duplicate header", "short row", "extra cell"] {
+                let mut snapshot = base_snapshot(&input);
+                let plan =
+                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let mut outcomes = results(&plan);
+                let result = relation_result_mut(&mut outcomes, source);
+                let identity_index = usize::from(source == RelationSource::PrimaryKeys);
+                match defect {
+                    "missing header" => {
+                        result.result_set.result_set_meta_data.row_type[identity_index].name =
+                            "UNRECOGNIZED_IDENTITY".to_owned();
+                    }
+                    "duplicate header" => {
+                        let mut duplicate =
+                            result.result_set.result_set_meta_data.row_type[identity_index]
+                                .clone();
+                        duplicate.name = duplicate.name.to_ascii_lowercase();
+                        result.result_set.result_set_meta_data.row_type.push(duplicate);
+                        for row in &mut result.rows {
+                            row.push(row[identity_index].clone());
+                        }
+                    }
+                    "short row" => {
+                        result.rows[0].pop();
+                    }
+                    "extra cell" => result.rows[0].push(None),
+                    _ => unreachable!(),
+                }
+                apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+                assert!(
+                    has_key_identity_gap(&snapshot, source),
+                    "{source:?}: {defect}"
+                );
+                if source == RelationSource::PrimaryKeys {
+                    assert!(snapshot.primary_keys.is_empty(), "{defect}");
+                    assert!(has_foreign_key(&snapshot), "{defect}");
+                } else {
+                    assert!(!has_foreign_key(&snapshot), "{source:?}: {defect}");
+                    assert_eq!(snapshot.primary_keys.len(), 2);
+                }
+                assert_eq!(snapshot.stages.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_key_sources_still_require_identity_metadata() {
+        let input = input("DB", "PUBLIC");
+        for source in [
+            RelationSource::PrimaryKeys,
+            RelationSource::TableConstraints,
+            RelationSource::ReferentialConstraints,
+        ] {
+            for headers in ["valid", "missing", "duplicate"] {
+                let mut snapshot = base_snapshot(&input);
+                let plan =
+                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let mut outcomes = results(&plan);
+                let result = relation_result_mut(&mut outcomes, source);
+                result.rows.clear();
+                synchronize_relation_rows(result);
+                match headers {
+                    "missing" => result.result_set.result_set_meta_data.row_type.clear(),
+                    "duplicate" => {
+                        let identity_index = usize::from(source == RelationSource::PrimaryKeys);
+                        let duplicate =
+                            result.result_set.result_set_meta_data.row_type[identity_index]
+                                .clone();
+                        result.result_set.result_set_meta_data.row_type.push(duplicate);
+                    }
+                    _ => {}
+                }
+                apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+                assert_eq!(
+                    has_key_identity_gap(&snapshot, source),
+                    headers != "valid",
+                    "{source:?}: {headers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_primary_key_components_are_not_published_and_recovery_is_clean() {
+        let input = input("DB", "PUBLIC");
+        for defect in [
+            "missing database",
+            "empty schema",
+            "missing table",
+            "missing column",
+            "missing sequence",
+            "zero sequence",
+            "negative sequence",
+            "fractional sequence",
+            "overflow sequence",
+            "gapped sequence",
+            "duplicate sequence",
+            "duplicate column",
+            "conflicting name",
+            "outside scope",
+            "omitted leading component",
+        ] {
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let mut outcomes = results(&plan);
+            let result = relation_result_mut(&mut outcomes, RelationSource::PrimaryKeys);
+            // The second and third rows are one composite key, deliberately
+            // delivered in reverse sequence order.
+            let row = &mut result.rows[1];
+            match defect {
+                "missing database" => row[1] = None,
+                "empty schema" => row[2] = Some(String::new()),
+                "missing table" => row[3] = None,
+                "missing column" => row[4] = None,
+                "missing sequence" => row[5] = None,
+                "zero sequence" => row[5] = Some("0".to_owned()),
+                "negative sequence" => row[5] = Some("-1".to_owned()),
+                "fractional sequence" => row[5] = Some("1.5".to_owned()),
+                "overflow sequence" => row[5] = Some("4294967296".to_owned()),
+                "gapped sequence" => row[5] = Some("3".to_owned()),
+                "duplicate sequence" => row[5] = Some("1".to_owned()),
+                "duplicate column" => row[4] = Some("CUSTOMER_ID".to_owned()),
+                "conflicting name" => row[7] = Some("A_DIFFERENT_KEY".to_owned()),
+                "outside scope" => row[2] = Some("public".to_owned()),
+                "omitted leading component" => {
+                    result.rows.pop();
+                    // Even a response that claims all rows arrived cannot
+                    // prove a composite key with no first component.
+                    synchronize_relation_rows(result);
+                }
+                _ => unreachable!(),
+            }
+            apply_relation_results(&mut snapshot, plan.gaps.clone(), outcomes);
+            assert!(snapshot.primary_keys.is_empty(), "{defect}");
+            assert!(
+                has_key_identity_gap(&snapshot, RelationSource::PrimaryKeys),
+                "{defect}"
+            );
+            assert!(has_foreign_key(&snapshot), "{defect}");
+            assert_eq!(snapshot.stages.len(), 2);
+
+            apply_relation_results(&mut snapshot, plan.gaps.clone(), results(&plan));
+            let key = snapshot
+                .primary_keys
+                .iter()
+                .find(|key| key.object.name == "CUSTOMERS")
+                .expect("a corrected source restores the complete key");
+            assert_eq!(key.columns, ["CUSTOMER_ID", "EMAIL"]);
+            assert!(!has_key_identity_gap(&snapshot, RelationSource::PrimaryKeys));
+        }
+    }
+
+    #[test]
+    fn malformed_table_constraint_rows_cannot_hide_name_ambiguity() {
+        let input = input("DB", "PUBLIC");
+        // The final row is the other table with SYS_CONSTRAINT_1. Dropping it
+        // would turn an ambiguous name into a guessed ORDERS -> ORDERS edge.
+        for column in 0..7 {
+            for missing in [None, Some(String::new())] {
+                let mut snapshot = base_snapshot(&input);
+                let plan =
+                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let mut outcomes = results(&plan);
+                relation_result_mut(&mut outcomes, RelationSource::TableConstraints).rows[4]
+                    [column] = missing;
+                apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+                assert!(!has_foreign_key(&snapshot), "malformed column {column}");
+                assert!(has_key_identity_gap(
+                    &snapshot,
+                    RelationSource::TableConstraints
+                ));
+                assert_eq!(snapshot.primary_keys.len(), 2);
+                assert_eq!(snapshot.stages.len(), 2);
+            }
+        }
+        for defect in ["unknown type", "outside database", "inconsistent schema", "duplicate row"] {
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let mut outcomes = results(&plan);
+            let result = relation_result_mut(&mut outcomes, RelationSource::TableConstraints);
+            match defect {
+                "unknown type" => result.rows[4][6] = Some("UNRECOGNIZED".to_owned()),
+                "outside database" => {
+                    result.rows[4][0] = Some("OTHER_DB".to_owned());
+                    result.rows[4][3] = Some("OTHER_DB".to_owned());
+                }
+                "inconsistent schema" => result.rows[4][1] = Some("PRIVATE".to_owned()),
+                "duplicate row" => result.rows[4] = result.rows[3].clone(),
+                _ => unreachable!(),
+            }
+            apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+            assert!(!has_foreign_key(&snapshot), "{defect}");
+            assert!(has_key_identity_gap(
+                &snapshot,
+                RelationSource::TableConstraints
+            ));
+        }
+    }
+
+    #[test]
+    fn referential_identity_conflicts_and_missing_targets_are_named_gaps() {
+        let input = input("DB", "PUBLIC");
+        for column in 0..6 {
+            for missing in [None, Some(String::new())] {
+                let mut snapshot = base_snapshot(&input);
+                let plan =
+                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let mut outcomes = results(&plan);
+                relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints).rows[0]
+                    [column] = missing;
+                apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+                assert!(!has_foreign_key(&snapshot), "malformed column {column}");
+                assert!(has_key_identity_gap(
+                    &snapshot,
+                    RelationSource::ReferentialConstraints
+                ));
+                assert_eq!(snapshot.primary_keys.len(), 2);
+            }
+        }
+        for defect in ["conflicting target", "outside schema", "outside database"] {
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let mut outcomes = results(&plan);
+            let result = relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
+            match defect {
+                "conflicting target" => {
+                    let mut conflict = result.rows[0].clone();
+                    conflict[5] = Some("PK_ORDERS".to_owned());
+                    result.rows.push(conflict);
+                    synchronize_relation_rows(result);
+                }
+                "outside schema" => result.rows[0][1] = Some("PRIVATE".to_owned()),
+                "outside database" => result.rows[0][0] = Some("OTHER_DB".to_owned()),
+                _ => unreachable!(),
+            }
+            apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+            assert!(!has_foreign_key(&snapshot), "{defect}");
+            if defect == "conflicting target" {
+                assert!(snapshot.gaps.iter().any(|gap| {
+                    gap.source == "foreign_keys" && gap.kind == DiscoveryGapKind::Unresolved
+                }));
+                assert!(!has_key_identity_gap(
+                    &snapshot,
+                    RelationSource::ReferentialConstraints
+                ));
+            } else {
+                assert!(has_key_identity_gap(
+                    &snapshot,
+                    RelationSource::ReferentialConstraints
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_referential_names_do_not_suppress_unrelated_foreign_keys() {
+        let input = input("DB", "PUBLIC");
+        let mut snapshot = base_snapshot(&input);
+        let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+        let mut outcomes = results(&plan);
+        let references =
+            relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
+        let mut conflict = references.rows[1].clone();
+        conflict[5] = Some("PK_CUSTOMERS".to_owned());
+        references.rows.push(conflict);
+        synchronize_relation_rows(references);
+        apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+
+        assert!(snapshot.relations.iter().any(|edge| matches!(
+            edge,
+            CatalogRelation::ForeignKey { constraint, .. }
+                if constraint == "FK_ORDERS_CUSTOMER"
+        )));
+        assert!(!snapshot.relations.iter().any(|edge| matches!(
+            edge,
+            CatalogRelation::ForeignKey { constraint, .. }
+                if constraint == "SYS_CONSTRAINT_1"
+        )));
+        assert!(!has_key_identity_gap(
+            &snapshot,
+            RelationSource::ReferentialConstraints
+        ));
+        assert!(snapshot.gaps.iter().any(|gap| {
+            gap.source == "foreign_keys" && gap.kind == DiscoveryGapKind::Unresolved
+        }));
+    }
+
+    #[test]
+    fn truncated_referential_rows_preserve_only_structurally_valid_facts() {
+        let input = input("DB", "PUBLIC");
+        for valid_identity in [false, true] {
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let mut outcomes = results(&plan);
+            let result = relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
+            result.total_partitions += 1;
+            if !valid_identity {
+                result.rows[0][5] = None;
+            }
+            apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+            assert_eq!(has_foreign_key(&snapshot), valid_identity);
+            assert!(snapshot.gaps.iter().any(|gap| {
+                gap.source == RelationSource::ReferentialConstraints.as_str()
+                    && gap.kind == DiscoveryGapKind::Truncated
+            }));
+            assert_eq!(
+                has_key_identity_gap(&snapshot, RelationSource::ReferentialConstraints),
+                !valid_identity
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_key_names_and_exact_cross_schema_constraint_identities_are_preserved() {
+        let input = input("DB", "PUBLIC");
+        let mut snapshot = base_snapshot(&input);
+        let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+        let mut outcomes = results(&plan);
+        let keys = relation_result_mut(&mut outcomes, RelationSource::PrimaryKeys);
+        keys.rows[0][7] = None;
+        keys.rows[1][7] = None;
+        // Distinct quoted column names belong to the same key, including when
+        // only one row supplies the optional descriptive constraint name.
+        keys.rows[1][4] = Some("customer_id".to_owned());
+
+        let tables = relation_result_mut(&mut outcomes, RelationSource::TableConstraints);
+        tables.rows[1][1] = Some("ARCHIVE".to_owned());
+        tables.rows[1][4] = Some("ARCHIVE".to_owned());
+        tables.rows[1][6] = Some("UNIQUE KEY".to_owned());
+        let mut sibling = tables.rows[1].clone();
+        sibling[1] = Some("archive".to_owned());
+        sibling[4] = Some("archive".to_owned());
+        sibling[5] = Some("customers".to_owned());
+        tables.rows.push(sibling);
+        let mut descriptive = tables.rows[0].clone();
+        descriptive[2] = Some("CHECK_ORDERS".to_owned());
+        descriptive[6] = Some("CHECK".to_owned());
+        tables.rows.push(descriptive);
+        synchronize_relation_rows(tables);
+
+        let references =
+            relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
+        references.rows[0][4] = Some("ARCHIVE".to_owned());
+        // Identical reference rows can occur for cloned names. The complete
+        // table inventory still decides whether the constraint is unambiguous.
+        references.rows.push(references.rows[0].clone());
+        synchronize_relation_rows(references);
+        apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+
+        let customer_key = snapshot
+            .primary_keys
+            .iter()
+            .find(|key| key.object.name == "CUSTOMERS")
+            .expect("the complete composite key");
+        assert_eq!(customer_key.columns, ["CUSTOMER_ID", "customer_id"]);
+        assert_eq!(customer_key.constraint.as_deref(), Some("PK_CUSTOMERS"));
+        let order_key = snapshot
+            .primary_keys
+            .iter()
+            .find(|key| key.object.name == "ORDERS")
+            .expect("a primary key without a descriptive name");
+        assert_eq!(order_key.constraint, None);
+        assert!(snapshot.relations.iter().any(|edge| matches!(
+            edge,
+            CatalogRelation::ForeignKey { from, to, constraint }
+                if from == &ObjectRef::new("DB", "PUBLIC", "ORDERS")
+                    && to == &ObjectRef::new("DB", "ARCHIVE", "CUSTOMERS")
+                    && constraint == "FK_ORDERS_CUSTOMER"
+        )));
+        for source in [
+            RelationSource::PrimaryKeys,
+            RelationSource::TableConstraints,
+            RelationSource::ReferentialConstraints,
+        ] {
+            assert!(!has_key_identity_gap(&snapshot, source), "{source:?}");
+        }
+        assert!(snapshot.gaps.iter().any(|gap| {
+            gap.source == "foreign_keys" && gap.kind == DiscoveryGapKind::Unresolved
+        }));
     }
 
     #[test]
