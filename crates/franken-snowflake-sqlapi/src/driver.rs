@@ -971,7 +971,11 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
     let mut interrupted = None;
     let mut recovery_deadline: Option<asupersync::Time> = None;
     let submit_response = loop {
-        let route = if learn_handle {
+        // A non-replayable POST must keep its first response even when a
+        // local bound expires. Ask for its handle up front so a long-running
+        // statement normally spends its execution time in interruptible GETs.
+        let prefer_handle = !recoverable_read && bounds.first_deadline().is_some();
+        let route = if learn_handle || prefer_handle {
             submit_route(&SubmitQueryParams {
                 asynchronous: true,
                 ..params.clone()
@@ -1098,6 +1102,10 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
             }
         }
     };
+    // A terminal answer can be ready on the same wake as the user's cancel.
+    // Inspect the accepted handle/status for cleanup and receipts, but never
+    // publish rows after cancellation (including a masked write submission).
+    let interrupted = interrupted.or_else(|| bounds.interruption(cx));
     *reauth_left = 1;
     match machine.on_submit(
         response_class(submit_response.status),
@@ -1402,7 +1410,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 // boundary. Keep that boundary result until its identity is
                 // validated below: a terminal body for another handle does not
                 // prove that our original statement ended.
-                let response_bound = bounds.passed();
+                let response_bound = bounds.interruption(cx);
                 if response.status == StatusClass::Unauthorized {
                     if let Some(reason) = response_bound {
                         return cancel_locally(cx, client, &auth, &handle, reason).await;
@@ -1993,6 +2001,16 @@ impl ExecutionBounds {
         }
     }
 
+    /// An answer and a cancellation may be ready on the same wake. Preserve
+    /// the caller's reason when both it and a plan bound are observable.
+    fn interruption(&mut self, cx: &Cx) -> Option<CancelReason> {
+        if cx.is_cancel_requested() {
+            Some(local_cancel_reason(cx))
+        } else {
+            self.passed()
+        }
+    }
+
     /// The wait before the next poll, cut short to end at the nearer bound.
     fn cap(&self, delay: Duration) -> Duration {
         let now = asupersync::time::wall_now();
@@ -2185,6 +2203,8 @@ mod tests {
         /// When set, the caller's cancel lands while a synchronous submit is
         /// unanswered; the answer comes one poll later, if anyone still waits.
         cancel_mid_sync_submit: Cell<bool>,
+        /// Request a user cancel as the poll returns its scripted answer.
+        cancel_with_poll_response: Cell<bool>,
         /// Whether a synchronous submit's answer was waited for.
         sync_submit_answered: Cell<bool>,
     }
@@ -2210,6 +2230,7 @@ mod tests {
                 yield_submit_once: Cell::new(false),
                 submit_queries: RefCell::new(Vec::new()),
                 cancel_mid_sync_submit: Cell::new(false),
+                cancel_with_poll_response: Cell::new(false),
                 sync_submit_answered: Cell::new(false),
             }
         }
@@ -2287,9 +2308,12 @@ mod tests {
 
         async fn poll_statement(
             &self,
-            _cx: &Cx,
+            cx: &Cx,
             request: PollHttpRequest,
         ) -> TransportOutcome<PollHttpResponse> {
+            if self.cancel_with_poll_response.get() {
+                cx.cancel_with(CancelKind::User, Some("cancelled during poll"));
+            }
             self.auth_seen
                 .borrow_mut()
                 .push(request.auth.redacted_fingerprint().to_owned());
@@ -4886,8 +4910,16 @@ mod tests {
             let (mut lab, slot) = start_bounded_statement(
                 &transport,
                 sql,
-                params,
+                params.clone(),
                 execution_bound_plan(CancelKind::Deadline),
+            );
+            assert_eq!(
+                transport.submits.lock().expect("submit log")[0].route,
+                submit_route(&SubmitQueryParams {
+                    asynchronous: true,
+                    ..params
+                }),
+                "ask for the original handle immediately, keeping the replay contract intact"
             );
             lab.advance_time(2_000_000_000);
             lab.run_until_idle();
@@ -6213,6 +6245,79 @@ mod tests {
             let cancels = transport.cancels_after_local.borrow();
             assert_eq!(cancels.len(), 1, "{sql}");
             assert_eq!(cancels[0].0, fixture_handle(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn cancel_arriving_with_poll_response_cancels_only_a_still_running_handle() {
+        for (status, body) in [
+            (StatusClass::Completed, RESP_200_SINGLE),
+            (StatusClass::Running, RESP_202),
+        ] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport.cancel_with_poll_response.set(true);
+                transport.polls.borrow_mut().push(Scripted::Ok(
+                    status,
+                    response_for_handle(body, &fixture_handle()),
+                ));
+                let (outcome, _) = run_statement_with_stats(
+                    &Cx::for_testing(),
+                    &transport,
+                    fake_auth(),
+                    SubmitStatementRequest::new("select 1"),
+                    idempotent_params(),
+                    fast_poll_plan(3),
+                )
+                .await;
+                assert!(
+                    matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::User)
+                );
+                assert_eq!(
+                    transport.cancels_after_local.borrow().len(),
+                    usize::from(status == StatusClass::Running)
+                );
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.partition_events.borrow().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_non_replayable_submit_does_not_deliver_a_late_result() {
+        for body in [RESP_200_SINGLE, RESP_200_MULTI] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Completed, body.to_vec()));
+                transport.cancel_mid_sync_submit.set(true);
+                let mut observer = CollectingObserver::default();
+                let (outcome, _) = run_statement_hooked(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut fake_auth(),
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    PollPlan::default(),
+                    StatementHooks {
+                        sink: None,
+                        observer: Some(&mut observer),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::User)
+                );
+                assert!(transport.sync_submit_answered.get());
+                assert_eq!(transport.submit_queries.borrow().len(), 1);
+                assert!(transport.cancels_after_local.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.partition_events.borrow().is_empty());
+                assert!(matches!(
+                    observer.0.as_slice(),
+                    [DriverEvent::Submitted { running: false, .. }]
+                ));
+            });
         }
     }
 

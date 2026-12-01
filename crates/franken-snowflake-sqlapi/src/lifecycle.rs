@@ -111,8 +111,9 @@ pub struct PollPlan {
     /// server's own statement timeout. Read submissions carrying the retry
     /// contract and all poll exchanges are interrupted at this bound, followed
     /// by bounded handle recovery/cancellation. A write or non-idempotent
-    /// submission first waits for its transport response to avoid replaying an
-    /// uncertain operation. Partition downloads after completion are excluded.
+    /// submission asks for an asynchronous handle up front and waits for its
+    /// original response to avoid replaying an uncertain operation. Partition
+    /// downloads after completion are excluded.
     pub execution_timeout: Option<Duration>,
     /// Advisory credit cap: past its time bound the driver cancels with
     /// `CancelKind::CostBudget`, remote cancel included.
