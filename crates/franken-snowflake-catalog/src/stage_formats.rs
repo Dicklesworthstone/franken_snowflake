@@ -69,7 +69,10 @@ pub fn plan_stage_format_discovery(
                 && !stage.schema.is_empty()
                 && !stage.name.is_empty()
                 && input.database.as_deref() == Some(stage.database.as_str())
-                && input.schema.as_deref().is_none_or(|schema| schema == stage.schema)
+                && input
+                    .schema
+                    .as_deref()
+                    .is_none_or(|schema| schema == stage.schema)
         })
         .cloned()
         .collect();
@@ -139,8 +142,7 @@ pub fn apply_stage_format_results(
             !matches!(relation, CatalogRelation::StageUsesFileFormat { stage: owner, .. } if owner == &stage)
         });
         checked.remove(&stage);
-        if !seen.insert(stage.clone())
-            || !snapshot.stages.iter().any(|entry| entry.stage == stage)
+        if !seen.insert(stage.clone()) || !snapshot.stages.iter().any(|entry| entry.stage == stage)
         {
             snapshot.gaps.push(gap(
                 &stage,
@@ -159,10 +161,9 @@ pub fn apply_stage_format_results(
             Ok(format) => {
                 checked.insert(stage.clone());
                 if let Some(file_format) = format {
-                    snapshot.relations.push(CatalogRelation::StageUsesFileFormat {
-                        stage,
-                        file_format,
-                    });
+                    snapshot
+                        .relations
+                        .push(CatalogRelation::StageUsesFileFormat { stage, file_format });
                 }
             }
             Err(error) => snapshot.gaps.push(error),
@@ -188,17 +189,27 @@ fn stage_format_reference(
         ));
     }
     let columns = &completed.result_set.result_set_meta_data.row_type;
-    if !["PARENT_PROPERTY", "PROPERTY", "PROPERTY_VALUE"].iter().all(|required| {
-        columns.iter().filter(|column| column.name.eq_ignore_ascii_case(required)).count() == 1
-    }) || completed.rows.iter().any(|row| row.len() != columns.len())
+    if !["PARENT_PROPERTY", "PROPERTY", "PROPERTY_VALUE"]
+        .iter()
+        .all(|required| {
+            columns
+                .iter()
+                .filter(|column| column.name.eq_ignore_ascii_case(required))
+                .count()
+                == 1
+        })
+        || completed.rows.iter().any(|row| row.len() != columns.len())
     {
-        return Err(unresolved("descriptor columns are missing, duplicated or inconsistent"));
+        return Err(unresolved(
+            "descriptor columns are missing, duplicated or inconsistent",
+        ));
     }
     let rows = rows_from_completed(completed);
     let mut named = None;
     let mut inline_type = None;
     for row in &rows {
-        let (Some(parent), Some(property)) = (row.get("PARENT_PROPERTY"), row.get("PROPERTY")) else {
+        let (Some(parent), Some(property)) = (row.get("PARENT_PROPERTY"), row.get("PROPERTY"))
+        else {
             return Err(unresolved("a descriptor property has no identity"));
         };
         if parent.is_empty() || property.is_empty() {
@@ -212,14 +223,20 @@ fn stage_format_reference(
                 return Err(unresolved("the named file format has no usable value"));
             };
             if named.replace(value).is_some() {
-                return Err(unresolved("more than one named file-format property was returned"));
+                return Err(unresolved(
+                    "more than one named file-format property was returned",
+                ));
             }
         } else if property.eq_ignore_ascii_case("TYPE") {
             let Some(value) = row.get("PROPERTY_VALUE").filter(|value| !value.is_empty()) else {
-                return Err(unresolved("the inline file-format type has no usable value"));
+                return Err(unresolved(
+                    "the inline file-format type has no usable value",
+                ));
             };
             if inline_type.replace(value).is_some() {
-                return Err(unresolved("more than one inline file-format type was returned"));
+                return Err(unresolved(
+                    "more than one inline file-format type was returned",
+                ));
             }
         }
     }
@@ -242,7 +259,9 @@ fn stage_format_reference(
     }) {
         return Ok(None);
     }
-    Err(unresolved("the description contains neither a named format nor a recognized inline format"))
+    Err(unresolved(
+        "the description contains neither a named format nor a recognized inline format",
+    ))
 }
 
 #[cfg(test)]
@@ -250,7 +269,9 @@ fn stage_format_reference(
 mod tests {
     use super::*;
     use crate::model::{DataSourceClass, Provenance, ProvenanceSource, StageEntry};
-    use franken_snowflake_sqlapi::lifecycle::{PollPlan, Progress, ResponseClass, StatementMachine};
+    use franken_snowflake_sqlapi::lifecycle::{
+        PollPlan, Progress, ResponseClass, StatementMachine,
+    };
 
     fn input() -> CatalogDiscoveryInput {
         CatalogDiscoveryInput {
@@ -294,9 +315,10 @@ mod tests {
     }
 
     fn description(rows: &[(&str, &str, &str)]) -> CompletedStatement {
-        let rows: Vec<_> = rows.iter().map(|(parent, property, value)| {
-            serde_json::json!([parent, property, value])
-        }).collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(parent, property, value)| serde_json::json!([parent, property, value]))
+            .collect();
         let body = serde_json::json!({
             "resultSetMetaData": {
                 "numRows": rows.len(),
@@ -312,7 +334,10 @@ mod tests {
         });
         let mut machine = StatementMachine::new(PollPlan::default());
         let Progress::Complete(completed) = machine
-            .on_submit(ResponseClass::Completed, &serde_json::to_vec(&body).expect("body"))
+            .on_submit(
+                ResponseClass::Completed,
+                &serde_json::to_vec(&body).expect("body"),
+            )
             .expect("descriptor result")
         else {
             panic!("description must complete");
@@ -348,34 +373,51 @@ mod tests {
         let mut snapshot = snapshot();
         let plan = plan_stage_format_discovery(&input(), &snapshot, 25);
         let named = description(&[
-            ("STAGE_FILE_FORMAT", "FORMAT_NAME", r#"\"Other.DB\".\"Case\".\"Format.Name\""#),
-            ("STAGE_CREDENTIALS", "AWS_SECRET_KEY", "never-retain-this-value"),
+            (
+                "STAGE_FILE_FORMAT",
+                "FORMAT_NAME",
+                r#"\"Other.DB\".\"Case\".\"Format.Name\""#,
+            ),
+            (
+                "STAGE_CREDENTIALS",
+                "AWS_SECRET_KEY",
+                "never-retain-this-value",
+            ),
         ]);
         let inline = description(&[("STAGE_FILE_FORMAT", "TYPE", "CSV")]);
-        let results = plan.statements.into_iter().zip([named, inline])
+        let results = plan
+            .statements
+            .into_iter()
+            .zip([named, inline])
             .map(|(statement, completed)| (statement, RelationOutcome::Completed(completed)))
             .collect();
         apply_stage_format_results(&mut snapshot, plan.gaps, results);
         assert_eq!(snapshot.stage_formats_checked.len(), 2);
-        assert_eq!(snapshot.relations, vec![CatalogRelation::StageUsesFileFormat {
-            stage: ObjectRef::new("DB", "PUBLIC", "A"),
-            file_format: ObjectRef::new("Other.DB", "Case", "Format.Name"),
-        }]);
+        assert_eq!(
+            snapshot.relations,
+            vec![CatalogRelation::StageUsesFileFormat {
+                stage: ObjectRef::new("DB", "PUBLIC", "A"),
+                file_format: ObjectRef::new("Other.DB", "Case", "Format.Name"),
+            }]
+        );
         assert!(snapshot.gaps.is_empty());
-        assert!(!serde_json::to_string(&snapshot).expect("snapshot").contains("never-retain"));
+        assert!(
+            !serde_json::to_string(&snapshot)
+                .expect("snapshot")
+                .contains("never-retain")
+        );
         let legacy: CatalogSnapshot = serde_json::from_value(serde_json::json!({
             "schema_version": snapshot.schema_version,
             "provenance": snapshot.provenance,
-        })).expect("legacy snapshot");
+        }))
+        .expect("legacy snapshot");
         assert!(legacy.stage_formats_checked.is_empty());
     }
 
     #[test]
     fn a_valid_quoted_format_name_preserves_literal_backslashes_before_quotes() {
         let stage = ObjectRef::new("DB", "PUBLIC", "A");
-        let completed = description(&[
-            ("STAGE_FILE_FORMAT", "FORMAT_NAME", r#""slash\""quote""#),
-        ]);
+        let completed = description(&[("STAGE_FILE_FORMAT", "FORMAT_NAME", r#""slash\""quote""#)]);
         assert_eq!(
             stage_format_reference(&stage, &completed).expect("quoted identifier"),
             Some(ObjectRef::new("DB", "PUBLIC", "slash\\\"quote")),
@@ -418,12 +460,21 @@ mod tests {
     #[test]
     fn duplicate_descriptor_targets_invalidate_an_earlier_positive_result() {
         let mut snapshot = snapshot();
-        let statement = plan_stage_format_discovery(&input(), &snapshot, 1).statements.remove(0);
+        let statement = plan_stage_format_discovery(&input(), &snapshot, 1)
+            .statements
+            .remove(0);
         let completed = description(&[("STAGE_FILE_FORMAT", "FORMAT_NAME", "FMT")]);
-        apply_stage_format_results(&mut snapshot, Vec::new(), vec![
-            (statement.clone(), RelationOutcome::Completed(completed.clone())),
-            (statement, RelationOutcome::Completed(completed)),
-        ]);
+        apply_stage_format_results(
+            &mut snapshot,
+            Vec::new(),
+            vec![
+                (
+                    statement.clone(),
+                    RelationOutcome::Completed(completed.clone()),
+                ),
+                (statement, RelationOutcome::Completed(completed)),
+            ],
+        );
         assert!(snapshot.relations.is_empty());
         assert!(snapshot.stage_formats_checked.is_empty());
         assert_eq!(snapshot.gaps[0].kind, DiscoveryGapKind::Unresolved);

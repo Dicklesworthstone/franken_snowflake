@@ -967,13 +967,7 @@ pub fn run_write_outcome(
             Err("the confirmed request ID does not match the submission; dry-run again".to_owned())
         };
         if let Err(reason) = verified {
-            return crate::confirmation_refusal(
-                format,
-                request_id,
-                profile,
-                write.sql,
-                &reason,
-            );
+            return crate::confirmation_refusal(format, request_id, profile, write.sql, &reason);
         }
     }
     // The ladder's audit intent is not evidence that the store accepted a
@@ -6116,7 +6110,8 @@ mod tests {
     }
 
     #[test]
-    fn bound_query_receipts_distinguish_requests_and_preserve_failed_identity() -> Result<(), String> {
+    fn bound_query_receipts_distinguish_requests_and_preserve_failed_identity() -> Result<(), String>
+    {
         let mut responses: Vec<_> = (0..4)
             .map(|index| {
                 Ok(completed(
@@ -6178,8 +6173,8 @@ mod tests {
                 .query_plan(&receipt.plan_id)
                 .map_err(|error| error.to_string())?
                 .ok_or("stored plan missing")?;
-            let shapes: serde_json::Value =
-                serde_json::from_str(&plan.bindings_shape_json).map_err(|error| error.to_string())?;
+            let shapes: serde_json::Value = serde_json::from_str(&plan.bindings_shape_json)
+                .map_err(|error| error.to_string())?;
             assert_eq!(
                 shapes,
                 serde_json::json!({"1": {"type": "TEXT", "value_redacted": true}})
@@ -6194,7 +6189,10 @@ mod tests {
             identities[0], identities[1],
             "invocation tags and request IDs are not query identity"
         );
-        assert_ne!(identities[0], identities[2], "bindings change query identity");
+        assert_ne!(
+            identities[0], identities[2],
+            "bindings change query identity"
+        );
         assert_ne!(identities[0], identities[3], "roles change query identity");
         assert_eq!(
             identities[0], identities[4],
@@ -6853,8 +6851,16 @@ mod tests {
         use franken_snowflake_catalog::model::{CatalogRelation, ObjectRef};
 
         let description = stage_description(&[
-            ("STAGE_FILE_FORMAT", "FORMAT_NAME", r#""ANALYTICS"."PUBLIC"."Quoted""Format""#),
-            ("STAGE_CREDENTIALS", "AWS_SECRET_KEY", "discard-this-fixture-credential"),
+            (
+                "STAGE_FILE_FORMAT",
+                "FORMAT_NAME",
+                r#""ANALYTICS"."PUBLIC"."Quoted""Format""#,
+            ),
+            (
+                "STAGE_CREDENTIALS",
+                "AWS_SECRET_KEY",
+                "discard-this-fixture-credential",
+            ),
         ]);
         let script = install(
             "stage_named",
@@ -6879,7 +6885,10 @@ mod tests {
         assert_eq!(submitted.len(), 8);
         assert_eq!(script.row_caps(), vec![None; 8]);
         let descriptor = request_json(&submitted[7]);
-        assert_eq!(descriptor["statement"], r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."RAW""#);
+        assert_eq!(
+            descriptor["statement"],
+            r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."RAW""#
+        );
         assert_eq!(descriptor["database"], "ANALYTICS");
         assert_eq!(descriptor["schema"], "PUBLIC");
         assert_eq!(descriptor["warehouse"], "WH_TEST");
@@ -6888,11 +6897,18 @@ mod tests {
         let (snapshot, canonical) = stored_stage_scan("stage_named");
         let stage = ObjectRef::new("ANALYTICS", "PUBLIC", "RAW");
         assert_eq!(snapshot.stage_formats_checked, vec![stage.clone()]);
-        assert!(snapshot.relations.contains(&CatalogRelation::StageUsesFileFormat {
-            stage,
-            file_format: ObjectRef::new("ANALYTICS", "PUBLIC", r#"Quoted"Format"#),
-        }));
-        assert!(!canonical.contains("discard-this-fixture-credential"), "{canonical}");
+        assert!(
+            snapshot
+                .relations
+                .contains(&CatalogRelation::StageUsesFileFormat {
+                    stage,
+                    file_format: ObjectRef::new("ANALYTICS", "PUBLIC", r#"Quoted"Format"#),
+                })
+        );
+        assert!(
+            !canonical.contains("discard-this-fixture-credential"),
+            "{canonical}"
+        );
         assert!(!canonical.contains("AWS_SECRET_KEY"), "{canonical}");
 
         let graph = envelope(run_catalog_graph_outcome(
@@ -6922,7 +6938,11 @@ mod tests {
                 .any(|node| node["qualified_name"] == r#"ANALYTICS.PUBLIC.Quoted"Format"#),
             "{graph}"
         );
-        assert_eq!(script.submitted().len(), 8, "the graph reads the stored scan");
+        assert_eq!(
+            script.submitted().len(),
+            8,
+            "the graph reads the stored scan"
+        );
     }
 
     #[test]
@@ -6935,7 +6955,11 @@ mod tests {
             None,
             stage_scan_script(
                 &["RAW"],
-                vec![Ok(stage_description(&[("STAGE_FILE_FORMAT", "TYPE", "CSV")]))],
+                vec![Ok(stage_description(&[(
+                    "STAGE_FILE_FORMAT",
+                    "TYPE",
+                    "CSV",
+                )]))],
             ),
         );
         let env = envelope(run_catalog_scan_outcome(
@@ -6954,9 +6978,11 @@ mod tests {
             snapshot.stage_formats_checked,
             vec![ObjectRef::new("ANALYTICS", "PUBLIC", "RAW")]
         );
-        assert!(!snapshot.relations.iter().any(|relation| {
-            matches!(relation, CatalogRelation::StageUsesFileFormat { .. })
-        }));
+        assert!(
+            !snapshot.relations.iter().any(|relation| {
+                matches!(relation, CatalogRelation::StageUsesFileFormat { .. })
+            })
+        );
         assert_eq!(script.submitted().len(), 8);
     }
 
@@ -7018,7 +7044,12 @@ mod tests {
         assert_eq!(env["outcome_kind"], "partial_success", "{env}");
         assert_eq!(env["data"]["dataset_count"], 1, "{env}");
         assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
-        assert!(env["warnings"].to_string().contains(STAGE_FORMAT_DOCUMENTATION), "{env}");
+        assert!(
+            env["warnings"]
+                .to_string()
+                .contains(STAGE_FORMAT_DOCUMENTATION),
+            "{env}"
+        );
         let (snapshot, _) = stored_stage_scan("stage_refused");
         assert_eq!(snapshot.datasets.len(), 1);
         assert!(snapshot.stage_formats_checked.is_empty());
@@ -7036,9 +7067,11 @@ mod tests {
             ("stage_malformed", false, DiscoveryGapKind::Unresolved),
             ("stage_truncated", true, DiscoveryGapKind::Truncated),
         ] {
-            let mut description = stage_description(&[
-                ("STAGE_FILE_FORMAT", "FORMAT_NAME", r#""ANALYTICS"."PUBLIC"."Quoted""Format""#),
-            ]);
+            let mut description = stage_description(&[(
+                "STAGE_FILE_FORMAT",
+                "FORMAT_NAME",
+                r#""ANALYTICS"."PUBLIC"."Quoted""Format""#,
+            )]);
             if truncated {
                 description.total_partitions += 1;
             } else {
@@ -7066,9 +7099,12 @@ mod tests {
             assert!(!snapshot.relations.iter().any(|relation| {
                 matches!(relation, CatalogRelation::StageUsesFileFormat { .. })
             }));
-            assert!(snapshot.gaps.iter().any(|gap| {
-                gap.source == STAGE_FORMAT_SOURCE && gap.kind == expected_gap
-            }));
+            assert!(
+                snapshot
+                    .gaps
+                    .iter()
+                    .any(|gap| { gap.source == STAGE_FORMAT_SOURCE && gap.kind == expected_gap })
+            );
             assert_eq!(script.submitted().len(), 8);
         }
     }
@@ -7082,7 +7118,10 @@ mod tests {
             stage_scan_script(
                 &["A", "B"],
                 vec![
-                    Err(SnowflakeError::cancelled(CancelKind::User, "cancel stage scan")),
+                    Err(SnowflakeError::cancelled(
+                        CancelKind::User,
+                        "cancel stage scan",
+                    )),
                     Ok(stage_description(&[("STAGE_FILE_FORMAT", "TYPE", "CSV")])),
                 ],
             ),
@@ -7100,7 +7139,11 @@ mod tests {
         assert_eq!(env["outcome_kind"], "cancelled", "{env}");
         let submitted = script.submitted();
         assert_eq!(submitted.len(), 8);
-        assert_eq!(script.remaining(), 1, "the second descriptor was never submitted");
+        assert_eq!(
+            script.remaining(),
+            1,
+            "the second descriptor was never submitted"
+        );
         assert_eq!(
             request_json(&submitted[7])["statement"],
             r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."A""#
@@ -8119,13 +8162,18 @@ mod tests {
             ));
             assert_eq!(outcome["ok"], false, "{field}: {outcome}");
             assert_eq!(outcome["error"]["code"], "FSNOW-3008", "{field}: {outcome}");
-            assert!(script.submitted().is_empty(), "{field} must refuse before I/O");
+            assert!(
+                script.submitted().is_empty(),
+                "{field} must refuse before I/O"
+            );
             assert_eq!(script.remaining(), 1);
-            assert_eq!(local_store::confirmation_consumed_by(&store, &confirm_id), None);
+            assert_eq!(
+                local_store::confirmation_consumed_by(&store, &confirm_id),
+                None
+            );
             assert!(
                 !store.cache.audit_events().unwrap().iter().any(|event| {
-                    event.event_kind == "write_submitted"
-                        && event.event_json.contains(&confirm_id)
+                    event.event_kind == "write_submitted" && event.event_json.contains(&confirm_id)
                 }),
                 "{field} must not claim a submission"
             );

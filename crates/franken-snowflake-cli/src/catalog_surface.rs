@@ -1394,7 +1394,11 @@ fn overlay_error_outcome(
 /// hide its identity and make a case-insensitive selector falsely unique.
 fn overlay_validation_catalog(store: &Store) -> Result<Vec<DatasetManifest>, DatasetLookupError> {
     let mut profiles = std::collections::BTreeSet::new();
-    for id in store.cache.dataset_ids().map_err(DatasetLookupError::Cache)? {
+    for id in store
+        .cache
+        .dataset_ids()
+        .map_err(DatasetLookupError::Cache)?
+    {
         let record = store
             .cache
             .dataset_manifest(&id)
@@ -3136,8 +3140,7 @@ mod dataset_identity_tests {
     }
 
     #[test]
-    fn overlay_shorthand_ignores_a_case_sibling_retired_by_a_complete_scan()
-    -> Result<(), String> {
+    fn overlay_shorthand_ignores_a_case_sibling_retired_by_a_complete_scan() -> Result<(), String> {
         let store = overlay_case_store()?;
         let loaded = mixed_case_overlay()?;
         persist_inventory(
@@ -3201,7 +3204,11 @@ mod dataset_identity_tests {
         ));
         let catalog = overlay_validation_catalog(&store)
             .map_err(|_| "validation inventory could not be composed".to_owned())?;
-        assert_eq!(catalog.len(), 2, "unqueryable objects still have identities");
+        assert_eq!(
+            catalog.len(),
+            2,
+            "unqueryable objects still have identities"
+        );
         let upper = catalog
             .iter()
             .find(|manifest| manifest.id == CURRENT_DATASET)

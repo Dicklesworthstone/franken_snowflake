@@ -5183,7 +5183,10 @@ fn write_plan_outcome(
                 json_string(plan.receipt.request_id.as_str().to_string()),
             ),
             ("required_confirmation_token", json_string(token)),
-            ("confirmation_scope", json_string("exact_sql_profile_and_target")),
+            (
+                "confirmation_scope",
+                json_string("exact_sql_profile_and_target"),
+            ),
             ("target_configured", Json::Bool(target_configured)),
             ("next_required_stages", next_stages),
             ("confirm_command", json_string(confirm_command.clone())),
@@ -8520,12 +8523,23 @@ mod tests {
     fn catalog_stage_reference_limit_is_bounded_and_discoverable() -> Result<(), String> {
         let base = || {
             [
-                "catalog", "scan", "demo", "--database", "ANALYTICS", "--schema", "PUBLIC",
+                "catalog",
+                "scan",
+                "demo",
+                "--database",
+                "ANALYTICS",
+                "--schema",
+                "PUBLIC",
             ]
             .map(str::to_owned)
             .to_vec()
         };
-        for (raw, expected) in [(None, 25), (Some("0"), 0), (Some("1"), 1), (Some("500"), 500)] {
+        for (raw, expected) in [
+            (None, 25),
+            (Some("0"), 0),
+            (Some("1"), 1),
+            (Some("500"), 500),
+        ] {
             let mut args = base();
             if let Some(raw) = raw {
                 args.extend(["--max-stage-refs".to_owned(), raw.to_owned()]);
@@ -8556,8 +8570,16 @@ mod tests {
     fn offline_catalog_scan_preserves_requested_stage_reference_limit() {
         let outcome = execute(
             [
-                "catalog", "scan", "demo", "--database", "ANALYTICS", "--schema", "PUBLIC",
-                "--max-stage-refs", "0", "--json",
+                "catalog",
+                "scan",
+                "demo",
+                "--database",
+                "ANALYTICS",
+                "--schema",
+                "PUBLIC",
+                "--max-stage-refs",
+                "0",
+                "--json",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -9449,7 +9471,13 @@ mod tests {
         let target = write_confirmation_target("spent_profile");
         let id = local_store::random_id()?;
         record_issued_confirmation(
-            &store, "trace-spent", "spent_profile", sql, kind, &id, &target,
+            &store,
+            "trace-spent",
+            "spent_profile",
+            sql,
+            kind,
+            &id,
+            &target,
         )?;
         let token = format!("confirm:insert:{id}");
         assert_eq!(
@@ -9525,7 +9553,13 @@ mod tests {
             assert_eq!(compact_sql(original), compact_sql(changed));
             let id = local_store::random_id()?;
             record_issued_confirmation(
-                &store, "trace-exact-sql", profile, original, kind, &id, &target,
+                &store,
+                "trace-exact-sql",
+                profile,
+                original,
+                kind,
+                &id,
+                &target,
             )?;
             let token = format!("confirm:insert:{id}");
             assert_eq!(
@@ -9582,7 +9616,10 @@ mod tests {
                 .to_owned(),
             )
         });
-        assert_eq!(read, ["ACCOUNT", "USER", "WAREHOUSE", "DATABASE", "SCHEMA", "ROLE"]);
+        assert_eq!(
+            read,
+            ["ACCOUNT", "USER", "WAREHOUSE", "DATABASE", "SCHEMA", "ROLE"]
+        );
         assert_eq!(
             target,
             local_store::WriteConfirmationTarget {

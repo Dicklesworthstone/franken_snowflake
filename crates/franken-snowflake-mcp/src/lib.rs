@@ -1986,7 +1986,8 @@ mod fastmcp_surface {
                     }))
                     .map_err(|error| format!("{error:?}"))?;
                 assert!(
-                    args.windows(2).any(|pair| pair[0] == "--max-stage-refs" && pair[1] == limit),
+                    args.windows(2)
+                        .any(|pair| pair[0] == "--max-stage-refs" && pair[1] == limit),
                     "{args:?}"
                 );
             }

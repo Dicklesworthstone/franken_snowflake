@@ -984,7 +984,10 @@ mod tests {
         let mut unknown = named.clone();
         unknown.stage_formats_checked.clear();
         unknown.relations.clear();
-        for diff in [diff_snapshots(&named, &unknown), diff_snapshots(&unknown, &named)] {
+        for diff in [
+            diff_snapshots(&named, &unknown),
+            diff_snapshots(&unknown, &named),
+        ] {
             assert!(diff.relations_added.is_empty());
             assert!(diff.relations_removed.is_empty());
             assert_eq!(diff.summary.unverified_differences, 1);

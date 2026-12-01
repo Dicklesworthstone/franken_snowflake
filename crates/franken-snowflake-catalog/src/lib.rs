@@ -63,13 +63,13 @@ pub mod prelude {
         RelationOptions, RelationOutcome, RelationPlan, RelationSource, RelationStatement,
         apply_relation_results, plan_relation_discovery,
     };
+    pub use crate::search::{
+        DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchField, SearchHit, SearchMatch,
+        search_snapshot, search_words,
+    };
     pub use crate::stage_formats::{
         DEFAULT_STAGE_FORMAT_LIMIT, MAX_STAGE_FORMAT_LIMIT, STAGE_FORMAT_DOCUMENTATION,
         STAGE_FORMAT_SOURCE, StageFormatPlan, StageFormatStatement, apply_stage_format_results,
         plan_stage_format_discovery,
-    };
-    pub use crate::search::{
-        DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchField, SearchHit, SearchMatch,
-        search_snapshot, search_words,
     };
 }

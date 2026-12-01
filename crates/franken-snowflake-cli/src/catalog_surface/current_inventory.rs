@@ -468,7 +468,10 @@ pub fn current_catalog_snapshot(
         for stage in &snapshot.stage_formats_checked {
             if selected_stages.contains(stage)
                 && !contradicted_stage_formats.contains(stage)
-                && current.stages.get(stage).is_some_and(|(winner, _)| *winner == source_index)
+                && current
+                    .stages
+                    .get(stage)
+                    .is_some_and(|(winner, _)| *winner == source_index)
             {
                 view.stage_formats_checked.push(stage.clone());
             }
@@ -1213,12 +1216,21 @@ mod tests {
         assert_eq!(before.relations, vec![edge.clone()]);
         assert_eq!(before.stage_formats_checked, vec![stage.clone()]);
 
-        persist(&store, &scan("demo", "formats-removed", "DB", Some("FORMATS"), &[]), 3)?;
+        persist(
+            &store,
+            &scan("demo", "formats-removed", "DB", Some("FORMATS"), &[]),
+            3,
+        )?;
         let (unknown, _) = view(&store, "demo", None, None)?;
         assert_eq!(unknown.stages.len(), 1);
         assert!(unknown.relations.is_empty());
         assert!(unknown.stage_formats_checked.is_empty());
-        assert!(unknown.gaps.iter().any(|gap| gap.source == "catalog_inventory"));
+        assert!(
+            unknown
+                .gaps
+                .iter()
+                .any(|gap| gap.source == "catalog_inventory")
+        );
         let diff = unknown.diff_from(&before);
         assert!(diff.relations_removed.is_empty());
         assert_eq!(diff.summary.unverified_differences, 1);

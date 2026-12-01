@@ -198,7 +198,10 @@ impl OverlayError {
             Self::DuplicateTarget { first, entry } => format!(
                 "datasets[{entry}] repeats the target of datasets[{first}]; combine their corrections into one entry"
             ),
-            Self::ConflictingTargets { dataset_id, entries } => format!(
+            Self::ConflictingTargets {
+                dataset_id,
+                entries,
+            } => format!(
                 "overlay entries {entries:?} all select dataset `{dataset_id}` with equal specificity; keep one entry or use its exact dataset id"
             ),
             Self::AmbiguousDataset { entry, profile, .. } => format!(
@@ -487,7 +490,9 @@ pub fn overlay_for<'o>(
         .datasets
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.id.is_none() && overlay_location(entry).as_ref() == Some(&location))
+        .filter(|(_, entry)| {
+            entry.id.is_none() && overlay_location(entry).as_ref() == Some(&location)
+        })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     select_overlay(overlay, manifest, &locations).ok().flatten()
@@ -1047,7 +1052,9 @@ max_rows_without_export = 500
                     assert_eq!(updated.max_rows_without_export, 500);
                     assert_eq!(updated.rights_class, RightsClass::Restricted);
                     assert_eq!(
-                        updated.field_by_role(FieldRole::EntityKey).map(|field| field.column.as_str()),
+                        updated
+                            .field_by_role(FieldRole::EntityKey)
+                            .map(|field| field.column.as_str()),
                         Some("ENTITY_ID")
                     );
                 } else {
@@ -1055,7 +1062,9 @@ max_rows_without_export = 500
                     assert_eq!(updated.max_rows_without_export, 250);
                     assert_eq!(updated.rights_class, RightsClass::Public);
                     assert_eq!(
-                        updated.field_by_role(FieldRole::EntityKey).map(|field| field.column.as_str()),
+                        updated
+                            .field_by_role(FieldRole::EntityKey)
+                            .map(|field| field.column.as_str()),
                         Some("ACCOUNT_REF")
                     );
                 }
@@ -1077,7 +1086,12 @@ default_limit = 3
         .expect("one exact selector");
         let catalog = case_distinct_catalog();
         let resolver = OverlayResolver::new(&overlay, &catalog);
-        assert!(resolver.resolve(&catalog[0]).expect("unselected sibling").is_none());
+        assert!(
+            resolver
+                .resolve(&catalog[0])
+                .expect("unselected sibling")
+                .is_none()
+        );
         assert_eq!(
             resolver
                 .resolve(&catalog[1])
@@ -1115,18 +1129,32 @@ role = "entity_key"
                     None => Ok(()),
                 })
                 .expect_err("case-distinct identities require an exact target");
-            assert!(matches!(error, OverlayError::AmbiguousDataset { entry: 0, .. }));
+            assert!(matches!(
+                error,
+                OverlayError::AmbiguousDataset { entry: 0, .. }
+            ));
             assert_eq!(
                 error.did_you_mean(),
-                vec!["analytics_public_events_b3_00".to_owned(), "events-lower".to_owned()]
+                vec![
+                    "analytics_public_events_b3_00".to_owned(),
+                    "events-lower".to_owned()
+                ]
             );
-            assert_eq!(&updated, original, "no rights, limits or axes may be applied");
+            assert_eq!(
+                &updated, original,
+                "no rights, limits or axes may be applied"
+            );
         }
         // Correcting the selector must immediately recover without altering or
         // rescanning the stored dataset. An id is also safe across profiles.
         overlay.datasets[0].id = Some(catalog[1].id.clone());
         let resolver = OverlayResolver::new(&overlay, &catalog);
-        assert!(resolver.resolve(&catalog[0]).expect("other dataset").is_none());
+        assert!(
+            resolver
+                .resolve(&catalog[0])
+                .expect("other dataset")
+                .is_none()
+        );
         let selected = resolver
             .resolve(&catalog[1])
             .expect("corrected selector")
@@ -1174,7 +1202,10 @@ role = "entity_key"
             "[[datasets]]\nid = \"\"\n",
             "[[datasets]]\ndatabase = \"A\"\nschema = \"\"\nobject = \"C\"\n",
         ] {
-            assert_eq!(parse_overlay(document), Err(OverlayError::NoTarget { entry: 0 }));
+            assert_eq!(
+                parse_overlay(document),
+                Err(OverlayError::NoTarget { entry: 0 })
+            );
         }
     }
 

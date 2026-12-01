@@ -5005,7 +5005,13 @@ mod tests {
             assert_eq!(stats.execution_timeout, plan.execution_timeout);
             assert_eq!(stats.cost_quota, plan.cost_quota);
             assert!(transport.cancels.lock().expect("cancel log").is_empty());
-            assert!(transport.recoveries.lock().expect("recovery log").is_empty());
+            assert!(
+                transport
+                    .recoveries
+                    .lock()
+                    .expect("recovery log")
+                    .is_empty()
+            );
             assert!(lab.check_invariants().is_empty());
         }
     }

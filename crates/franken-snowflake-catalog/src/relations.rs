@@ -691,9 +691,11 @@ fn key_relation_rows_gap(
 ) -> Option<&'static str> {
     let outside_scope = |database: &str, schema: &str, include_schema: bool| {
         scope.is_some_and(|scope| {
-            scope.database.as_deref().is_some_and(|name| name != database)
-                || (include_schema
-                    && scope.schema.as_deref().is_some_and(|name| name != schema))
+            scope
+                .database
+                .as_deref()
+                .is_some_and(|name| name != database)
+                || (include_schema && scope.schema.as_deref().is_some_and(|name| name != schema))
         })
     };
     match source {
@@ -727,9 +729,10 @@ fn key_relation_rows_gap(
                 }
             }
             if keys.values().any(|(_, sequences, _)| {
-                sequences.iter().enumerate().any(|(index, sequence)| {
-                    usize::try_from(*sequence).ok() != Some(index + 1)
-                })
+                sequences
+                    .iter()
+                    .enumerate()
+                    .any(|(index, sequence)| usize::try_from(*sequence).ok() != Some(index + 1))
             }) {
                 return Some(
                     "primary-key sequences are not contiguous from one; a composite key may be missing columns",
@@ -1707,9 +1710,10 @@ mod tests {
     }
 
     fn has_key_identity_gap(snapshot: &CatalogSnapshot, source: RelationSource) -> bool {
-        snapshot.gaps.iter().any(|gap| {
-            gap.source == source.as_str() && gap.kind == DiscoveryGapKind::Unresolved
-        })
+        snapshot
+            .gaps
+            .iter()
+            .any(|gap| gap.source == source.as_str() && gap.kind == DiscoveryGapKind::Unresolved)
     }
 
     #[test]
@@ -1720,10 +1724,14 @@ mod tests {
             RelationSource::TableConstraints,
             RelationSource::ReferentialConstraints,
         ] {
-            for defect in ["missing header", "duplicate header", "short row", "extra cell"] {
+            for defect in [
+                "missing header",
+                "duplicate header",
+                "short row",
+                "extra cell",
+            ] {
                 let mut snapshot = base_snapshot(&input);
-                let plan =
-                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
                 let mut outcomes = results(&plan);
                 let result = relation_result_mut(&mut outcomes, source);
                 let identity_index = usize::from(source == RelationSource::PrimaryKeys);
@@ -1734,10 +1742,13 @@ mod tests {
                     }
                     "duplicate header" => {
                         let mut duplicate =
-                            result.result_set.result_set_meta_data.row_type[identity_index]
-                                .clone();
+                            result.result_set.result_set_meta_data.row_type[identity_index].clone();
                         duplicate.name = duplicate.name.to_ascii_lowercase();
-                        result.result_set.result_set_meta_data.row_type.push(duplicate);
+                        result
+                            .result_set
+                            .result_set_meta_data
+                            .row_type
+                            .push(duplicate);
                         for row in &mut result.rows {
                             row.push(row[identity_index].clone());
                         }
@@ -1775,8 +1786,7 @@ mod tests {
         ] {
             for headers in ["valid", "missing", "duplicate"] {
                 let mut snapshot = base_snapshot(&input);
-                let plan =
-                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
                 let mut outcomes = results(&plan);
                 let result = relation_result_mut(&mut outcomes, source);
                 result.rows.clear();
@@ -1786,9 +1796,12 @@ mod tests {
                     "duplicate" => {
                         let identity_index = usize::from(source == RelationSource::PrimaryKeys);
                         let duplicate =
-                            result.result_set.result_set_meta_data.row_type[identity_index]
-                                .clone();
-                        result.result_set.result_set_meta_data.row_type.push(duplicate);
+                            result.result_set.result_set_meta_data.row_type[identity_index].clone();
+                        result
+                            .result_set
+                            .result_set_meta_data
+                            .row_type
+                            .push(duplicate);
                     }
                     _ => {}
                 }
@@ -1868,7 +1881,10 @@ mod tests {
                 .find(|key| key.object.name == "CUSTOMERS")
                 .expect("a corrected source restores the complete key");
             assert_eq!(key.columns, ["CUSTOMER_ID", "EMAIL"]);
-            assert!(!has_key_identity_gap(&snapshot, RelationSource::PrimaryKeys));
+            assert!(!has_key_identity_gap(
+                &snapshot,
+                RelationSource::PrimaryKeys
+            ));
         }
     }
 
@@ -1880,8 +1896,7 @@ mod tests {
         for column in 0..7 {
             for missing in [None, Some(String::new())] {
                 let mut snapshot = base_snapshot(&input);
-                let plan =
-                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
                 let mut outcomes = results(&plan);
                 relation_result_mut(&mut outcomes, RelationSource::TableConstraints).rows[4]
                     [column] = missing;
@@ -1895,7 +1910,12 @@ mod tests {
                 assert_eq!(snapshot.stages.len(), 2);
             }
         }
-        for defect in ["unknown type", "outside database", "inconsistent schema", "duplicate row"] {
+        for defect in [
+            "unknown type",
+            "outside database",
+            "inconsistent schema",
+            "duplicate row",
+        ] {
             let mut snapshot = base_snapshot(&input);
             let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
             let mut outcomes = results(&plan);
@@ -1925,11 +1945,10 @@ mod tests {
         for column in 0..6 {
             for missing in [None, Some(String::new())] {
                 let mut snapshot = base_snapshot(&input);
-                let plan =
-                    plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+                let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
                 let mut outcomes = results(&plan);
-                relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints).rows[0]
-                    [column] = missing;
+                relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints).rows
+                    [0][column] = missing;
                 apply_relation_results(&mut snapshot, plan.gaps, outcomes);
                 assert!(!has_foreign_key(&snapshot), "malformed column {column}");
                 assert!(has_key_identity_gap(
@@ -1980,8 +1999,7 @@ mod tests {
         let mut snapshot = base_snapshot(&input);
         let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
         let mut outcomes = results(&plan);
-        let references =
-            relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
+        let references = relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
         let mut conflict = references.rows[1].clone();
         conflict[5] = Some("PK_CUSTOMERS".to_owned());
         references.rows.push(conflict);
@@ -2060,8 +2078,7 @@ mod tests {
         tables.rows.push(descriptive);
         synchronize_relation_rows(tables);
 
-        let references =
-            relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
+        let references = relation_result_mut(&mut outcomes, RelationSource::ReferentialConstraints);
         references.rows[0][4] = Some("ARCHIVE".to_owned());
         // Identical reference rows can occur for cloned names. The complete
         // table inventory still decides whether the constraint is unambiguous.
@@ -2113,20 +2130,19 @@ mod tests {
                 .iter()
                 .map(|entry| entry.stage.clone())
                 .collect();
-            snapshot.relations.push(CatalogRelation::StageUsesFileFormat {
-                stage: ObjectRef::new("DB", "PUBLIC", "RAW_ARCHIVE"),
-                file_format: ObjectRef::new("DB", "PUBLIC", "OLD_FORMAT"),
-            });
+            snapshot
+                .relations
+                .push(CatalogRelation::StageUsesFileFormat {
+                    stage: ObjectRef::new("DB", "PUBLIC", "RAW_ARCHIVE"),
+                    file_format: ObjectRef::new("DB", "PUBLIC", "OLD_FORMAT"),
+                });
 
             apply_relation_results(&mut snapshot, plan.gaps.clone(), results(&plan));
             assert!(snapshot.stage_formats_checked.is_empty());
             assert_eq!(snapshot.stages.len(), 2);
             assert!(snapshot.stage_inventory_complete);
-            let followup = crate::stage_formats::plan_stage_format_discovery(
-                &input,
-                &snapshot,
-                limit,
-            );
+            let followup =
+                crate::stage_formats::plan_stage_format_discovery(&input, &snapshot, limit);
             let descriptions = followup
                 .statements
                 .into_iter()
@@ -2146,13 +2162,17 @@ mod tests {
                 descriptions,
             );
             assert_eq!(snapshot.stage_formats_checked.len(), limit);
-            assert!(!snapshot
-                .stage_formats_checked
-                .contains(&ObjectRef::new("DB", "PUBLIC", "RAW_ARCHIVE")));
-            assert!(!snapshot.relations.iter().any(|relation| matches!(
-                relation,
-                CatalogRelation::StageUsesFileFormat { .. }
+            assert!(!snapshot.stage_formats_checked.contains(&ObjectRef::new(
+                "DB",
+                "PUBLIC",
+                "RAW_ARCHIVE"
             )));
+            assert!(
+                !snapshot.relations.iter().any(|relation| matches!(
+                    relation,
+                    CatalogRelation::StageUsesFileFormat { .. }
+                ))
+            );
             assert!(snapshot.gaps.iter().any(|gap| {
                 gap.source == crate::stage_formats::STAGE_FORMAT_SOURCE
                     && gap.kind
@@ -2545,7 +2565,11 @@ mod tests {
             "schema.format.",
             "a.b.c.d",
         ] {
-            assert_eq!(parse_object_path(invalid, "DB", "PUBLIC"), None, "{invalid:?}");
+            assert_eq!(
+                parse_object_path(invalid, "DB", "PUBLIC"),
+                None,
+                "{invalid:?}"
+            );
         }
         assert_eq!(
             parse_object_path("_db.schema2.my$format_3", "DB", "PUBLIC"),
@@ -2576,7 +2600,11 @@ mod tests {
             Some(ObjectRef::new("DB", "PUBLIC", "FMT"))
         );
         for invalid in [r#""open"#, r#""closed"suffix"#, r#""""#, r#"schema."x" y"#] {
-            assert_eq!(parse_object_path(invalid, "DB", "PUBLIC"), None, "{invalid:?}");
+            assert_eq!(
+                parse_object_path(invalid, "DB", "PUBLIC"),
+                None,
+                "{invalid:?}"
+            );
         }
     }
 
