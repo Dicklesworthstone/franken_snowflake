@@ -84,124 +84,31 @@ impl fmt::Display for Jsonv2ScanError {
 
 impl std::error::Error for Jsonv2ScanError {}
 
-#[inline(always)]
-fn skip_json_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
-    let len = bytes.len();
-    while pos < len {
-        let rel = find_quote_or_escape(&bytes[pos..])?;
-        let hit = pos + rel;
-        if bytes[hit] == b'"' {
-            return Some(hit + 1);
-        } else if bytes[hit] == b'\\' {
-            pos = hit + 2;
-        } else {
-            pos = hit + 1;
-        }
-    }
-    None
-}
-
-/// Extract the raw `jsonv2` 2D array byte slice from either a bare array (`[[...]]`)
-/// or a Snowflake SQL API response envelope containing a top-level `"data"` array
-/// (`{"data": [[...]]}` or `{"resultSetMetaData": {...}, "data": [[...]]}`).
+/// Extract the raw row array from a bare array or a complete SQL API envelope.
 ///
-/// Operates directly on the input byte slice with zero heap allocations.
+/// The array remains borrowed from the input. Parsing the envelope also checks
+/// fields following the rows, so a truncated response cannot publish a prefix.
 pub fn extract_jsonv2_data_array(bytes: &[u8]) -> Result<&[u8], Jsonv2ScanError> {
-    let len = bytes.len();
     let pos = skip_whitespace(bytes, 0);
-    if pos >= len {
-        return Err(Jsonv2ScanError::Decode {
-            reason: "unexpected EOF: expected '[' or '{' at start of jsonv2 payload",
-        });
-    }
-
-    match bytes[pos] {
-        b'[' => Ok(&bytes[pos..]),
-        b'{' => {
-            let mut curr = pos + 1;
-            let mut depth = 1usize;
-            while curr < len && depth > 0 {
-                curr = skip_whitespace(bytes, curr);
-                if curr >= len {
-                    break;
-                }
-                match bytes[curr] {
-                    b'"' => {
-                        let str_start = curr + 1;
-                        let after_quote =
-                            skip_json_string(bytes, str_start).ok_or(Jsonv2ScanError::Decode {
-                                reason: "unterminated string in jsonv2 envelope",
-                            })?;
-                        let str_end = after_quote - 1;
-                        let key_bytes = &bytes[str_start..str_end];
-                        curr = skip_whitespace(bytes, after_quote);
-
-                        // In valid JSON, a string at depth == 1 is an object key
-                        // iff the next non-whitespace token is ':'.
-                        if depth == 1 && key_bytes == b"data" && curr < len && bytes[curr] == b':' {
-                            curr += 1;
-                            curr = skip_whitespace(bytes, curr);
-                            if curr >= len || bytes[curr] != b'[' {
-                                return Err(Jsonv2ScanError::Decode {
-                                    reason: "expected '[' at start of 'data' array in envelope",
-                                });
-                            }
-                            let array_start = curr;
-                            let mut arr_depth = 1usize;
-                            curr += 1;
-                            while curr < len && arr_depth > 0 {
-                                match bytes[curr] {
-                                    b'"' => {
-                                        curr = skip_json_string(bytes, curr + 1).ok_or(
-                                            Jsonv2ScanError::Decode {
-                                                reason: "unterminated string inside 'data' array",
-                                            },
-                                        )?;
-                                    }
-                                    b'[' => {
-                                        arr_depth += 1;
-                                        curr += 1;
-                                    }
-                                    b']' => {
-                                        arr_depth -= 1;
-                                        curr += 1;
-                                    }
-                                    _ => {
-                                        curr += 1;
-                                    }
-                                }
-                            }
-                            if arr_depth != 0 {
-                                return Err(Jsonv2ScanError::Decode {
-                                    reason: "unclosed 'data' array in envelope",
-                                });
-                            }
-                            let array_end = curr;
-                            let after_array = skip_whitespace(bytes, array_end);
-                            if after_array >= len || !matches!(bytes[after_array], b',' | b'}') {
-                                return Err(Jsonv2ScanError::Decode {
-                                    reason: "expected ',' or '}' after 'data' array in envelope",
-                                });
-                            }
-                            return Ok(&bytes[array_start..array_end]);
-                        }
-                    }
-                    b'{' => {
-                        depth += 1;
-                        curr += 1;
-                    }
-                    b'}' => {
-                        depth -= 1;
-                        curr += 1;
-                    }
-                    _ => {
-                        curr += 1;
-                    }
-                }
+    match bytes.get(pos) {
+        Some(b'[') => Ok(&bytes[pos..]),
+        Some(b'{') => {
+            #[derive(serde::Deserialize)]
+            struct Envelope<'a> {
+                #[serde(borrow)]
+                data: &'a serde_json::value::RawValue,
             }
-            Err(Jsonv2ScanError::Decode {
-                reason: "missing 'data' array in jsonv2 envelope object",
-            })
+            let envelope: Envelope<'_> =
+                serde_json::from_slice(bytes).map_err(|_| Jsonv2ScanError::Decode {
+                    reason: "invalid jsonv2 response envelope or missing or duplicate data field",
+                })?;
+            let data = envelope.data.get().as_bytes();
+            if data.first() != Some(&b'[') {
+                return Err(Jsonv2ScanError::Decode {
+                    reason: "expected '[' at start of 'data' array in envelope",
+                });
+            }
+            Ok(data)
         }
         _ => Err(Jsonv2ScanError::Decode {
             reason: "expected '[' or '{' at start of jsonv2 payload",
@@ -803,6 +710,49 @@ fn decode_escapes_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_or_ambiguous_envelopes_fail_before_rows_escape() {
+        let invalid: &[&[u8]] = &[
+            br#"{"data":[["ok"]],"metadata":"unfinished"#,
+            br#"{"data":[["ok"]]} {}"#,
+            br#"{"data":[["ok"]],"data":[["other"]]}"#,
+            br#"{"d\u0061ta":[["ok"]],"data":[]}"#,
+            br#"{"metadata":[{"data":[["nested"]]}]}"#,
+            br#"{"data":null}"#,
+            br#"{junk,"data":[]}"#,
+        ];
+        let mut scanner = ZeroCopyJsonv2Scanner::new();
+        for bytes in invalid {
+            assert!(scanner.decode_partition_rows(bytes).is_err());
+            let mut visited = 0;
+            let result = scanner.scan_rows_with(
+                bytes,
+                1,
+                1,
+                |e| e,
+                |_, _, _| {
+                    visited += 1;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(visited, 0);
+        }
+    }
+
+    #[test]
+    fn escaped_top_level_key_still_borrows_the_original_array() {
+        let envelope = br#"{"meta":[{"data":[]}],"d\u0061ta":[["ok"]],"tail":true}"#;
+        let expected = br#"[["ok"]]"#;
+        let array = extract_jsonv2_data_array(envelope);
+        assert_eq!(array, Ok(expected.as_slice()));
+        let position = envelope.windows(expected.len()).position(|s| s == expected);
+        assert_eq!(
+            array.ok().map(|slice| slice.as_ptr()),
+            position.map(|start| envelope[start..].as_ptr())
+        );
+    }
 
     #[test]
     fn extracts_data_array_when_earlier_field_value_is_data() {
