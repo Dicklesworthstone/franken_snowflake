@@ -714,11 +714,12 @@ mod local {
 
     impl<S: ExportByteSink> ExportByteSink for AddressingSink<S> {
         fn write_chunk(&mut self, chunk: &[u8]) -> ExportResult<()> {
+            self.inner.write_chunk(chunk)?;
             self.hasher.update(chunk);
             self.byte_len = self.byte_len.saturating_add(usize_to_u64(chunk.len()));
             self.write_count = self.write_count.saturating_add(1);
             self.max_chunk_len = self.max_chunk_len.max(chunk.len());
-            self.inner.write_chunk(chunk)
+            Ok(())
         }
     }
 
@@ -829,6 +830,10 @@ mod local {
     /// arrive batch by batch and go straight to the sink, hashed as they pass,
     /// so memory stays bounded by one batch. The bytes are identical to
     /// [`export_csv`] / [`export_jsonl`] over the same rows.
+    ///
+    /// A failed batch may have partially advanced the sink or compressor.
+    /// Subsequent writes and finalization return that first error so callers
+    /// cannot publish a partial artifact with a successful receipt.
     pub struct StreamingTextExport<S: ExportByteSink> {
         format: TextFormat,
         columns: Vec<ExportColumn>,
@@ -836,6 +841,7 @@ mod local {
         compression: TextCompression,
         rows: u64,
         batches: u32,
+        failure: Option<ExportError>,
     }
 
     impl<S: ExportByteSink> StreamingTextExport<S> {
@@ -872,6 +878,7 @@ mod local {
                 compression,
                 rows: 0,
                 batches: 0,
+                failure: None,
             })
         }
 
@@ -881,6 +888,24 @@ mod local {
         /// A row whose width differs from the schema, a malformed temporal
         /// cell, or a sink failure.
         pub fn write_rows(&mut self, rows: &[Vec<Option<String>>]) -> ExportResult<()> {
+            self.write_batch(|writer| writer.append_rows(rows))
+        }
+
+        // Save the first error even when it occurs after some rows reached the
+        // sink. Neither a successful retry nor finish can repair that prefix.
+        fn write_batch(
+            &mut self,
+            append: impl FnOnce(&mut Self) -> ExportResult<()>,
+        ) -> ExportResult<()> {
+            if let Some(error) = &self.failure {
+                return Err(error.clone());
+            }
+            append(self).inspect_err(|error| self.failure = Some(error.clone()))?;
+            self.batches = self.batches.saturating_add(1);
+            Ok(())
+        }
+
+        fn append_rows(&mut self, rows: &[Vec<Option<String>>]) -> ExportResult<()> {
             for (row_index, row) in rows.iter().enumerate() {
                 if row.len() != self.columns.len() {
                     return Err(ExportError::RowWidthMismatch {
@@ -897,7 +922,6 @@ mod local {
                 self.sink.write_chunk(record.as_bytes())?;
                 self.rows = self.rows.saturating_add(1);
             }
-            self.batches = self.batches.saturating_add(1);
             Ok(())
         }
 
@@ -909,6 +933,10 @@ mod local {
         /// Malformed `jsonv2` structure, row width mismatch, malformed temporal
         /// cell, or sink failure.
         pub fn write_raw_partition(&mut self, partition_bytes: &[u8]) -> ExportResult<()> {
+            self.write_batch(|writer| writer.append_raw_partition(partition_bytes))
+        }
+
+        fn append_raw_partition(&mut self, partition_bytes: &[u8]) -> ExportResult<()> {
             let quoted_keys = if self.format == TextFormat::Jsonl {
                 prequote_column_keys(&self.columns)?
             } else {
@@ -927,7 +955,6 @@ mod local {
                 &mut self.sink,
             )?;
             self.rows = self.rows.saturating_add(written);
-            self.batches = self.batches.saturating_add(1);
             Ok(())
         }
 
@@ -946,6 +973,9 @@ mod local {
             target_uri_redacted: impl Into<String>,
             created_at_ms: u64,
         ) -> ExportResult<(S, ExportReceipt, String)> {
+            if let Some(error) = self.failure {
+                return Err(error);
+            }
             let schema = schema_hash(&self.columns)?;
             let (inner, address) = self.sink.finish()?;
             let (kind, format) = match self.format {

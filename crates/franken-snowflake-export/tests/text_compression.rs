@@ -204,3 +204,60 @@ fn gzip_drains_bounded_chunks_before_finish_and_propagates_trailer_write_failure
     );
     Ok(())
 }
+
+#[test]
+fn partial_text_batches_cannot_be_retried_or_receipted() -> ExportResult<()> {
+    for format in [TextFormat::Csv, TextFormat::Jsonl] {
+        for compression in [TextCompression::None, TextCompression::Gzip] {
+            for raw in [true, false] {
+                let mut writer = StreamingTextExport::with_compression(
+                    format,
+                    vec![ExportColumn::new("ID", "FIXED")],
+                    Vec::new(),
+                    compression,
+                )?;
+                let result = if raw {
+                    writer.write_raw_partition(br#"[["1"],["2"],["3","4"]]"#)
+                } else {
+                    writer.write_rows(&[vec![Some("1".into())], vec![]])
+                };
+                let Err(error @ ExportError::RowWidthMismatch { .. }) = result else {
+                    return Err(ExportError::Sink {
+                        message: format!("expected invalid row width, got {result:?}"),
+                    });
+                };
+                assert_eq!(writer.write_rows(&[]), Err(error.clone()));
+                assert_eq!(writer.write_raw_partition(b"[]"), Err(error.clone()));
+                assert_eq!(writer.finish("partial", 7), Err(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn transient_sink_failure_blocks_later_receipt_even_after_sink_recovers() -> ExportResult<()> {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let mut writer = StreamingTextExport::new(
+        TextFormat::Jsonl,
+        vec![ExportColumn::new("ID", "FIXED")],
+        ObservedSink {
+            bytes: Vec::new(),
+            writes: Arc::clone(&writes),
+            max_chunk: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::clone(&fail),
+        },
+    )?;
+    writer.write_rows(&[vec![Some("1".into())]])?;
+    fail.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        writer.write_rows(&[vec![Some("2".into())]]),
+        Err(ExportError::Sink { .. })
+    ));
+    fail.store(false, Ordering::Relaxed);
+    assert!(writer.write_raw_partition(br#"[["3"]]"#).is_err());
+    assert!(writer.finish("failed", 7).is_err());
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
