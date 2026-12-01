@@ -1335,6 +1335,13 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
         match progress {
             Progress::Complete(mut completed) => {
                 guard.finish();
+                // A successful final partition can arrive on the same wake as
+                // cancellation. Execution has ended server-side, so no remote
+                // cancel is needed, but its rows must not escape as success or
+                // reach a streaming sink after the caller has given up.
+                if cx.checkpoint().is_err() {
+                    return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
+                }
                 notify(
                     &mut observer,
                     DriverEvent::Completed {
@@ -2257,6 +2264,8 @@ mod tests {
         cancel_mid_sync_submit: Cell<bool>,
         /// Request a user cancel as the poll returns its scripted answer.
         cancel_with_poll_response: Cell<bool>,
+        /// Request a user cancel as this partition returns its scripted answer.
+        cancel_with_partition_response: Cell<Option<u32>>,
         /// Whether a synchronous submit's answer was waited for.
         sync_submit_answered: Cell<bool>,
     }
@@ -2283,6 +2292,7 @@ mod tests {
                 submit_queries: RefCell::new(Vec::new()),
                 cancel_mid_sync_submit: Cell::new(false),
                 cancel_with_poll_response: Cell::new(false),
+                cancel_with_partition_response: Cell::new(None),
                 sync_submit_answered: Cell::new(false),
             }
         }
@@ -2387,7 +2397,7 @@ mod tests {
 
         async fn fetch_partition(
             &self,
-            _cx: &Cx,
+            cx: &Cx,
             request: PartitionHttpRequest,
         ) -> TransportOutcome<PartitionBody> {
             self.auth_seen
@@ -2398,6 +2408,9 @@ mod tests {
                 .push(("start", request.partition));
             if self.yield_once.get() {
                 YieldOnce { yielded: false }.await;
+            }
+            if self.cancel_with_partition_response.get() == Some(request.partition) {
+                cx.cancel_with(CancelKind::User, Some("cancelled during partition fetch"));
             }
             self.partition_events
                 .borrow_mut()
@@ -6626,6 +6639,82 @@ mod tests {
                     [DriverEvent::Submitted { running: false, .. }]
                 ));
             });
+        }
+    }
+
+    #[test]
+    fn cancellation_with_the_final_partition_cannot_deliver_success_or_stream_more_rows() {
+        for concurrency in [1, 3] {
+            // Cover buffered results, decoded streaming, and raw streaming.
+            for mode in [0, 1, 2] {
+                for cancel in [false, true] {
+                    asupersync::test_utils::run_test(move || async move {
+                        let transport = windowed_transport(1, &[1, 1, 1]);
+                        transport.yield_once.set(true);
+                        transport
+                            .cancel_with_partition_response
+                            .set(cancel.then_some(3));
+                        let mut sink = IntegritySink {
+                            batches: Vec::new(),
+                            raw: mode == 2,
+                        };
+                        let mut observer = CollectingObserver::default();
+                        let (outcome, stats) = run_statement_hooked(
+                            &Cx::for_testing(),
+                            &transport,
+                            &mut fake_auth(),
+                            SubmitStatementRequest::new("select 1"),
+                            SubmitQueryParams::default(),
+                            fast_poll_plan(5).with_partition_concurrency(concurrency),
+                            StatementHooks {
+                                sink: if mode == 0 { None } else { Some(&mut sink) },
+                                observer: Some(&mut observer),
+                            },
+                        )
+                        .await;
+                        assert_eq!(stats.partitions_fetched, 3);
+                        let completed = observer
+                            .0
+                            .iter()
+                            .filter(|event| matches!(event, DriverEvent::Completed { .. }))
+                            .count();
+                        if cancel {
+                            assert!(
+                                matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                                    if reason.kind == CancelKind::User),
+                                "{outcome:?}"
+                            );
+                            assert_eq!(completed, 0);
+                            if mode != 0 {
+                                assert_eq!(
+                                    sink.batches.iter().sum::<usize>(),
+                                    4 - concurrency,
+                                    "only batches delivered before the final fetch survive"
+                                );
+                            }
+                        } else {
+                            let SnowflakeOutcome::Ok(done) = outcome else {
+                                panic!("uncancelled result must complete: {outcome:?}");
+                            };
+                            assert_eq!(completed, 1);
+                            if mode == 0 {
+                                assert_eq!(done.rows.len(), 4);
+                            } else {
+                                assert!(done.rows.is_empty());
+                                assert_eq!(sink.batches.iter().sum::<usize>(), 4);
+                            }
+                        }
+                        if mode == 0 {
+                            assert!(sink.batches.is_empty());
+                        }
+                        // The result was already complete on the server. Drain
+                        // the local obligation without fabricating a remote cancel.
+                        assert!(transport.cancels_after_local.borrow().is_empty());
+                        assert!(transport.orphan_cancels.borrow().is_empty());
+                        assert!(transport.dropped_cancels.borrow().is_empty());
+                    });
+                }
+            }
         }
     }
 
