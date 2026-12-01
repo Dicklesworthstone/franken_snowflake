@@ -17,7 +17,7 @@ use franken_snowflake_catalog::operator::{
     OperatorArity, OperatorCatalogEntry, built_in_operator_catalog, describe_operator_json_schema,
 };
 use franken_snowflake_catalog::overlay::{
-    ManifestOverlay, apply_dataset_overlay, overlay_for, parse_overlay,
+    ManifestOverlay, OverlayResolver, apply_dataset_overlay, parse_overlay,
 };
 use franken_snowflake_catalog::planner::{quote_identifier, quote_qualified_object};
 use franken_snowflake_catalog::search::{
@@ -1004,22 +1004,46 @@ pub fn load_manifest_overlay() -> Result<Option<LoadedOverlay>, OverlayLoadError
 /// Apply the overlay entry for `manifest`, if any; the overlay file's path
 /// when one applied.
 fn apply_manifest_overlay(
+    store: &Store,
     manifest: &mut DatasetManifest,
 ) -> Result<Option<String>, DatasetLookupError> {
     let Some(loaded) = load_manifest_overlay().map_err(DatasetLookupError::Overlay)? else {
         return Ok(None);
     };
-    let Some(entry) = overlay_for(&loaded.overlay, manifest) else {
-        return Ok(None);
-    };
-    apply_dataset_overlay(manifest, entry).map_err(|error| {
+    apply_loaded_manifest_overlay(store, manifest, &loaded)
+}
+
+fn apply_loaded_manifest_overlay(
+    store: &Store,
+    manifest: &mut DatasetManifest,
+    loaded: &LoadedOverlay,
+) -> Result<Option<String>, DatasetLookupError> {
+    let overlay_error = |error: franken_snowflake_catalog::overlay::OverlayError| {
         DatasetLookupError::Overlay(OverlayLoadError {
             path: loaded.path.clone(),
             message: error.message(),
             did_you_mean: error.did_you_mean(),
         })
-    })?;
-    Ok(Some(loaded.path))
+    };
+    let mut resolver = OverlayResolver::new(&loaded.overlay, &[]);
+    if resolver.requires_catalog(manifest) {
+        // Historical and object-limited snapshots do not prove that a
+        // case-distinct sibling is absent. Use the composed current inventory,
+        // and only load it for a selector that actually requires shorthand.
+        let (inventory, _) =
+            current_catalog_snapshot(store, &manifest.profile, None, None)?.ok_or_else(|| {
+                DatasetLookupError::Corrupt(
+                    "the current catalog is unavailable for resolving a dataset overlay; rescan the intended profile"
+                        .to_owned(),
+                )
+            })?;
+        resolver = OverlayResolver::new(&loaded.overlay, &inventory.datasets);
+    }
+    let Some(entry) = resolver.resolve(manifest).map_err(&overlay_error)? else {
+        return Ok(None);
+    };
+    apply_dataset_overlay(manifest, entry).map_err(overlay_error)?;
+    Ok(Some(loaded.path.clone()))
 }
 
 /// Resolve an exact dataset id from the current local catalog, then apply its
@@ -1036,7 +1060,7 @@ pub fn load_dataset(store: &Store, dataset_id: &str) -> Result<StoredDataset, Da
         }
         result => result?,
     };
-    stored.overlay = apply_manifest_overlay(&mut stored.manifest)?;
+    stored.overlay = apply_manifest_overlay(store, &mut stored.manifest)?;
     if stored.overlay.is_some()
         && let Some(entry) = stored
             .snapshot
@@ -1365,6 +1389,32 @@ fn overlay_error_outcome(
     )
 }
 
+/// Keep every currently known object identity when checking overlay selectors.
+/// An incomplete column listing may block querying a dataset, but must not
+/// hide its identity and make a case-insensitive selector falsely unique.
+fn overlay_validation_catalog(store: &Store) -> Result<Vec<DatasetManifest>, DatasetLookupError> {
+    let mut profiles = std::collections::BTreeSet::new();
+    for id in store.cache.dataset_ids().map_err(DatasetLookupError::Cache)? {
+        let record = store
+            .cache
+            .dataset_manifest(&id)
+            .map_err(DatasetLookupError::Cache)?
+            .ok_or_else(|| {
+                DatasetLookupError::Corrupt(format!(
+                    "dataset `{id}` is listed in the cache but its manifest is unavailable"
+                ))
+            })?;
+        profiles.insert(record.profile_id);
+    }
+    let mut manifests = Vec::new();
+    for profile in profiles {
+        if let Some((inventory, _)) = current_catalog_snapshot(store, &profile, None, None)? {
+            manifests.extend(inventory.datasets);
+        }
+    }
+    Ok(manifests)
+}
+
 /// `dataset validate-manifest`: parse the overlay and check each entry
 /// against the datasets in the local store (reality-check bead oj0.35). An
 /// entry that matches no stored dataset is a warning (scan it first); a field
@@ -1402,24 +1452,39 @@ pub fn validate_manifest_outcome(format: OutputFormat, request_id: String) -> Ou
             return overlay_error_outcome(format, COMMAND, CONTRACT, request_id, error);
         }
     };
-    let manifests: Vec<DatasetManifest> = local_store::open_store()
-        .ok()
-        .map(|store| {
-            let mut resolver = DatasetResolver::new(&store);
-            store
-                .cache
-                .dataset_ids()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|id| {
-                    resolver
-                        .resolve(id)
-                        .ok()
-                        .map(|resolved| resolved.manifest.clone())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let store = match local_store::open_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return store_error(format, COMMAND, CONTRACT, request_id, None, &error);
+        }
+    };
+    let manifests = match overlay_validation_catalog(&store) {
+        Ok(manifests) => manifests,
+        Err(error) => {
+            return dataset_lookup_error_outcome(format, COMMAND, CONTRACT, request_id, error);
+        }
+    };
+    let resolver = OverlayResolver::new(&loaded.overlay, &manifests);
+    let mut selected = Vec::new();
+    for manifest in &manifests {
+        match resolver.resolve(manifest) {
+            Ok(Some(entry)) => selected.push((manifest, entry)),
+            Ok(None) => {}
+            Err(error) => {
+                return overlay_error_outcome(
+                    format,
+                    COMMAND,
+                    CONTRACT,
+                    request_id,
+                    OverlayLoadError {
+                        path: loaded.path.clone(),
+                        message: error.message(),
+                        did_you_mean: error.did_you_mean(),
+                    },
+                );
+            }
+        }
+    }
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     for (index, entry) in loaded.overlay.datasets.iter().enumerate() {
@@ -1432,14 +1497,11 @@ pub fn validate_manifest_outcome(format: OutputFormat, request_id: String) -> Ou
             )
         });
         let mut matched = Vec::new();
-        for manifest in &manifests {
-            let Some(found) = overlay_for(&loaded.overlay, manifest) else {
-                continue;
-            };
-            if !std::ptr::eq(found, entry) {
+        for (manifest, found) in &selected {
+            if !std::ptr::eq(*found, entry) {
                 continue;
             }
-            let mut applied = manifest.clone();
+            let mut applied = (*manifest).clone();
             if let Err(error) = apply_dataset_overlay(&mut applied, entry) {
                 return overlay_error_outcome(
                     format,
@@ -2986,6 +3048,169 @@ mod dataset_identity_tests {
         let (input, snapshot) = inventory(profile, snapshot_id, scope, present);
         persist_snapshot(&*store.cache, &input, &snapshot, captured_at_ms)
             .map_err(|error| error.to_string())
+    }
+
+    fn overlay_case_store() -> Result<Store, String> {
+        let store = memory_store();
+        let (input, upper) = inventory(
+            "demo",
+            "upper-scan",
+            Some(scan_scope(Some("PUBLIC"), Some("EVENTS"))),
+            true,
+        );
+        persist_snapshot(&*store.cache, &input, &upper, 1).map_err(|error| error.to_string())?;
+        let (input, mut lower) = inventory(
+            "demo",
+            "lower-scan",
+            Some(scan_scope(Some("PUBLIC"), Some("events"))),
+            true,
+        );
+        lower.datasets[0].id = "case-events-lower".to_owned();
+        lower.datasets[0].object = "events".to_owned();
+        persist_snapshot(&*store.cache, &input, &lower, 2).map_err(|error| error.to_string())?;
+        Ok(store)
+    }
+
+    fn mixed_case_overlay() -> Result<LoadedOverlay, String> {
+        Ok(LoadedOverlay {
+            path: "datasets.toml".to_owned(),
+            overlay: parse_overlay(
+                "[[datasets]]\ndatabase = \"DB\"\nschema = \"PUBLIC\"\nobject = \"Events\"\nrights_class = \"public\"\ndefault_limit = 7\nmax_rows_without_export = 70\n",
+            )
+            .map_err(|error| error.message())?,
+        })
+    }
+
+    #[test]
+    fn overlay_resolution_uses_current_inventory_across_independent_object_scans()
+    -> Result<(), String> {
+        let store = overlay_case_store()?;
+        let mut loaded = mixed_case_overlay()?;
+        let original = load_current_dataset(&store, CURRENT_DATASET)
+            .map_err(|_| "original uppercase dataset is unavailable".to_owned())?
+            .manifest;
+        let mut manifest = original.clone();
+        let error = apply_loaded_manifest_overlay(&store, &mut manifest, &loaded)
+            .err()
+            .ok_or_else(|| "a case-ambiguous overlay applied its policy".to_owned())?;
+        assert!(matches!(&error, DatasetLookupError::Overlay(error)
+            if error.message.contains("ambiguous")
+                && error.did_you_mean == vec!["case-events-lower", CURRENT_DATASET]));
+        assert_eq!(manifest, original, "no rights or limits change on refusal");
+        let refusal = dataset_lookup_error_outcome(
+            OutputFormat::Json,
+            "dataset.inspect",
+            "fsnow.dataset.inspect.v1",
+            "overlay-ambiguity".to_owned(),
+            error,
+        );
+        assert_eq!(refusal.status.code(), 2);
+
+        loaded.overlay.datasets[0].object = Some("EVENTS".to_owned());
+        assert_eq!(
+            apply_loaded_manifest_overlay(&store, &mut manifest, &loaded)
+                .map_err(|_| "exact selector did not recover".to_owned())?,
+            Some("datasets.toml".to_owned())
+        );
+        assert_eq!(manifest.rights_class, RightsClass::Public);
+        assert_eq!(manifest.default_limit, 7);
+        assert_eq!(manifest.max_rows_without_export, 70);
+        let mut sibling = load_current_dataset(&store, "case-events-lower")
+            .map_err(|_| "lowercase sibling is unavailable".to_owned())?
+            .manifest;
+        let sibling_before = sibling.clone();
+        assert!(
+            apply_loaded_manifest_overlay(&store, &mut sibling, &loaded)
+                .map_err(|_| "exact selector was not reserved to its target".to_owned())?
+                .is_none()
+        );
+        assert_eq!(sibling, sibling_before);
+        assert_eq!(
+            load_current_dataset(&store, CURRENT_DATASET)
+                .map_err(|_| "stored dataset is unavailable after overlay".to_owned())?
+                .manifest,
+            original,
+            "read-time overlays never rewrite the persisted scan"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_shorthand_ignores_a_case_sibling_retired_by_a_complete_scan()
+    -> Result<(), String> {
+        let store = overlay_case_store()?;
+        let loaded = mixed_case_overlay()?;
+        persist_inventory(
+            &store,
+            "demo",
+            "removed-lower",
+            3,
+            Some(scan_scope(Some("PUBLIC"), Some("events"))),
+            false,
+        )?;
+        let mut manifest = load_current_dataset(&store, CURRENT_DATASET)
+            .map_err(|_| "current uppercase dataset is unavailable".to_owned())?
+            .manifest;
+        assert_eq!(
+            apply_loaded_manifest_overlay(&store, &mut manifest, &loaded)
+                .map_err(|_| "retired historical sibling still blocked shorthand".to_owned())?,
+            Some("datasets.toml".to_owned())
+        );
+        assert_eq!(manifest.default_limit, 7);
+        assert_eq!(manifest.rights_class, RightsClass::Public);
+        assert!(
+            store
+                .cache
+                .dataset_manifest("case-events-lower")
+                .map_err(|error| error.to_string())?
+                .is_some(),
+            "the old manifest remains as history, but cannot affect current resolution"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_overlay_selectors_need_no_catalog_lookup() -> Result<(), String> {
+        let store = memory_store();
+        let mut loaded = mixed_case_overlay()?;
+        let mut manifest = fixture_snapshot("demo", CURRENT_DATASET).datasets.remove(0);
+        loaded.overlay.datasets[0].id = Some(CURRENT_DATASET.to_owned());
+        assert!(
+            apply_loaded_manifest_overlay(&store, &mut manifest, &loaded)
+                .map_err(|_| "exact id unnecessarily required a current inventory".to_owned())?
+                .is_some()
+        );
+        assert_eq!(manifest.default_limit, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_validation_keeps_case_siblings_with_incomplete_columns() -> Result<(), String> {
+        let store = overlay_case_store()?;
+        let loaded = mixed_case_overlay()?;
+        let mut scope = scan_scope(Some("PUBLIC"), Some("events"));
+        scope.columns_complete = Some(false);
+        let (input, mut incomplete) = inventory("demo", "incomplete-lower", Some(scope), true);
+        incomplete.datasets[0].id = "case-events-lower".to_owned();
+        incomplete.datasets[0].object = "events".to_owned();
+        persist_snapshot(&*store.cache, &input, &incomplete, 3)
+            .map_err(|error| error.to_string())?;
+        assert!(matches!(
+            load_current_dataset(&store, "case-events-lower"),
+            Err(DatasetLookupError::Corrupt(_))
+        ));
+        let catalog = overlay_validation_catalog(&store)
+            .map_err(|_| "validation inventory could not be composed".to_owned())?;
+        assert_eq!(catalog.len(), 2, "unqueryable objects still have identities");
+        let upper = catalog
+            .iter()
+            .find(|manifest| manifest.id == CURRENT_DATASET)
+            .ok_or_else(|| "validation lost the uppercase dataset".to_owned())?;
+        assert!(matches!(
+            OverlayResolver::new(&loaded.overlay, &catalog).resolve(upper),
+            Err(franken_snowflake_catalog::overlay::OverlayError::AmbiguousDataset { .. })
+        ));
+        Ok(())
     }
 
     #[test]

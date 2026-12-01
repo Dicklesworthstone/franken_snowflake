@@ -45,8 +45,8 @@ pub mod prelude {
         describe_operator_json_schema,
     };
     pub use crate::overlay::{
-        DatasetOverlay, FieldOverlay, ManifestOverlay, OverlayError, apply_dataset_overlay,
-        overlay_for, parse_overlay,
+        DatasetOverlay, FieldOverlay, ManifestOverlay, OverlayError, OverlayResolver,
+        apply_dataset_overlay, overlay_for, parse_overlay, resolve_overlay,
     };
     pub use crate::planner::{
         DatasetQueryRequest, PlanGuardrails, PlanMode, PlanRefusal, PlanWarning, PlannerLogLine,

@@ -20,9 +20,13 @@
 //! refused before anything else is read, and parse errors report a position,
 //! never the offending text.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Deserialize;
 
-use crate::model::{DatasetManifest, FieldRole, RightsClass, RoleConfidence, normalize_identifier};
+use crate::model::{
+    DatasetManifest, FieldRole, ObjectRef, RightsClass, RoleConfidence, normalize_identifier,
+};
 
 /// The overlay document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -44,8 +48,8 @@ pub struct DatasetOverlay {
     /// Dataset id, as `catalog scan` lists it.
     #[serde(default)]
     pub id: Option<String>,
-    /// Database identifier (matched ASCII case-insensitively, as unquoted
-    /// identifiers resolve).
+    /// Database identifier. Exact catalog spelling wins; an ASCII
+    /// case-insensitive shorthand must identify one current object.
     #[serde(default)]
     pub database: Option<String>,
     /// Schema identifier.
@@ -107,6 +111,34 @@ pub enum OverlayError {
         /// 0-based entry index.
         entry: usize,
     },
+    /// Two document entries name the same id or exact object identity.
+    DuplicateTarget {
+        /// 0-based index of the first entry.
+        first: usize,
+        /// 0-based index of the repeated entry.
+        entry: usize,
+    },
+    /// More than one equally specific overlay would apply to a dataset.
+    ConflictingTargets {
+        /// The dataset whose policy cannot be chosen safely.
+        dataset_id: String,
+        /// 0-based indices of the conflicting entries.
+        entries: Vec<usize>,
+    },
+    /// An inexact selector names multiple case-distinct catalog objects.
+    AmbiguousDataset {
+        /// 0-based entry index.
+        entry: usize,
+        /// Profile whose current inventory is ambiguous.
+        profile: String,
+        /// Dataset ids that can select an exact target.
+        did_you_mean: Vec<String>,
+    },
+    /// Case-insensitive matching needs the selected dataset's current inventory.
+    CatalogRequired {
+        /// Dataset missing from the supplied inventory.
+        dataset_id: String,
+    },
     /// A field names a column the dataset does not have.
     UnknownColumn {
         /// The dataset.
@@ -163,6 +195,18 @@ impl OverlayError {
             Self::NoTarget { entry } => format!(
                 "datasets[{entry}] names neither `id` nor all of `database`, `schema` and `object`"
             ),
+            Self::DuplicateTarget { first, entry } => format!(
+                "datasets[{entry}] repeats the target of datasets[{first}]; combine their corrections into one entry"
+            ),
+            Self::ConflictingTargets { dataset_id, entries } => format!(
+                "overlay entries {entries:?} all select dataset `{dataset_id}` with equal specificity; keep one entry or use its exact dataset id"
+            ),
+            Self::AmbiguousDataset { entry, profile, .. } => format!(
+                "datasets[{entry}] is ambiguous in profile `{profile}`; use a dataset id or exact catalog spelling for database, schema and object"
+            ),
+            Self::CatalogRequired { dataset_id } => format!(
+                "the current catalog for dataset `{dataset_id}` is required to resolve an inexact overlay selector; load its inventory or use its exact id"
+            ),
             Self::UnknownColumn {
                 dataset_id, column, ..
             } => format!("dataset `{dataset_id}` has no column `{column}`"),
@@ -183,12 +227,13 @@ impl OverlayError {
         }
     }
 
-    /// Close names for an unknown column.
+    /// Exact names or dataset ids that can resolve a refusal.
     #[must_use]
     pub fn did_you_mean(&self) -> Vec<String> {
         match self {
             Self::UnknownColumn { did_you_mean, .. }
-            | Self::AmbiguousColumn { did_you_mean, .. } => did_you_mean.clone(),
+            | Self::AmbiguousColumn { did_you_mean, .. }
+            | Self::AmbiguousDataset { did_you_mean, .. } => did_you_mean.clone(),
             Self::AmbiguousRole { columns, .. } => columns.clone(),
             _ => Vec::new(),
         }
@@ -210,18 +255,27 @@ fn role_name(role: FieldRole) -> &'static str {
 ///
 /// # Errors
 /// [`OverlayError::SecretLikeKey`] before anything else, then
-/// [`OverlayError::Invalid`] or [`OverlayError::NoTarget`].
+/// [`OverlayError::Invalid`], [`OverlayError::NoTarget`], or a duplicated target.
 pub fn parse_overlay(text: &str) -> Result<ManifestOverlay, OverlayError> {
     let table: toml::Table = toml::from_str(text).map_err(|error| invalid(text, &error))?;
     if let Some(key) = secret_like_key(&table, "") {
         return Err(OverlayError::SecretLikeKey { key });
     }
     let overlay: ManifestOverlay = toml::from_str(text).map_err(|error| invalid(text, &error))?;
+    let mut ids = BTreeMap::new();
+    let mut locations = BTreeMap::new();
     for (entry, dataset) in overlay.datasets.iter().enumerate() {
-        let located =
-            dataset.database.is_some() && dataset.schema.is_some() && dataset.object.is_some();
-        if dataset.id.is_none() && !located {
+        let first = if let Some(id) = dataset.id.as_deref().filter(|id| !id.is_empty()) {
+            ids.insert(id, entry)
+        } else if dataset.id.is_none()
+            && let Some(location) = overlay_location(dataset)
+        {
+            locations.insert(location, entry)
+        } else {
             return Err(OverlayError::NoTarget { entry });
+        };
+        if let Some(first) = first {
+            return Err(OverlayError::DuplicateTarget { first, entry });
         }
     }
     Ok(overlay)
@@ -278,29 +332,200 @@ fn secret_like_key(table: &toml::Table, prefix: &str) -> Option<String> {
     None
 }
 
-/// The overlay entry for `manifest`: by id first, then by
-/// database/schema/object (ASCII case-insensitive).
+/// Resolve dataset selectors against the current known inventory.
+///
+/// Id selectors take precedence over object selectors. Exact object spelling
+/// takes precedence over ASCII case-insensitive shorthand. A shorthand is only
+/// usable when it identifies one exact object in the selected profile, and an
+/// entry naming an existing exact object never spills into its case siblings.
+/// The inventory is indexed once for a batch such as `validate-manifest`.
+pub struct OverlayResolver<'o> {
+    overlay: &'o ManifestOverlay,
+    ids: BTreeMap<&'o str, Vec<usize>>,
+    locations: BTreeMap<ObjectRef, Vec<usize>>,
+    normalized_locations: BTreeMap<ObjectRef, Vec<usize>>,
+    targets: BTreeMap<(String, ObjectRef), BTreeMap<ObjectRef, BTreeSet<String>>>,
+}
+
+impl<'o> OverlayResolver<'o> {
+    /// Index the overlay and current dataset identities. Catalog entries from
+    /// another profile do not make a selector ambiguous in this profile.
+    #[must_use]
+    pub fn new(overlay: &'o ManifestOverlay, catalog: &[DatasetManifest]) -> Self {
+        let mut resolver = Self {
+            overlay,
+            ids: BTreeMap::new(),
+            locations: BTreeMap::new(),
+            normalized_locations: BTreeMap::new(),
+            targets: BTreeMap::new(),
+        };
+        for (index, entry) in overlay.datasets.iter().enumerate() {
+            if let Some(id) = entry.id.as_deref() {
+                resolver.ids.entry(id).or_default().push(index);
+            } else if let Some(location) = overlay_location(entry) {
+                resolver
+                    .normalized_locations
+                    .entry(normalized_location(&location))
+                    .or_default()
+                    .push(index);
+                resolver.locations.entry(location).or_default().push(index);
+            }
+        }
+        for manifest in catalog {
+            let location = manifest_location(manifest);
+            resolver
+                .targets
+                .entry((manifest.profile.clone(), normalized_location(&location)))
+                .or_default()
+                .entry(location)
+                .or_default()
+                .insert(manifest.id.clone());
+        }
+        resolver
+    }
+
+    /// Whether resolution needs the current inventory to judge shorthand.
+    /// Exact selectors and absent selectors can be resolved without loading it.
+    #[must_use]
+    pub fn requires_catalog(&self, manifest: &DatasetManifest) -> bool {
+        let location = manifest_location(manifest);
+        !self.ids.contains_key(manifest.id.as_str())
+            && !self.locations.contains_key(&location)
+            && self
+                .normalized_locations
+                .contains_key(&normalized_location(&location))
+    }
+
+    /// Resolve a dataset without mutating it. Callers must surface refusals
+    /// before applying any field, rights, or limit corrections.
+    ///
+    /// # Errors
+    /// Equally specific entries conflict, or a shorthand matches more than
+    /// one exact object identity in the current profile.
+    pub fn resolve(
+        &self,
+        manifest: &DatasetManifest,
+    ) -> Result<Option<&'o DatasetOverlay>, OverlayError> {
+        if let Some(indices) = self.ids.get(manifest.id.as_str()) {
+            return select_overlay(self.overlay, manifest, indices);
+        }
+        let location = manifest_location(manifest);
+        if let Some(indices) = self.locations.get(&location) {
+            return select_overlay(self.overlay, manifest, indices);
+        }
+        let normalized = normalized_location(&location);
+        let Some(indices) = self.normalized_locations.get(&normalized) else {
+            return Ok(None);
+        };
+        let targets = self
+            .targets
+            .get(&(manifest.profile.clone(), normalized))
+            .filter(|targets| targets.contains_key(&location))
+            .ok_or_else(|| OverlayError::CatalogRequired {
+                dataset_id: manifest.id.clone(),
+            })?;
+        let mut matching = Vec::new();
+        for index in indices {
+            let entry = &self.overlay.datasets[*index];
+            let Some(wanted) = overlay_location(entry) else {
+                continue;
+            };
+            // An exact selector belongs to its exact object, even when there
+            // is no overlay entry for the queried case-distinct sibling.
+            if targets.contains_key(&wanted) {
+                continue;
+            }
+            if targets.len() > 1 {
+                let mut candidates = BTreeSet::from([manifest.id.clone()]);
+                candidates.extend(targets.values().flatten().cloned());
+                return Err(OverlayError::AmbiguousDataset {
+                    entry: *index,
+                    profile: manifest.profile.clone(),
+                    did_you_mean: candidates.into_iter().collect(),
+                });
+            }
+            matching.push(*index);
+        }
+        select_overlay(self.overlay, manifest, &matching)
+    }
+}
+
+/// Resolve one dataset against a current catalog. Reuse [`OverlayResolver`]
+/// when checking many datasets.
+///
+/// # Errors
+/// Ambiguous dataset shorthand or conflicting overlay entries.
+pub fn resolve_overlay<'o>(
+    overlay: &'o ManifestOverlay,
+    manifest: &DatasetManifest,
+    catalog: &[DatasetManifest],
+) -> Result<Option<&'o DatasetOverlay>, OverlayError> {
+    OverlayResolver::new(overlay, catalog).resolve(manifest)
+}
+
+/// Compatibility lookup for an exact dataset id or exact object spelling.
+/// Missing and conflicting entries return `None`. Without a catalog this
+/// helper cannot prove an inexact selector safe; use [`resolve_overlay`] to
+/// retain unambiguous case-insensitive shorthand and receive typed refusals.
 #[must_use]
 pub fn overlay_for<'o>(
     overlay: &'o ManifestOverlay,
     manifest: &DatasetManifest,
 ) -> Option<&'o DatasetOverlay> {
-    overlay
+    let ids = overlay
         .datasets
         .iter()
-        .find(|entry| entry.id.as_deref() == Some(manifest.id.as_str()))
-        .or_else(|| {
-            overlay.datasets.iter().find(|entry| {
-                entry.id.is_none()
-                    && same_part(entry.database.as_deref(), &manifest.database)
-                    && same_part(entry.schema.as_deref(), &manifest.schema)
-                    && same_part(entry.object.as_deref(), &manifest.object)
-            })
-        })
+        .enumerate()
+        .filter(|(_, entry)| entry.id.as_deref() == Some(manifest.id.as_str()))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        return select_overlay(overlay, manifest, &ids).ok().flatten();
+    }
+    let location = manifest_location(manifest);
+    let locations = overlay
+        .datasets
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.id.is_none() && overlay_location(entry).as_ref() == Some(&location))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    select_overlay(overlay, manifest, &locations).ok().flatten()
 }
 
-fn same_part(wanted: Option<&str>, actual: &str) -> bool {
-    wanted.is_some_and(|wanted| wanted.eq_ignore_ascii_case(actual))
+fn select_overlay<'o>(
+    overlay: &'o ManifestOverlay,
+    manifest: &DatasetManifest,
+    indices: &[usize],
+) -> Result<Option<&'o DatasetOverlay>, OverlayError> {
+    match indices {
+        [] => Ok(None),
+        [index] => Ok(Some(&overlay.datasets[*index])),
+        _ => Err(OverlayError::ConflictingTargets {
+            dataset_id: manifest.id.clone(),
+            entries: indices.to_vec(),
+        }),
+    }
+}
+
+fn overlay_location(entry: &DatasetOverlay) -> Option<ObjectRef> {
+    Some(ObjectRef::new(
+        entry.database.as_deref().filter(|part| !part.is_empty())?,
+        entry.schema.as_deref().filter(|part| !part.is_empty())?,
+        entry.object.as_deref().filter(|part| !part.is_empty())?,
+    ))
+}
+
+fn manifest_location(manifest: &DatasetManifest) -> ObjectRef {
+    ObjectRef::new(&manifest.database, &manifest.schema, &manifest.object)
+}
+
+fn normalized_location(location: &ObjectRef) -> ObjectRef {
+    ObjectRef::new(
+        location.database.to_ascii_lowercase(),
+        location.schema.to_ascii_lowercase(),
+        location.name.to_ascii_lowercase(),
+    )
 }
 
 /// Apply one overlay entry. Assigned fields report
@@ -516,7 +741,9 @@ role = "known_at"
     fn an_overlay_reassigns_roles_and_limits_over_discovery() {
         let overlay = parse_overlay(OVERLAY).expect("valid overlay");
         let mut manifest = manifest();
-        let entry = overlay_for(&overlay, &manifest).expect("matched by location");
+        let entry = resolve_overlay(&overlay, &manifest, std::slice::from_ref(&manifest))
+            .expect("unambiguous location")
+            .expect("matched by location");
         apply_dataset_overlay(&mut manifest, entry).expect("applies");
         let entity = manifest
             .field_by_role(FieldRole::EntityKey)
@@ -770,6 +997,245 @@ role = "known_at"
             parse_overlay("").map(|overlay| overlay.datasets.len()),
             Ok(0)
         );
+    }
+
+    fn case_distinct_catalog() -> Vec<DatasetManifest> {
+        let upper = manifest();
+        let mut lower = upper.clone();
+        lower.id = "events-lower".to_owned();
+        lower.object = "events".to_owned();
+        vec![upper, lower]
+    }
+
+    #[test]
+    fn exact_object_selectors_keep_case_distinct_policies_separate() {
+        let mut overlay = parse_overlay(
+            r#"
+[[datasets]]
+database = "ANALYTICS"
+schema = "PUBLIC"
+object = "events"
+rights_class = "public"
+default_limit = 25
+max_rows_without_export = 250
+[[datasets.fields]]
+column = "ACCOUNT_REF"
+role = "entity_key"
+
+[[datasets]]
+database = "ANALYTICS"
+schema = "PUBLIC"
+object = "EVENTS"
+rights_class = "restricted"
+default_limit = 50
+max_rows_without_export = 500
+"#,
+        )
+        .expect("case-distinct targets");
+        let catalog = case_distinct_catalog();
+        for _ in 0..2 {
+            let resolver = OverlayResolver::new(&overlay, &catalog);
+            for (index, original) in catalog.iter().enumerate() {
+                let selected = resolver
+                    .resolve(original)
+                    .expect("exact selection")
+                    .expect("matching overlay");
+                let mut updated = original.clone();
+                apply_dataset_overlay(&mut updated, selected).expect("valid policy");
+                if index == 0 {
+                    assert_eq!(updated.default_limit, 50);
+                    assert_eq!(updated.max_rows_without_export, 500);
+                    assert_eq!(updated.rights_class, RightsClass::Restricted);
+                    assert_eq!(
+                        updated.field_by_role(FieldRole::EntityKey).map(|field| field.column.as_str()),
+                        Some("ENTITY_ID")
+                    );
+                } else {
+                    assert_eq!(updated.default_limit, 25);
+                    assert_eq!(updated.max_rows_without_export, 250);
+                    assert_eq!(updated.rights_class, RightsClass::Public);
+                    assert_eq!(
+                        updated.field_by_role(FieldRole::EntityKey).map(|field| field.column.as_str()),
+                        Some("ACCOUNT_REF")
+                    );
+                }
+            }
+            overlay.datasets.reverse();
+        }
+    }
+
+    #[test]
+    fn an_exact_selector_never_spills_into_an_unconfigured_case_sibling() {
+        let overlay = parse_overlay(
+            r#"[[datasets]]
+database = "ANALYTICS"
+schema = "PUBLIC"
+object = "events"
+default_limit = 3
+"#,
+        )
+        .expect("one exact selector");
+        let catalog = case_distinct_catalog();
+        let resolver = OverlayResolver::new(&overlay, &catalog);
+        assert!(resolver.resolve(&catalog[0]).expect("unselected sibling").is_none());
+        assert_eq!(
+            resolver
+                .resolve(&catalog[1])
+                .expect("exact target")
+                .and_then(|entry| entry.default_limit),
+            Some(3)
+        );
+        assert!(overlay_for(&overlay, &catalog[0]).is_none());
+    }
+
+    #[test]
+    fn ambiguous_dataset_shorthand_refuses_before_policy_changes_and_can_be_repaired() {
+        let mut overlay = parse_overlay(
+            r#"[[datasets]]
+database = "analytics"
+schema = "public"
+object = "EvEnTs"
+rights_class = "public"
+default_limit = 9
+max_rows_without_export = 900
+[[datasets.fields]]
+column = "ACCOUNT_REF"
+role = "entity_key"
+"#,
+        )
+        .expect("well-formed shorthand");
+        let catalog = case_distinct_catalog();
+        let resolver = OverlayResolver::new(&overlay, &catalog);
+        for original in &catalog {
+            let mut updated = original.clone();
+            let error = resolver
+                .resolve(&updated)
+                .and_then(|entry| match entry {
+                    Some(entry) => apply_dataset_overlay(&mut updated, entry),
+                    None => Ok(()),
+                })
+                .expect_err("case-distinct identities require an exact target");
+            assert!(matches!(error, OverlayError::AmbiguousDataset { entry: 0, .. }));
+            assert_eq!(
+                error.did_you_mean(),
+                vec!["analytics_public_events_b3_00".to_owned(), "events-lower".to_owned()]
+            );
+            assert_eq!(&updated, original, "no rights, limits or axes may be applied");
+        }
+        // Correcting the selector must immediately recover without altering or
+        // rescanning the stored dataset. An id is also safe across profiles.
+        overlay.datasets[0].id = Some(catalog[1].id.clone());
+        let resolver = OverlayResolver::new(&overlay, &catalog);
+        assert!(resolver.resolve(&catalog[0]).expect("other dataset").is_none());
+        let selected = resolver
+            .resolve(&catalog[1])
+            .expect("corrected selector")
+            .expect("exact id");
+        let mut repaired = catalog[1].clone();
+        apply_dataset_overlay(&mut repaired, selected).expect("repaired policy");
+        assert_eq!(repaired.default_limit, 9);
+        assert_eq!(repaired.max_rows_without_export, 900);
+        assert_eq!(repaired.rights_class, RightsClass::Public);
+    }
+
+    #[test]
+    fn unambiguous_shorthand_uses_only_the_current_profile_inventory() {
+        let overlay = parse_overlay(OVERLAY).expect("valid shorthand");
+        let mut catalog = case_distinct_catalog();
+        catalog[1].profile = "another-account".to_owned();
+        let selected = resolve_overlay(&overlay, &catalog[0], &catalog)
+            .expect("one object in this profile")
+            .expect("case-insensitive convenience remains available");
+        assert_eq!(selected.default_limit, Some(250));
+        // A catalog-free helper cannot establish that convenience safely.
+        assert!(overlay_for(&overlay, &catalog[0]).is_none());
+        let without_inventory = OverlayResolver::new(&overlay, &[]);
+        assert!(without_inventory.requires_catalog(&catalog[0]));
+        assert_eq!(
+            without_inventory.resolve(&catalog[0]),
+            Err(OverlayError::CatalogRequired {
+                dataset_id: catalog[0].id.clone()
+            })
+        );
+    }
+
+    #[test]
+    fn duplicate_targets_and_empty_target_components_are_refused_when_parsed() {
+        for document in [
+            "[[datasets]]\nid = \"same\"\n[[datasets]]\nid = \"same\"\n",
+            "[[datasets]]\ndatabase = \"A\"\nschema = \"B\"\nobject = \"C\"\n[[datasets]]\ndatabase = \"A\"\nschema = \"B\"\nobject = \"C\"\n",
+        ] {
+            assert_eq!(
+                parse_overlay(document),
+                Err(OverlayError::DuplicateTarget { first: 0, entry: 1 })
+            );
+        }
+        for document in [
+            "[[datasets]]\nid = \"\"\n",
+            "[[datasets]]\ndatabase = \"A\"\nschema = \"\"\nobject = \"C\"\n",
+        ] {
+            assert_eq!(parse_overlay(document), Err(OverlayError::NoTarget { entry: 0 }));
+        }
+    }
+
+    #[test]
+    fn equally_specific_shorthand_refuses_while_exact_spelling_and_id_take_precedence() {
+        let mut overlay = parse_overlay(
+            r#"[[datasets]]
+database = "analytics"
+schema = "public"
+object = "events"
+default_limit = 1
+
+[[datasets]]
+database = "Analytics"
+schema = "Public"
+object = "Events"
+default_limit = 2
+"#,
+        )
+        .expect("distinct shorthand selectors");
+        let original = manifest();
+        let catalog = vec![original.clone()];
+        assert_eq!(
+            resolve_overlay(&overlay, &original, &catalog),
+            Err(OverlayError::ConflictingTargets {
+                dataset_id: original.id.clone(),
+                entries: vec![0, 1],
+            })
+        );
+        overlay.datasets.push(DatasetOverlay {
+            database: Some(original.database.clone()),
+            schema: Some(original.schema.clone()),
+            object: Some(original.object.clone()),
+            default_limit: Some(3),
+            ..DatasetOverlay::default()
+        });
+        assert_eq!(
+            resolve_overlay(&overlay, &original, &catalog)
+                .expect("exact spelling wins")
+                .and_then(|entry| entry.default_limit),
+            Some(3)
+        );
+        overlay.datasets.push(DatasetOverlay {
+            id: Some(original.id.clone()),
+            default_limit: Some(4),
+            ..DatasetOverlay::default()
+        });
+        assert_eq!(
+            resolve_overlay(&overlay, &original, &catalog)
+                .expect("id wins")
+                .and_then(|entry| entry.default_limit),
+            Some(4)
+        );
+        // Programmatic callers can bypass parse_overlay, so the resolver also
+        // refuses duplicate ids instead of selecting by document order.
+        overlay.datasets.push(overlay.datasets[3].clone());
+        assert!(matches!(
+            resolve_overlay(&overlay, &original, &catalog),
+            Err(OverlayError::ConflictingTargets { entries, .. }) if entries == vec![3, 4]
+        ));
+        assert!(overlay_for(&overlay, &original).is_none());
     }
 
     #[test]
