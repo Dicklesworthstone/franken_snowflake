@@ -21,6 +21,9 @@
 use franken_snowflake_catalog::relations::{
     DEFAULT_VIEW_REFERENCE_LIMIT, MAX_VIEW_REFERENCE_LIMIT, RelationOptions,
 };
+use franken_snowflake_catalog::stage_formats::{
+    DEFAULT_STAGE_FORMAT_LIMIT, MAX_STAGE_FORMAT_LIMIT,
+};
 use franken_snowflake_core::error::SnowflakeErrorCode;
 use franken_snowflake_core::exit::ExitCode as CoreExitCode;
 use franken_snowflake_core::ids::RequestId;
@@ -893,6 +896,34 @@ fn parse_catalog(
                         }
                     },
                 };
+                let stage_format_limit = match value_after(args, "--max-stage-refs") {
+                    None
+                        if args.iter().any(|arg| {
+                            arg == "--max-stage-refs" || arg.starts_with("--max-stage-refs=")
+                        }) =>
+                    {
+                        return Err(missing_flag_value_outcome(output, "--max-stage-refs"));
+                    }
+                    None => DEFAULT_STAGE_FORMAT_LIMIT,
+                    Some(raw) => match raw.parse::<usize>() {
+                        Ok(limit) if limit <= MAX_STAGE_FORMAT_LIMIT => limit,
+                        _ => {
+                            return Err(usage_error(
+                                output,
+                                "catalog.scan",
+                                "fsnow.catalog.scan.v1",
+                                &format!(
+                                    "--max-stage-refs must be 0..={MAX_STAGE_FORMAT_LIMIT} (stages whose file formats are read, one statement each)"
+                                ),
+                                vec![
+                                    "franken-snowflake catalog scan <profile> --database <db> --schema <schema> --max-stage-refs 25 --json"
+                                        .to_string(),
+                                ],
+                                vec![],
+                            ));
+                        }
+                    },
+                };
                 Ok(Command::CatalogScan {
                     profile,
                     database,
@@ -900,6 +931,7 @@ fn parse_catalog(
                     require_live,
                     relations: RelationOptions {
                         view_reference_limit,
+                        stage_format_limit,
                         tags: has_flag(args, "--tags"),
                     },
                 })
@@ -2869,6 +2901,12 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "integer",
                 false,
                 "Views whose dependencies are read with GET_OBJECT_REFERENCES, one statement each (--max-view-refs, 0..=500, default 25; 0 skips)",
+            ),
+            input(
+                "max_stage_refs",
+                "integer",
+                false,
+                "Stages whose named or inline file formats are inspected with DESCRIBE STAGE, one statement each (--max-stage-refs, 0..=500, default 25; 0 skips)",
             ),
             input(
                 "tags",
@@ -5455,6 +5493,12 @@ fn catalog_scan_dispatch(
                             i64::try_from(relations.view_reference_limit).unwrap_or(i64::MAX),
                         ),
                     ),
+                    (
+                        "max_stage_refs",
+                        Json::Number(
+                            i64::try_from(relations.stage_format_limit).unwrap_or(i64::MAX),
+                        ),
+                    ),
                     ("tags", Json::Bool(relations.tags)),
                 ]),
             ),
@@ -6192,6 +6236,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--limit"
             | "--location"
             | "--max-file-size"
+            | "--max-stage-refs"
             | "--name"
             | "--out"
             | "--profile"
@@ -8469,6 +8514,60 @@ mod tests {
         };
         assert!(rendered.contains("Missing value for `--profile`."));
         assert!(!rendered.contains("\"profile_id\":\"--sql\""));
+    }
+
+    #[test]
+    fn catalog_stage_reference_limit_is_bounded_and_discoverable() -> Result<(), String> {
+        let base = || {
+            [
+                "catalog", "scan", "demo", "--database", "ANALYTICS", "--schema", "PUBLIC",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        for (raw, expected) in [(None, 25), (Some("0"), 0), (Some("1"), 1), (Some("500"), 500)] {
+            let mut args = base();
+            if let Some(raw) = raw {
+                args.extend(["--max-stage-refs".to_owned(), raw.to_owned()]);
+            }
+            let invocation = parse_invocation(args).map_err(|error| format!("{error:?}"))?;
+            let Command::CatalogScan { relations, .. } = invocation.command else {
+                return Err("expected catalog scan".to_owned());
+            };
+            assert_eq!(relations.stage_format_limit, expected);
+        }
+        for raw in ["", "501", "-1", "many", "18446744073709551616"] {
+            let mut args = base();
+            args.push(format!("--max-stage-refs={raw}"));
+            let refusal = parse_invocation(args).expect_err("invalid stage limit must refuse");
+            assert_eq!(refusal.status.code(), 64);
+        }
+        let mut missing = base();
+        missing.push("--max-stage-refs".to_owned());
+        assert!(parse_invocation(missing).is_err());
+        let documented = render_json(&input_schema_for("catalog.scan"));
+        assert!(documented.contains("max_stage_refs"), "{documented}");
+        assert!(documented.contains("--max-stage-refs"), "{documented}");
+        Ok(())
+    }
+
+    #[cfg(not(feature = "live"))]
+    #[test]
+    fn offline_catalog_scan_preserves_requested_stage_reference_limit() {
+        let outcome = execute(
+            [
+                "catalog", "scan", "demo", "--database", "ANALYTICS", "--schema", "PUBLIC",
+                "--max-stage-refs", "0", "--json",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
+        let Body::Envelope { envelope, .. } = outcome.body else {
+            panic!("expected catalog scan envelope");
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json(&envelope_json(&envelope))).unwrap();
+        assert_eq!(value["data"]["requested_relations"]["max_stage_refs"], 0);
     }
 
     #[test]

@@ -46,6 +46,11 @@ pub struct CatalogSnapshot {
     /// identity. Independent of whether the other relation sources succeeded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_format_inventory_complete: bool,
+    /// Stages whose full DESCRIBE response established a named or inline format.
+    /// An omitted stage (including in legacy snapshots) has unknown format
+    /// dependencies; a bounded or failed description cannot prove their absence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_formats_checked: Vec<ObjectRef>,
     /// Typed relations between catalog objects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<CatalogRelation>,
@@ -81,6 +86,7 @@ impl CatalogSnapshot {
             relations_discovered: false,
             stage_inventory_complete: false,
             file_format_inventory_complete: false,
+            stage_formats_checked: Vec::new(),
             relations: Vec::new(),
             primary_keys: Vec::new(),
             stages: Vec::new(),

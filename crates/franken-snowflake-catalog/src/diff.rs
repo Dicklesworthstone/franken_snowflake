@@ -241,6 +241,17 @@ fn covers_dataset(snapshot: &CatalogSnapshot, dataset: &DatasetManifest) -> bool
 }
 
 fn covers_relation(snapshot: &CatalogSnapshot, relation: &CatalogRelation) -> bool {
+    if let CatalogRelation::StageUsesFileFormat { stage, .. } = relation {
+        // An inventory listing alone says nothing about a stage's file format.
+        // Only a complete descriptor or proved removal of the stage can establish
+        // absence. Older snapshots did not collect these descriptions.
+        let described = snapshot.stage_formats_checked.contains(stage);
+        let removed = snapshot.stage_inventory_complete
+            && !snapshot.stages.iter().any(|entry| &entry.stage == stage);
+        if !described && !removed {
+            return false;
+        }
+    }
     let (owner, sources): (_, &[&str]) = match relation {
         CatalogRelation::ForeignKey { from, .. } => (
             from,
@@ -948,6 +959,47 @@ mod tests {
         assert_eq!(diff.summary.columns_removed, 1);
         assert_eq!(diff.summary.relations_removed, 1);
         assert!(diff.has_changes() && diff.is_breaking());
+    }
+
+    #[test]
+    fn stage_format_drift_requires_the_opposite_stage_description_or_proved_removal() {
+        use crate::model::{ObjectRef, StageEntry};
+        let stage = ObjectRef::new("DB", "PUBLIC", "RAW");
+        let edge = CatalogRelation::StageUsesFileFormat {
+            stage: stage.clone(),
+            file_format: ObjectRef::new("DB", "PUBLIC", "CSV_FORMAT"),
+        };
+        let mut named = CatalogSnapshot::empty(dummy_provenance("named"));
+        named.relations_discovered = true;
+        named.stage_inventory_complete = true;
+        named.stages.push(StageEntry {
+            stage: stage.clone(),
+            stage_type: None,
+            url: None,
+            region: None,
+            comment: None,
+        });
+        named.stage_formats_checked.push(stage.clone());
+        named.relations.push(edge.clone());
+        let mut unknown = named.clone();
+        unknown.stage_formats_checked.clear();
+        unknown.relations.clear();
+        for diff in [diff_snapshots(&named, &unknown), diff_snapshots(&unknown, &named)] {
+            assert!(diff.relations_added.is_empty());
+            assert!(diff.relations_removed.is_empty());
+            assert_eq!(diff.summary.unverified_differences, 1);
+        }
+        // A fully described inline format proves that the named dependency ended.
+        unknown.stage_formats_checked.push(stage);
+        let diff = diff_snapshots(&named, &unknown);
+        assert_eq!(diff.relations_removed, vec![edge.clone()]);
+        assert_eq!(diff.summary.unverified_differences, 0);
+        // A complete inventory also proves absence when the stage itself vanished.
+        unknown.stage_formats_checked.clear();
+        unknown.stages.clear();
+        let diff = diff_snapshots(&named, &unknown);
+        assert_eq!(diff.relations_removed, vec![edge]);
+        assert_eq!(diff.summary.unverified_differences, 0);
     }
 
     #[test]

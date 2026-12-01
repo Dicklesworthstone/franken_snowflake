@@ -438,6 +438,11 @@ mod fastmcp_surface {
                             "Views whose dependencies are read, one statement each (0-500, default 25; 0 skips).",
                             false,
                         ),
+                        ParamSpec::string(
+                            "max_stage_refs",
+                            "Stages whose named file formats are inspected with DESCRIBE STAGE, one statement each (0-500, default 25; 0 skips).",
+                            false,
+                        ),
                         ParamSpec::boolean(
                             "tags",
                             "Set true to also read tag assignments from SNOWFLAKE.ACCOUNT_USAGE.TAG_REFERENCES (needs GOVERNANCE_VIEWER; lags up to 2 h).",
@@ -811,6 +816,10 @@ mod fastmcp_surface {
                     }
                     if let Some(limit) = optional_string(arguments, "max_view_refs")? {
                         args.push("--max-view-refs".to_string());
+                        args.push(limit);
+                    }
+                    if let Some(limit) = optional_string(arguments, "max_stage_refs")? {
+                        args.push("--max-stage-refs".to_string());
                         args.push(limit);
                     }
                     if optional_bool(arguments, "tags")?.unwrap_or(false) {
@@ -1962,6 +1971,29 @@ mod fastmcp_surface {
                 }
             };
             assert_eq!(neither.code, McpErrorCode::InvalidParams);
+            Ok(())
+        }
+
+        #[test]
+        fn catalog_scan_forwards_the_stage_description_budget() -> Result<(), String> {
+            for limit in ["0", "25", "500"] {
+                let args = ReadVerb::CatalogScan
+                    .cli_args(&json!({
+                        "profile": "demo",
+                        "database": "DB",
+                        "schema": "PUBLIC",
+                        "max_stage_refs": limit,
+                    }))
+                    .map_err(|error| format!("{error:?}"))?;
+                assert!(
+                    args.windows(2).any(|pair| pair[0] == "--max-stage-refs" && pair[1] == limit),
+                    "{args:?}"
+                );
+            }
+            let defaults = ReadVerb::CatalogScan
+                .cli_args(&json!({"profile": "demo", "database": "DB", "schema": "PUBLIC"}))
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(!defaults.iter().any(|arg| arg == "--max-stage-refs"));
             Ok(())
         }
 

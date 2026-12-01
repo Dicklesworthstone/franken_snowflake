@@ -48,6 +48,10 @@ use franken_snowflake_catalog::relations::{
     RelationOptions, RelationOutcome, RelationSource, apply_relation_results,
     plan_relation_discovery,
 };
+use franken_snowflake_catalog::stage_formats::{
+    STAGE_FORMAT_DOCUMENTATION, STAGE_FORMAT_SOURCE, apply_stage_format_results,
+    plan_stage_format_discovery,
+};
 use franken_snowflake_core::cancel::{
     CancelKind, attempts_remote_cancel, cancel_outcome_kind, cancel_policy,
 };
@@ -1255,8 +1259,9 @@ fn scan_catalog(
         columns: columns.completed_view(),
     };
     let mut snapshot = build_snapshot_from_information_schema(&input, &discovery_tables);
+    let stage_format_limit = relation_options.stage_format_limit;
     let plan = plan_relation_discovery(&input, &snapshot, relation_options);
-    let relation_statements = plan.statements.len();
+    let mut relation_statements = plan.statements.len();
     let mut relation_polls = 0_u32;
     let mut relation_results = Vec::with_capacity(relation_statements);
     for statement in plan.statements {
@@ -1275,6 +1280,27 @@ fn scan_catalog(
         relation_results.push((statement, outcome));
     }
     apply_relation_results(&mut snapshot, plan.gaps, relation_results);
+    // Stage listings do not expose their configured file format. Inspect the
+    // bounded set selected from this fresh inventory before persisting it.
+    let stage_plan = plan_stage_format_discovery(&input, &snapshot, stage_format_limit);
+    relation_statements = relation_statements.saturating_add(stage_plan.statements.len());
+    let mut stage_results = Vec::with_capacity(stage_plan.statements.len());
+    for statement in stage_plan.statements {
+        let mut request = statement.request.clone();
+        apply_session(conn, &mut request);
+        let outcome = match execute_request(conn, request, None, None) {
+            Ok(execution) => {
+                relation_polls = relation_polls.saturating_add(execution.stats.polls);
+                RelationOutcome::Completed(execution.completed)
+            }
+            Err(error) if error.code == SnowflakeErrorCode::StatementFailed => {
+                RelationOutcome::Failed(error.message)
+            }
+            Err(error) => return Err(error),
+        };
+        stage_results.push((statement, outcome));
+    }
+    apply_stage_format_results(&mut snapshot, stage_plan.gaps, stage_results);
     let canonical = serde_json::to_string(&snapshot).map_err(|error| {
         SnowflakeError::new(
             SnowflakeErrorCode::Internal,
@@ -1539,6 +1565,9 @@ pub fn run_catalog_scan_outcome(
 
 /// The documentation URL of a relation source named in a gap.
 fn relation_source_documentation(source: &str) -> Option<&'static str> {
+    if source == STAGE_FORMAT_SOURCE {
+        return Some(STAGE_FORMAT_DOCUMENTATION);
+    }
     [
         RelationSource::PrimaryKeys,
         RelationSource::TableConstraints,
@@ -5858,24 +5887,131 @@ mod tests {
             )),
             empty(
                 "01b2c3d4-0000-0000-0000-00000000cc04",
-                &[("CONSTRAINT_NAME", "TEXT"), ("CONSTRAINT_TYPE", "TEXT")],
+                &[
+                    ("CONSTRAINT_CATALOG", "TEXT"),
+                    ("CONSTRAINT_SCHEMA", "TEXT"),
+                    ("CONSTRAINT_NAME", "TEXT"),
+                    ("TABLE_CATALOG", "TEXT"),
+                    ("TABLE_SCHEMA", "TEXT"),
+                    ("TABLE_NAME", "TEXT"),
+                    ("CONSTRAINT_TYPE", "TEXT"),
+                ],
             ),
             empty(
                 "01b2c3d4-0000-0000-0000-00000000cc05",
                 &[
+                    ("CONSTRAINT_CATALOG", "TEXT"),
+                    ("CONSTRAINT_SCHEMA", "TEXT"),
                     ("CONSTRAINT_NAME", "TEXT"),
+                    ("UNIQUE_CONSTRAINT_CATALOG", "TEXT"),
+                    ("UNIQUE_CONSTRAINT_SCHEMA", "TEXT"),
                     ("UNIQUE_CONSTRAINT_NAME", "TEXT"),
                 ],
             ),
             empty(
                 "01b2c3d4-0000-0000-0000-00000000cc06",
-                &[("STAGE_NAME", "TEXT")],
+                &[
+                    ("STAGE_CATALOG", "TEXT"),
+                    ("STAGE_SCHEMA", "TEXT"),
+                    ("STAGE_NAME", "TEXT"),
+                    ("STAGE_URL", "TEXT"),
+                    ("STAGE_REGION", "TEXT"),
+                    ("STAGE_TYPE", "TEXT"),
+                    ("COMMENT", "TEXT"),
+                ],
             ),
             empty(
                 "01b2c3d4-0000-0000-0000-00000000cc07",
-                &[("FILE_FORMAT_NAME", "TEXT")],
+                &[
+                    ("FILE_FORMAT_CATALOG", "TEXT"),
+                    ("FILE_FORMAT_SCHEMA", "TEXT"),
+                    ("FILE_FORMAT_NAME", "TEXT"),
+                    ("FILE_FORMAT_TYPE", "TEXT"),
+                    ("COMMENT", "TEXT"),
+                ],
             ),
         ]
+    }
+
+    fn stage_description(rows: &[(&str, &str, &str)]) -> CompletedStatement {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(parent, property, value)| vec![Some(*parent), Some(*property), Some(*value)])
+            .collect();
+        completed(
+            "01b2c3d4-0000-0000-0000-00000000cf01",
+            &[
+                ("parent_property", "TEXT"),
+                ("property", "TEXT"),
+                ("property_value", "TEXT"),
+            ],
+            &rows,
+        )
+    }
+
+    fn stage_scan_script(
+        stages: &[&str],
+        descriptions: Vec<Result<CompletedStatement, SnowflakeError>>,
+    ) -> Vec<Result<CompletedStatement, SnowflakeError>> {
+        let mut script = information_schema_script();
+        let rows: Vec<_> = stages
+            .iter()
+            .map(|name| {
+                vec![
+                    Some("ANALYTICS"),
+                    Some("PUBLIC"),
+                    Some(*name),
+                    None,
+                    None,
+                    Some("INTERNAL NAMED"),
+                    None,
+                ]
+            })
+            .collect();
+        script[5] = Ok(completed(
+            "01b2c3d4-0000-0000-0000-00000000cf02",
+            &[
+                ("STAGE_CATALOG", "TEXT"),
+                ("STAGE_SCHEMA", "TEXT"),
+                ("STAGE_NAME", "TEXT"),
+                ("STAGE_URL", "TEXT"),
+                ("STAGE_REGION", "TEXT"),
+                ("STAGE_TYPE", "TEXT"),
+                ("COMMENT", "TEXT"),
+            ],
+            &rows,
+        ));
+        script[6] = Ok(completed(
+            "01b2c3d4-0000-0000-0000-00000000cf03",
+            &[
+                ("FILE_FORMAT_CATALOG", "TEXT"),
+                ("FILE_FORMAT_SCHEMA", "TEXT"),
+                ("FILE_FORMAT_NAME", "TEXT"),
+                ("FILE_FORMAT_TYPE", "TEXT"),
+                ("COMMENT", "TEXT"),
+            ],
+            &[vec![
+                Some("ANALYTICS"),
+                Some("PUBLIC"),
+                Some(r#"Quoted"Format"#),
+                Some("CSV"),
+                None,
+            ]],
+        ));
+        script.extend(descriptions);
+        script
+    }
+
+    fn stored_stage_scan(profile: &str) -> (CatalogSnapshot, String) {
+        let store = local_store::open_store().unwrap();
+        let record = store
+            .cache
+            .latest_catalog_snapshot(profile, Some("ANALYTICS"), Some("PUBLIC"))
+            .unwrap()
+            .unwrap();
+        let canonical = record.payload.canonical;
+        let snapshot = serde_json::from_str(&canonical).unwrap();
+        (snapshot, canonical)
     }
 
     #[test]
@@ -6710,6 +6846,265 @@ mod tests {
             "{profile}"
         );
         assert_eq!(profile_script.submitted().len(), 1);
+    }
+
+    #[test]
+    fn catalog_scan_persists_stage_file_formats_for_cached_graphs() {
+        use franken_snowflake_catalog::model::{CatalogRelation, ObjectRef};
+
+        let description = stage_description(&[
+            ("STAGE_FILE_FORMAT", "FORMAT_NAME", r#""ANALYTICS"."PUBLIC"."Quoted""Format""#),
+            ("STAGE_CREDENTIALS", "AWS_SECRET_KEY", "discard-this-fixture-credential"),
+        ]);
+        let script = install(
+            "stage_named",
+            None,
+            None,
+            stage_scan_script(&["RAW"], vec![Ok(description)]),
+        );
+        let env = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "stage-named-scan".to_owned(),
+            "stage_named".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(env["outcome_kind"], "success", "{env}");
+        assert_eq!(env["data"]["relations"]["uses_file_format"], 1, "{env}");
+        assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
+        assert_eq!(env["budget_consumed"]["polls"], 8, "{env}");
+        let submitted = script.submitted();
+        assert_eq!(submitted.len(), 8);
+        assert_eq!(script.row_caps(), vec![None; 8]);
+        let descriptor = request_json(&submitted[7]);
+        assert_eq!(descriptor["statement"], r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."RAW""#);
+        assert_eq!(descriptor["database"], "ANALYTICS");
+        assert_eq!(descriptor["schema"], "PUBLIC");
+        assert_eq!(descriptor["warehouse"], "WH_TEST");
+        assert_eq!(descriptor["timeout"], 60);
+
+        let (snapshot, canonical) = stored_stage_scan("stage_named");
+        let stage = ObjectRef::new("ANALYTICS", "PUBLIC", "RAW");
+        assert_eq!(snapshot.stage_formats_checked, vec![stage.clone()]);
+        assert!(snapshot.relations.contains(&CatalogRelation::StageUsesFileFormat {
+            stage,
+            file_format: ObjectRef::new("ANALYTICS", "PUBLIC", r#"Quoted"Format"#),
+        }));
+        assert!(!canonical.contains("discard-this-fixture-credential"), "{canonical}");
+        assert!(!canonical.contains("AWS_SECRET_KEY"), "{canonical}");
+
+        let graph = envelope(run_catalog_graph_outcome(
+            OutputFormat::Json,
+            "stage-named-graph".to_owned(),
+            "stage_named".to_owned(),
+            Some("ANALYTICS".to_owned()),
+            Some("PUBLIC".to_owned()),
+            GraphOutput::Json,
+            false,
+        ));
+        assert_eq!(graph["ok"], true, "{graph}");
+        assert_eq!(graph["data_source"], "cache", "{graph}");
+        assert!(
+            graph["data"]["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["kind"] == "uses_file_format"),
+            "{graph}"
+        );
+        assert!(
+            graph["data"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["qualified_name"] == r#"ANALYTICS.PUBLIC.Quoted"Format"#),
+            "{graph}"
+        );
+        assert_eq!(script.submitted().len(), 8, "the graph reads the stored scan");
+    }
+
+    #[test]
+    fn inline_stage_format_records_checked_absence_of_a_named_edge() {
+        use franken_snowflake_catalog::model::{CatalogRelation, ObjectRef};
+
+        let script = install(
+            "stage_inline",
+            None,
+            None,
+            stage_scan_script(
+                &["RAW"],
+                vec![Ok(stage_description(&[("STAGE_FILE_FORMAT", "TYPE", "CSV")]))],
+            ),
+        );
+        let env = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "stage-inline-scan".to_owned(),
+            "stage_inline".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(env["outcome_kind"], "success", "{env}");
+        assert_eq!(env["data"]["relations"]["uses_file_format"], 0, "{env}");
+        let (snapshot, _) = stored_stage_scan("stage_inline");
+        assert_eq!(
+            snapshot.stage_formats_checked,
+            vec![ObjectRef::new("ANALYTICS", "PUBLIC", "RAW")]
+        );
+        assert!(!snapshot.relations.iter().any(|relation| {
+            matches!(relation, CatalogRelation::StageUsesFileFormat { .. })
+        }));
+        assert_eq!(script.submitted().len(), 8);
+    }
+
+    #[test]
+    fn zero_stage_reference_limit_skips_descriptions_without_claiming_coverage() {
+        let script = install(
+            "stage_skipped",
+            None,
+            None,
+            stage_scan_script(&["RAW"], Vec::new()),
+        );
+        let env = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "stage-skipped-scan".to_owned(),
+            "stage_skipped".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions {
+                stage_format_limit: 0,
+                ..RelationOptions::default()
+            },
+        ));
+        assert_eq!(env["outcome_kind"], "success", "{env}");
+        assert_eq!(script.submitted().len(), 7);
+        assert_eq!(script.remaining(), 0);
+        let (snapshot, _) = stored_stage_scan("stage_skipped");
+        assert!(snapshot.stage_formats_checked.is_empty());
+        assert!(snapshot.gaps.iter().any(|gap| {
+            gap.source == STAGE_FORMAT_SOURCE && gap.kind == DiscoveryGapKind::Skipped
+        }));
+    }
+
+    #[test]
+    fn refused_stage_description_keeps_the_base_catalog_as_partial_success() {
+        let script = install(
+            "stage_refused",
+            None,
+            None,
+            stage_scan_script(
+                &["RAW"],
+                vec![Err(SnowflakeError::new(
+                    SnowflakeErrorCode::StatementFailed,
+                    "Insufficient privileges to describe stage RAW",
+                ))],
+            ),
+        );
+        let outcome = run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "stage-refused-scan".to_owned(),
+            "stage_refused".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        );
+        assert_eq!(outcome.status, CoreExitCode::Findings);
+        let env = envelope(outcome);
+        assert_eq!(env["outcome_kind"], "partial_success", "{env}");
+        assert_eq!(env["data"]["dataset_count"], 1, "{env}");
+        assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
+        assert!(env["warnings"].to_string().contains(STAGE_FORMAT_DOCUMENTATION), "{env}");
+        let (snapshot, _) = stored_stage_scan("stage_refused");
+        assert_eq!(snapshot.datasets.len(), 1);
+        assert!(snapshot.stage_formats_checked.is_empty());
+        assert!(snapshot.gaps.iter().any(|gap| {
+            gap.source == STAGE_FORMAT_SOURCE && gap.kind == DiscoveryGapKind::Failed
+        }));
+        assert_eq!(script.submitted().len(), 8);
+    }
+
+    #[test]
+    fn malformed_or_truncated_stage_descriptions_cannot_create_edges_or_checked_proof() {
+        use franken_snowflake_catalog::model::CatalogRelation;
+
+        for (profile, truncated, expected_gap) in [
+            ("stage_malformed", false, DiscoveryGapKind::Unresolved),
+            ("stage_truncated", true, DiscoveryGapKind::Truncated),
+        ] {
+            let mut description = stage_description(&[
+                ("STAGE_FILE_FORMAT", "FORMAT_NAME", r#""ANALYTICS"."PUBLIC"."Quoted""Format""#),
+            ]);
+            if truncated {
+                description.total_partitions += 1;
+            } else {
+                description.result_set.result_set_meta_data.row_type[0].name = "OTHER".to_owned();
+            }
+            let script = install(
+                profile,
+                None,
+                None,
+                stage_scan_script(&["RAW"], vec![Ok(description)]),
+            );
+            let env = envelope(run_catalog_scan_outcome(
+                OutputFormat::Json,
+                format!("{profile}-scan"),
+                profile.to_owned(),
+                "ANALYTICS".to_owned(),
+                "PUBLIC".to_owned(),
+                false,
+                RelationOptions::default(),
+            ));
+            assert_eq!(env["ok"], true, "{env}");
+            assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
+            let (snapshot, _) = stored_stage_scan(profile);
+            assert!(snapshot.stage_formats_checked.is_empty());
+            assert!(!snapshot.relations.iter().any(|relation| {
+                matches!(relation, CatalogRelation::StageUsesFileFormat { .. })
+            }));
+            assert!(snapshot.gaps.iter().any(|gap| {
+                gap.source == STAGE_FORMAT_SOURCE && gap.kind == expected_gap
+            }));
+            assert_eq!(script.submitted().len(), 8);
+        }
+    }
+
+    #[test]
+    fn cancelled_stage_description_stops_before_the_next_stage_request() {
+        let script = install(
+            "stage_cancelled",
+            None,
+            None,
+            stage_scan_script(
+                &["A", "B"],
+                vec![
+                    Err(SnowflakeError::cancelled(CancelKind::User, "cancel stage scan")),
+                    Ok(stage_description(&[("STAGE_FILE_FORMAT", "TYPE", "CSV")])),
+                ],
+            ),
+        );
+        let env = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "stage-cancelled-scan".to_owned(),
+            "stage_cancelled".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(env["ok"], false, "{env}");
+        assert_eq!(env["outcome_kind"], "cancelled", "{env}");
+        let submitted = script.submitted();
+        assert_eq!(submitted.len(), 8);
+        assert_eq!(script.remaining(), 1, "the second descriptor was never submitted");
+        assert_eq!(
+            request_json(&submitted[7])["statement"],
+            r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."A""#
+        );
     }
 
     #[test]

@@ -127,6 +127,8 @@ impl RelationSource {
 pub struct RelationOptions {
     /// Views to read dependencies for, one statement each (0 skips them).
     pub view_reference_limit: usize,
+    /// Bounded DESCRIBE STAGE requests for named file formats (0 skips them).
+    pub stage_format_limit: usize,
     /// Read tag assignments from `SNOWFLAKE.ACCOUNT_USAGE.TAG_REFERENCES`.
     pub tags: bool,
 }
@@ -135,6 +137,7 @@ impl Default for RelationOptions {
     fn default() -> Self {
         Self {
             view_reference_limit: DEFAULT_VIEW_REFERENCE_LIMIT,
+            stage_format_limit: crate::stage_formats::DEFAULT_STAGE_FORMAT_LIMIT,
             tags: false,
         }
     }
@@ -360,6 +363,9 @@ pub fn apply_relation_results(
     plan_gaps: Vec<DiscoveryGap>,
     results: Vec<(RelationStatement, RelationOutcome)>,
 ) {
+    // A new relation pass cannot reuse descriptor coverage from an older
+    // inventory. Omitted or failed follow-up descriptions must remain unknown.
+    snapshot.stage_formats_checked.clear();
     let mut gaps = plan_gaps;
     let mut rows: BTreeMap<RelationSource, Vec<InformationSchemaRow>> = BTreeMap::new();
     let mut complete = BTreeMap::<RelationSource, bool>::new();
@@ -1051,7 +1057,7 @@ fn stage_for_location(
 }
 
 /// Resolve `[db.][schema.]name` against a default database and schema.
-fn parse_object_path(path: &str, database: &str, schema: &str) -> Option<ObjectRef> {
+pub(crate) fn parse_object_path(path: &str, database: &str, schema: &str) -> Option<ObjectRef> {
     let parts = split_identifier_path(path)?;
     match parts.as_slice() {
         [name] => Some(ObjectRef::new(database, schema, name.clone())),
@@ -1067,7 +1073,10 @@ fn parse_object_path(path: &str, database: &str, schema: &str) -> Option<ObjectR
 
 /// Split `a."b.c".d` into identifiers the way Snowflake resolves them: a
 /// double-quoted part keeps its exact text (`""` is one quote), an unquoted
-/// part is upper-cased. `None` for an empty part or stray quote.
+/// part is upper-cased. Unquoted parts must follow Snowflake's ASCII grammar;
+/// quoted parts preserve Unicode, punctuation and doubled quotes exactly.
+/// https://docs.snowflake.com/en/sql-reference/identifiers-syntax
+/// (consulted 2026-12-01).
 fn split_identifier_path(path: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut chars = path.trim().chars().peekable();
@@ -1086,11 +1095,17 @@ fn split_identifier_path(path: &str) -> Option<Vec<String>> {
                 }
             }
         } else {
+            if !chars
+                .peek()
+                .is_some_and(|first| first.is_ascii_alphabetic() || *first == '_')
+            {
+                return None;
+            }
             while let Some(&character) = chars.peek() {
                 if character == '.' {
                     break;
                 }
-                if character == '"' {
+                if !(character.is_ascii_alphanumeric() || matches!(character, '_' | '$')) {
                     return None;
                 }
                 part.push(character.to_ascii_uppercase());
@@ -1565,6 +1580,7 @@ mod tests {
             RelationOptions {
                 view_reference_limit: 1,
                 tags: true,
+                ..RelationOptions::default()
             },
         );
         let views = bounded
@@ -2086,6 +2102,70 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_relation_pass_invalidates_prior_stage_descriptor_coverage() {
+        let input = input("DB", "PUBLIC");
+        for limit in [0, 1] {
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            apply_relation_results(&mut snapshot, plan.gaps.clone(), results(&plan));
+            snapshot.stage_formats_checked = snapshot
+                .stages
+                .iter()
+                .map(|entry| entry.stage.clone())
+                .collect();
+            snapshot.relations.push(CatalogRelation::StageUsesFileFormat {
+                stage: ObjectRef::new("DB", "PUBLIC", "RAW_ARCHIVE"),
+                file_format: ObjectRef::new("DB", "PUBLIC", "OLD_FORMAT"),
+            });
+
+            apply_relation_results(&mut snapshot, plan.gaps.clone(), results(&plan));
+            assert!(snapshot.stage_formats_checked.is_empty());
+            assert_eq!(snapshot.stages.len(), 2);
+            assert!(snapshot.stage_inventory_complete);
+            let followup = crate::stage_formats::plan_stage_format_discovery(
+                &input,
+                &snapshot,
+                limit,
+            );
+            let descriptions = followup
+                .statements
+                .into_iter()
+                .map(|statement| {
+                    (
+                        statement,
+                        RelationOutcome::Completed(completed(
+                            &["PARENT_PROPERTY", "PROPERTY", "PROPERTY_VALUE"],
+                            vec![vec![Some("STAGE_FILE_FORMAT"), Some("TYPE"), Some("CSV")]],
+                        )),
+                    )
+                })
+                .collect();
+            crate::stage_formats::apply_stage_format_results(
+                &mut snapshot,
+                followup.gaps,
+                descriptions,
+            );
+            assert_eq!(snapshot.stage_formats_checked.len(), limit);
+            assert!(!snapshot
+                .stage_formats_checked
+                .contains(&ObjectRef::new("DB", "PUBLIC", "RAW_ARCHIVE")));
+            assert!(!snapshot.relations.iter().any(|relation| matches!(
+                relation,
+                CatalogRelation::StageUsesFileFormat { .. }
+            )));
+            assert!(snapshot.gaps.iter().any(|gap| {
+                gap.source == crate::stage_formats::STAGE_FORMAT_SOURCE
+                    && gap.kind
+                        == if limit == 0 {
+                            DiscoveryGapKind::Skipped
+                        } else {
+                            DiscoveryGapKind::Truncated
+                        }
+            }));
+        }
+    }
+
+    #[test]
     fn stage_and_format_completeness_requires_every_row_and_usable_identity() {
         for source in [RelationSource::Stages, RelationSource::FileFormats] {
             let columns = match source {
@@ -2310,6 +2390,7 @@ mod tests {
             RelationOptions {
                 view_reference_limit: DEFAULT_VIEW_REFERENCE_LIMIT,
                 tags: true,
+                ..RelationOptions::default()
             },
         );
         let mut results = results(&plan);
@@ -2373,6 +2454,7 @@ mod tests {
             RelationOptions {
                 view_reference_limit: 0,
                 tags: true,
+                ..RelationOptions::default()
             },
         );
         let tag_columns = [
@@ -2438,6 +2520,64 @@ mod tests {
                 .any(|gap| gap.source == "object_references"
                     && gap.kind == DiscoveryGapKind::Skipped)
         );
+    }
+
+    #[test]
+    fn unquoted_identifier_paths_reject_invalid_snowflake_names() {
+        for invalid in [
+            "",
+            "9format",
+            "$format",
+            "schema.9format",
+            "schema.$format",
+            "schema.format name",
+            "schema .format",
+            "schema. format",
+            "schema.\tformat",
+            "schema.\nformat",
+            "schema.format;DROP",
+            "schema.format--comment",
+            "schema.format/*comment*/",
+            "schema.format/name",
+            "schema.café",
+            "数据库.schema.format",
+            "schema..format",
+            "schema.format.",
+            "a.b.c.d",
+        ] {
+            assert_eq!(parse_object_path(invalid, "DB", "PUBLIC"), None, "{invalid:?}");
+        }
+        assert_eq!(
+            parse_object_path("_db.schema2.my$format_3", "DB", "PUBLIC"),
+            Some(ObjectRef::new("_DB", "SCHEMA2", "MY$FORMAT_3"))
+        );
+        assert_eq!(
+            parse_object_path("  schema.format  ", "DB", "PUBLIC"),
+            Some(ObjectRef::new("DB", "SCHEMA", "FORMAT"))
+        );
+    }
+
+    #[test]
+    fn quoted_identifier_paths_keep_exact_unicode_punctuation_and_quotes() {
+        assert_eq!(
+            parse_object_path(r#""数据库"."MiX.ed"."a\b""c""#, "DB", "PUBLIC"),
+            Some(ObjectRef::new("数据库", "MiX.ed", r#"a\b"c"#))
+        );
+        assert_eq!(
+            parse_object_path(r#""format; with space""#, "DB", "PUBLIC"),
+            Some(ObjectRef::new("DB", "PUBLIC", "format; with space"))
+        );
+        assert_eq!(
+            parse_object_path(r#""fmt""#, "DB", "PUBLIC"),
+            Some(ObjectRef::new("DB", "PUBLIC", "fmt"))
+        );
+        assert_eq!(
+            parse_object_path("fmt", "DB", "PUBLIC"),
+            Some(ObjectRef::new("DB", "PUBLIC", "FMT"))
+        );
+        for invalid in [r#""open"#, r#""closed"suffix"#, r#""""#, r#"schema."x" y"#] {
+            assert_eq!(parse_object_path(invalid, "DB", "PUBLIC"), None, "{invalid:?}");
+        }
     }
 
     #[test]

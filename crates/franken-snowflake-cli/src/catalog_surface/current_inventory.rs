@@ -421,6 +421,7 @@ pub fn current_catalog_snapshot(
         }
     }
     let mut relations = BTreeSet::new();
+    let mut contradicted_stage_formats = BTreeSet::new();
     let mut keys = BTreeSet::<PrimaryKey>::new();
     let mut tags = BTreeSet::<TagAssignment>::new();
     for (source_index, source) in sources.iter().enumerate() {
@@ -445,6 +446,11 @@ pub fn current_catalog_snapshot(
             }
             let (target, kind) = relation_target(relation);
             if let Some(removal_source) = retired_reference(&current, target, kind, source_index) {
+                if stage_owned {
+                    // The old descriptor still names this format. Suppressing a
+                    // contradicted edge does not prove the stage changed format.
+                    contradicted_stage_formats.insert(owner.clone());
+                }
                 contributors.insert(removal_source);
                 view.gaps.push(DiscoveryGap {
                     source: "catalog_inventory".to_owned(),
@@ -458,6 +464,14 @@ pub fn current_catalog_snapshot(
             }
             contributors.insert(source_index);
             relations.insert(relation.clone());
+        }
+        for stage in &snapshot.stage_formats_checked {
+            if selected_stages.contains(stage)
+                && !contradicted_stage_formats.contains(stage)
+                && current.stages.get(stage).is_some_and(|(winner, _)| *winner == source_index)
+            {
+                view.stage_formats_checked.push(stage.clone());
+            }
         }
         for key in &snapshot.primary_keys {
             if included_objects.contains(&key.object)
@@ -503,6 +517,8 @@ pub fn current_catalog_snapshot(
         }
     }
     view.relations = relations.into_iter().collect();
+    view.stage_formats_checked.sort();
+    view.stage_formats_checked.dedup();
     view.primary_keys = keys.into_iter().collect();
     view.tags = tags.into_iter().collect();
     view.datasets.sort_by(|left, right| left.id.cmp(&right.id));
@@ -1162,6 +1178,60 @@ mod tests {
             current.gaps.is_empty(),
             "repaired older gaps must not survive a superseding scan"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_format_target_does_not_turn_an_old_stage_description_into_absence_proof()
+    -> Result<(), String> {
+        let store = memory_store();
+        let stage = ObjectRef::new("DB", "STAGING", "RAW");
+        let file_format = ObjectRef::new("DB", "FORMATS", "CSV_FORMAT");
+        let edge = CatalogRelation::StageUsesFileFormat {
+            stage: stage.clone(),
+            file_format: file_format.clone(),
+        };
+        let mut formats = scan("demo", "formats-initial", "DB", Some("FORMATS"), &[]);
+        formats.1.file_formats.push(FileFormatEntry {
+            file_format,
+            format_type: Some("CSV".into()),
+            comment: None,
+        });
+        persist(&store, &formats, 1)?;
+        let mut stages = scan("demo", "stage-described", "DB", Some("STAGING"), &[]);
+        stages.1.stages.push(StageEntry {
+            stage: stage.clone(),
+            stage_type: None,
+            url: None,
+            region: None,
+            comment: None,
+        });
+        stages.1.stage_formats_checked.push(stage.clone());
+        stages.1.relations.push(edge.clone());
+        persist(&store, &stages, 2)?;
+        let (before, _) = view(&store, "demo", None, None)?;
+        assert_eq!(before.relations, vec![edge.clone()]);
+        assert_eq!(before.stage_formats_checked, vec![stage.clone()]);
+
+        persist(&store, &scan("demo", "formats-removed", "DB", Some("FORMATS"), &[]), 3)?;
+        let (unknown, _) = view(&store, "demo", None, None)?;
+        assert_eq!(unknown.stages.len(), 1);
+        assert!(unknown.relations.is_empty());
+        assert!(unknown.stage_formats_checked.is_empty());
+        assert!(unknown.gaps.iter().any(|gap| gap.source == "catalog_inventory"));
+        let diff = unknown.diff_from(&before);
+        assert!(diff.relations_removed.is_empty());
+        assert_eq!(diff.summary.unverified_differences, 1);
+
+        // A later complete inline description can establish the edge's removal.
+        let mut inline = scan("demo", "stage-inline", "DB", Some("STAGING"), &[]);
+        inline.1.stages = stages.1.stages.clone();
+        inline.1.stage_formats_checked.push(stage);
+        persist(&store, &inline, 4)?;
+        let (after, _) = view(&store, "demo", None, None)?;
+        let diff = after.diff_from(&before);
+        assert_eq!(diff.relations_removed, vec![edge]);
+        assert_eq!(diff.summary.unverified_differences, 0);
         Ok(())
     }
 

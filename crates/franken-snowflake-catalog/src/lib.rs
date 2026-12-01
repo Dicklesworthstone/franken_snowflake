@@ -19,6 +19,7 @@ pub mod planner;
 pub mod predicate;
 pub mod relations;
 pub mod search;
+pub mod stage_formats;
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,6 +62,11 @@ pub mod prelude {
     pub use crate::relations::{
         RelationOptions, RelationOutcome, RelationPlan, RelationSource, RelationStatement,
         apply_relation_results, plan_relation_discovery,
+    };
+    pub use crate::stage_formats::{
+        DEFAULT_STAGE_FORMAT_LIMIT, MAX_STAGE_FORMAT_LIMIT, STAGE_FORMAT_DOCUMENTATION,
+        STAGE_FORMAT_SOURCE, StageFormatPlan, StageFormatStatement, apply_stage_format_results,
+        plan_stage_format_discovery,
     };
     pub use crate::search::{
         DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchField, SearchHit, SearchMatch,
