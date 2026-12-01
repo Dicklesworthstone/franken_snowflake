@@ -204,17 +204,20 @@ async fn recover_dropped_submit<T: StatementTransport>(
     };
     if response.status == StatusClass::Running
         && let Ok(status) = serde_json::from_slice::<crate::response::QueryStatus>(&response.body)
-        && !status.statement_handle.as_str().is_empty()
-        && status
-            .statement_handle
-            .as_str()
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && valid_statement_handle(&status.statement_handle)
     {
         let _ = client
             .cancel_orphaned_statement(cx, auth, status.statement_handle)
             .await;
     }
+}
+
+fn valid_statement_handle(handle: &StatementHandle) -> bool {
+    !handle.is_empty()
+        && handle
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 /// Remote cancels of dropped statements still in flight (see
@@ -602,6 +605,14 @@ pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
     poll_plan: PollPlan,
     mut observer: Option<&mut dyn DriverObserver>,
 ) -> (SnowflakeOutcome<MultiStatementResult>, DriverStats) {
+    // The CLI pins this count to the number of parsed statements. A zero
+    // parameter is Snowflake's variable-count mode for library callers.
+    let expected_count = request
+        .parameters
+        .as_ref()
+        .and_then(|params| params.get("MULTI_STATEMENT_COUNT"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .filter(|count| *count > 0);
     let mut stats = DriverStats::default();
     let parent = match drive(
         cx,
@@ -627,7 +638,7 @@ pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
     let handles = parent
         .result_set
         .statement_handles
-        .clone()
+        .as_deref()
         .unwrap_or_default();
     if handles.is_empty() {
         return (
@@ -638,13 +649,38 @@ pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
             stats,
         );
     }
+    if expected_count.is_some_and(|count| count != handles.len()) {
+        return (
+            SnowflakeOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "the number of child statement handles does not match MULTI_STATEMENT_COUNT",
+            )),
+            stats,
+        );
+    }
+    // Validate the entire inventory before the first GET. A repeated child
+    // would otherwise attribute the same rows to two different SQL statements.
+    let mut seen = std::collections::HashSet::with_capacity(handles.len());
+    if handles.iter().any(|handle| {
+        !valid_statement_handle(handle)
+            || handle == &parent.statement_handle
+            || !seen.insert(handle)
+    }) {
+        return (
+            SnowflakeOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "invalid or repeated child identity in the multi-statement response",
+            )),
+            stats,
+        );
+    }
     let mut statements = Vec::with_capacity(handles.len());
     for handle in handles {
         match drive(
             cx,
             client,
             auth,
-            Start::Handle(handle),
+            Start::Handle(handle.clone()),
             poll_plan,
             &mut stats,
             StatementHooks {
@@ -2618,6 +2654,47 @@ mod tests {
             assert_eq!(error.code, SnowflakeErrorCode::UpstreamError);
             assert!(transport.polled.borrow().is_empty());
         });
+    }
+
+    #[test]
+    fn a_malformed_batch_inventory_is_rejected_before_any_child_poll() {
+        const PARENT: &str = "01b2c3d4-0000-0000-0000-0000000000a0";
+        const FIRST: &str = "01b2c3d4-0000-0000-0000-0000000000a1";
+        const SECOND: &str = "01b2c3d4-0000-0000-0000-0000000000a2";
+        for handles in [
+            vec![FIRST],
+            vec![FIRST, SECOND, "extra"],
+            vec![FIRST, FIRST],
+            vec![FIRST, PARENT],
+            vec![FIRST, ""],
+            vec![FIRST, "bad/handle"],
+        ] {
+            asupersync::test_utils::run_test(move || async move {
+                let mut request = SubmitStatementRequest::new("select 1; select 2");
+                request.parameters = Some(BTreeMap::from([(
+                    "MULTI_STATEMENT_COUNT".to_owned(),
+                    "2".to_owned(),
+                )]));
+                let transport = FakeTransport::new(Scripted::Ok(
+                    StatusClass::Completed,
+                    multi_parent(&handles),
+                ));
+                let (outcome, stats) = run_multi_statement_hooked(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut fake_auth(),
+                    request,
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(5),
+                    None,
+                )
+                .await;
+                assert!(matches!(outcome, SnowflakeOutcome::Err(error)
+                    if error.code == SnowflakeErrorCode::UpstreamError));
+                assert!(transport.polled.borrow().is_empty());
+                assert_eq!(stats.polls, 0);
+            });
+        }
     }
 
     #[test]
