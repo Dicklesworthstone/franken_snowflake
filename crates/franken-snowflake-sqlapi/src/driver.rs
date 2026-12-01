@@ -674,9 +674,13 @@ pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
             stats,
         );
     }
+    // Snowflake completes the parent after executing the entire SQL batch.
+    // Child GETs read its results. Include their poll and partition counts in
+    // diagnostics, but keep the parent's execution time for the cost receipt.
+    let batch_execution = stats.execution;
     let mut statements = Vec::with_capacity(handles.len());
     for handle in handles {
-        match drive(
+        let outcome = drive(
             cx,
             client,
             auth,
@@ -690,8 +694,9 @@ pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
                     .map(|observer| &mut **observer as &mut dyn DriverObserver),
             },
         )
-        .await
-        {
+        .await;
+        stats.execution = batch_execution;
+        match outcome {
             SnowflakeOutcome::Ok(done) => statements.push(done),
             SnowflakeOutcome::Err(error) => return (SnowflakeOutcome::err(error), stats),
             SnowflakeOutcome::Cancelled(reason) => {
@@ -4676,6 +4681,48 @@ mod tests {
         lab.scheduler.lock().schedule(task, 0);
         lab.run_until_idle();
         (lab, slot)
+    }
+
+    #[test]
+    fn batch_execution_time_excludes_child_result_retrieval() {
+        const FIRST: &str = "01b2c3d4-0000-0000-0000-0000000000a1";
+        const SECOND: &str = "01b2c3d4-0000-0000-0000-0000000000a2";
+        let mut lab = LabRuntime::new(LabConfig::new(0xba7c4).max_steps(1_000));
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let slot = std::sync::Arc::new(Mutex::new(None));
+        let filled = std::sync::Arc::clone(&slot);
+        let (task, _handle) = lab
+            .state
+            .create_task(region, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("active lab task");
+                let mut transport = ExecutionBoundTransport::new(
+                    Some(Duration::from_secs(3)),
+                    Scripted::Ok(StatusClass::Completed, multi_parent(&[FIRST, SECOND])),
+                );
+                transport.poll_delay = Some(Duration::from_secs(1));
+                let (outcome, stats) = Box::pin(run_multi_statement_hooked(
+                    &cx,
+                    &transport,
+                    &mut fake_auth(),
+                    SubmitStatementRequest::new("select 1; select 2"),
+                    SubmitQueryParams::default(),
+                    PollPlan::default(),
+                    None,
+                ))
+                .await;
+                assert!(matches!(outcome, SnowflakeOutcome::Ok(_)));
+                *filled.lock().expect("batch stats") = Some(stats);
+            })
+            .expect("spawn batch");
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_idle();
+        for elapsed in [3_000_000_000, 1_000_000_000, 1_000_000_000] {
+            lab.advance_time(elapsed);
+            lab.run_until_idle();
+        }
+        let stats = slot.lock().expect("batch stats").take().expect("completed");
+        assert_eq!(stats.polls, 2);
+        assert_eq!(stats.execution, Some(Duration::from_secs(3)));
     }
 
     #[test]
