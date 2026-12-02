@@ -170,6 +170,8 @@ pub(crate) mod frankenpandas {
     #[serde(rename_all = "snake_case")]
     pub enum SnowflakeLogicalType {
         Fixed,
+        /// Exact decimal floating point, retained as text rather than binary64.
+        Decfloat,
         Real,
         Text,
         Boolean,
@@ -189,8 +191,10 @@ pub(crate) mod frankenpandas {
             match base.to_ascii_uppercase().as_str() {
                 "FIXED" | "NUMBER" | "DECIMAL" | "NUMERIC" | "INT" | "INTEGER" | "BIGINT"
                 | "SMALLINT" | "TINYINT" | "BYTEINT" => Self::Fixed,
-                "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION"
-                | "DECFLOAT" => Self::Real,
+                "DECFLOAT" => Self::Decfloat,
+                "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" => {
+                    Self::Real
+                }
                 "TEXT" | "STRING" | "VARCHAR" | "CHAR" | "CHARACTER" => Self::Text,
                 "BOOLEAN" | "BOOL" => Self::Boolean,
                 "DATE" => Self::Date,
@@ -231,7 +235,7 @@ pub(crate) mod frankenpandas {
                 {
                     Self::Int64
                 }
-                SnowflakeLogicalType::Fixed => Self::DecimalString,
+                SnowflakeLogicalType::Fixed | SnowflakeLogicalType::Decfloat => Self::DecimalString,
                 SnowflakeLogicalType::Real => Self::Float64,
                 SnowflakeLogicalType::Boolean => Self::Bool,
                 SnowflakeLogicalType::Date
@@ -442,6 +446,15 @@ pub(crate) mod frankenpandas {
                 }
                 Scalar::Utf8(text.to_owned())
             }
+            SnowflakeLogicalType::Decfloat => {
+                if !is_decfloat_decimal(text) {
+                    return Err(decode_error(
+                        source,
+                        "DECFLOAT must be a finite decimal string with an optional exponent",
+                    ));
+                }
+                Scalar::Utf8(text.to_owned())
+            }
             SnowflakeLogicalType::Real => {
                 let value = text
                     .parse::<f64>()
@@ -554,6 +567,29 @@ pub(crate) mod frankenpandas {
             return is_integer_decimal_with_optional_zero_fraction(text);
         }
         is_decimal_string(text)
+    }
+
+    /// Validate the same finite decimal/exponent grammar as the core typed
+    /// codec, without parsing or normalizing through a binary float. DECFLOAT
+    /// has a variable scale, so a column's scale does not constrain its cells.
+    /// Snowflake excludes NaN and infinities from DECFLOAT:
+    /// <https://docs.snowflake.com/en/sql-reference/data-types-numeric#decfloat>
+    /// (consulted 2026-12-01).
+    pub(crate) fn is_decfloat_decimal(text: &str) -> bool {
+        let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+            None => (unsigned, None),
+        };
+        let digits =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        let mantissa_ok = match mantissa.split_once('.') {
+            Some((whole, fraction)) => digits(whole) && digits(fraction),
+            None => digits(mantissa),
+        };
+        let exponent_ok = exponent
+            .is_none_or(|exponent| digits(exponent.strip_prefix(['-', '+']).unwrap_or(exponent)));
+        mantissa_ok && exponent_ok
     }
 
     fn is_integer_decimal_with_optional_zero_fraction(text: &str) -> bool {
@@ -690,6 +726,12 @@ pub(crate) mod frankenpandas {
                     SnowflakeLogicalType::Real,
                     FrameStorageKind::Float64,
                     DType::Float64,
+                ),
+                (
+                    col("DEC", "DECFLOAT").with_precision(38),
+                    SnowflakeLogicalType::Decfloat,
+                    FrameStorageKind::DecimalString,
+                    DType::Utf8,
                 ),
                 (
                     col("E", "TEXT"),
@@ -1074,6 +1116,10 @@ pub(crate) mod frankenpandas {
             assert_eq!(
                 SnowflakeLogicalType::from_snowflake_type("FLOAT(53)"),
                 SnowflakeLogicalType::Real
+            );
+            assert_eq!(
+                SnowflakeLogicalType::from_snowflake_type(" decfloat(38) "),
+                SnowflakeLogicalType::Decfloat
             );
         }
     }

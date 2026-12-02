@@ -39,9 +39,10 @@ fn golden_path() -> Option<PathBuf> {
 /// excluded: by scale and precision it lands Int64 or DecimalString.
 fn required_dtype(snowflake_type: &str) -> Option<DType> {
     match snowflake_type.to_ascii_uppercase().as_str() {
-        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "DECFLOAT" => {
+        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" => {
             Some(DType::Float64)
         }
+        "DECFLOAT" => Some(DType::Utf8),
         "BOOLEAN" | "BOOL" => Some(DType::Bool),
         "DATE" | "TIME" | "TIMESTAMP_NTZ" | "DATETIME" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => {
             Some(DType::Datetime64)

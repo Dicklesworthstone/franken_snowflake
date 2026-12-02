@@ -4,7 +4,7 @@ use fp_types::{DType, Scalar};
 use crate::frankenpandas::{
     FrameColumn, FrameColumnMeta, FrameError, FrameMissingKind, FrameResult, FrameStorageKind,
     FrankenPandasFrame, SnowflakeColumn, SnowflakeLogicalType, days_to_nanos, decode_error,
-    is_even_hex, is_fixed_decimal, seconds_to_nanos,
+    is_decfloat_decimal, is_even_hex, is_fixed_decimal, seconds_to_nanos,
 };
 
 /// A raw result partition referencing uncompressed `jsonv2` bytes directly.
@@ -989,6 +989,15 @@ fn feed_cell(
                 return Err(decode_error(
                     source,
                     "FIXED/NUMBER must be a decimal string",
+                ));
+            }
+            b.push_str(text);
+        }
+        (ColumnBuilderKind::Utf8(b), SnowflakeLogicalType::Decfloat) => {
+            if !is_decfloat_decimal(text) {
+                return Err(decode_error(
+                    source,
+                    "DECFLOAT must be a finite decimal string with an optional exponent",
                 ));
             }
             b.push_str(text);
