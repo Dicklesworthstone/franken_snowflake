@@ -588,9 +588,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             // sink, and do not let a transport error hide that cancellation.
             let reason = match &fetched {
                 TransportOutcome::Cancelled(reason) => Some(reason.clone()),
-                TransportOutcome::Ok(_) | TransportOutcome::Err(_)
-                    if cx.checkpoint().is_err() =>
-                {
+                TransportOutcome::Ok(_) | TransportOutcome::Err(_) if cx.checkpoint().is_err() => {
                     Some(cancel_reason_or(cx, CancelReason::parent_cancelled))
                 }
                 _ => None,
@@ -4501,7 +4499,11 @@ mod tests {
     fn partition_stream_cleans_up_fetch_cancellation_before_delivering_late_data() {
         asupersync::test_utils::run_test(|| async {
             for (response, cancel_in_flight, expected_kind) in [
-                (Err(AsupersyncClientError::Cancelled), true, CancelKind::User),
+                (
+                    Err(AsupersyncClientError::Cancelled),
+                    true,
+                    CancelKind::User,
+                ),
                 (ok_json(200, r#"[["late data"]]"#), true, CancelKind::User),
                 (network_error(), true, CancelKind::User),
                 (
@@ -4531,12 +4533,9 @@ mod tests {
                 assert_eq!(requests[0].method, Method::Get);
                 assert_eq!(requests[1].method, Method::Post);
                 assert!(requests[1].url.ends_with("/stmt-stream/cancel"));
-                assert!(
-                    requests[1]
-                        .timeout
-                        .is_some_and(|limit| !limit.is_zero()
-                            && limit <= DEFAULT_CANCEL_ATTEMPT_TIMEOUT)
-                );
+                assert!(requests[1].timeout.is_some_and(
+                    |limit| !limit.is_zero() && limit <= DEFAULT_CANCEL_ATTEMPT_TIMEOUT
+                ));
             }
         });
     }
@@ -4570,8 +4569,7 @@ mod tests {
                 let requests = client.client.requests();
                 assert_eq!(requests.len(), expected_requests);
                 assert!(requests.iter().all(|request| {
-                    request.method == Method::Post
-                        && request.url.ends_with("/stmt-stream/cancel")
+                    request.method == Method::Post && request.url.ends_with("/stmt-stream/cancel")
                 }));
             }
         });
@@ -4658,8 +4656,7 @@ mod tests {
                 let requests = client.client.requests();
                 assert_eq!(requests.len(), if seed { 1 } else { 2 });
                 assert!(requests.last().is_some_and(|request| {
-                    request.method == Method::Post
-                        && request.url.ends_with("/stmt-stream/cancel")
+                    request.method == Method::Post && request.url.ends_with("/stmt-stream/cancel")
                 }));
             }
         });

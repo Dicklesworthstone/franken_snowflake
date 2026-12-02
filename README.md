@@ -538,6 +538,17 @@ named object under another profile creates a separate id. In dataset mode,
 `--profile` must match the dataset's recorded profile; omitting it uses that
 recorded profile.
 
+Catalog scans also bind metadata to a fingerprint of the configured account,
+user, and role. Dataset queries, exports, executed dataset profiles, and TUI
+queries check that binding against the connection that will submit the statement.
+Changing those settings (including a dataset query's `--role` override) requires
+a new scan under the intended profile settings, or removing the conflicting
+override; otherwise execution returns `FSNOW-7002` with a rescan command before
+submitting SQL. Credential rotation, warehouse changes, database/schema defaults,
+and query budgets do not invalidate the binding. Snapshots from before source
+binding remain available for offline inspection and planning, but require a
+rescan before catalog-derived execution.
+
 **Upgrading an existing catalog:** older releases generated ids without the
 profile. Those ids now return `FSNOW-7002`, because another profile's scan may
 already have overwritten their cached source. Run `catalog scan` for the intended

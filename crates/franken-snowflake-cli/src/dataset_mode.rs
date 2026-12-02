@@ -286,7 +286,7 @@ fn plan_dataset_for(
         export_mode: export_max_rows.is_some(),
         confirmation_token: None,
         warehouse: None,
-        profile_fingerprint: format!("profile:{profile}"),
+        profile_fingerprint: dataset.manifest.provenance.profile_fingerprint.clone(),
         command_id: command_id.to_owned(),
         trace_id: request_id.to_owned(),
     };

@@ -255,6 +255,11 @@ pub fn run_query_outcome(
             .with_progress(options.progress),
         Err(error) => return fail(&error, profile),
     };
+    if let Some(expected) = &options.catalog_profile_fingerprint
+        && let Err(error) = conn.require_catalog_target(expected)
+    {
+        return fail(&error, profile);
+    }
     match execute(&conn, sql, request_options) {
         Ok(rows) => {
             if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
@@ -814,6 +819,9 @@ pub fn run_dataset_query_outcome(
     };
     // Every planner binding becomes a positional SQL API binding; values never
     // enter the SQL text.
+    if let Err(error) = conn.require_catalog_target(&manifest.provenance.profile_fingerprint) {
+        return fail(&error);
+    }
     let request_options = QueryRequestOptions::for_dataset(&planned.plan);
     let rows = match execute(&conn, &planned.plan.sql, request_options) {
         Ok(rows) => {
@@ -1216,16 +1224,17 @@ fn scan_catalog(
     relation_options: RelationOptions,
 ) -> Result<ScanResult, SnowflakeError> {
     let now_ms = local_store::now_unix_ms();
+    let profile_fingerprint = conn.catalog_profile_fingerprint();
     let snapshot_id = format!(
         "snap-{}",
         &local_store::blake3_hex(&format!(
-            "{profile}|{database}|{}|{now_ms}",
+            "{profile}|{profile_fingerprint}|{database}|{}|{now_ms}",
             schema.unwrap_or("*")
         ))[..24]
     );
     let input = CatalogDiscoveryInput {
         profile_id: profile.to_owned(),
-        profile_fingerprint: format!("profile:{}", &local_store::blake3_hex(profile)[..16]),
+        profile_fingerprint,
         database: Some(database.to_owned()),
         schema: schema.map(str::to_owned),
         object: None,
@@ -1880,6 +1889,9 @@ pub fn dataset_profile_execute_outcome(
         Ok(conn) => conn.tagged("dataset.profile", &request_id),
         Err(error) => return fail(&error),
     };
+    if let Err(error) = conn.require_catalog_target(&plan.profile_fingerprint) {
+        return fail(&error);
+    }
     let rows = match execute(&conn, &plan.sql, QueryRequestOptions::default()) {
         Ok(rows) => rows,
         Err(error) => {
@@ -2141,6 +2153,12 @@ pub fn export_run_outcome(
             .with_progress(spec.progress),
         Err(error) => return fail(&error),
     };
+    if let Some(planned) = &planned
+        && let Err(error) =
+            conn.require_catalog_target(&planned.dataset.manifest.provenance.profile_fingerprint)
+    {
+        return fail(&error);
+    }
     let max_rows = match planned.as_ref().and_then(|planned| planned.export_max_rows) {
         Some(max_rows) => max_rows,
         None => match export_max_rows(spec.max_rows.as_deref(), &profile) {
@@ -3514,6 +3532,57 @@ struct LiveConn {
 }
 
 impl LiveConn {
+    /// Bind catalog metadata to its configured source and authority. Credential
+    /// rotation, warehouse selection and row/time budgets do not change that
+    /// identity. Database/schema are carried by each fully qualified dataset.
+    /// An array makes the hash independent of serde_json's map feature flags.
+    /// No raw account/user/role values or credential material are persisted.
+    fn catalog_profile_fingerprint(&self) -> String {
+        let canonical = serde_json::json!([
+            "fsnow.catalog_target.v1",
+            self.account,
+            self.user,
+            self.role,
+        ]);
+        format!(
+            "catalog-target-v1:{}",
+            local_store::blake3_hex(&canonical.to_string())
+        )
+    }
+
+    /// A profile label is mutable configuration, not proof that the current
+    /// connection addresses the source whose columns and axes were discovered.
+    /// Refuse before any query or advisory warehouse probe when that binding
+    /// changed or when an older snapshot never recorded it.
+    fn require_catalog_target(&self, expected: &str) -> Result<(), SnowflakeError> {
+        if expected == self.catalog_profile_fingerprint() {
+            return Ok(());
+        }
+        let reason = if expected.starts_with("catalog-target-v1:") {
+            "the profile's account, user or role differs from the cached catalog source"
+        } else {
+            "the cached catalog predates source binding and cannot identify its account, user and role"
+        };
+        let mut error = SnowflakeError::new(
+            SnowflakeErrorCode::MetadataError,
+            format!(
+                "{reason}; remove conflicting session overrides or configure the intended profile settings and rescan before executing a catalog-derived query"
+            ),
+        );
+        let mut command = format!(
+            "franken-snowflake catalog scan {} --database {}",
+            crate::shell_argument(&self.profile),
+            crate::shell_argument(self.database.as_deref().unwrap_or("<db>")),
+        );
+        if let Some(schema) = &self.schema {
+            command.push_str(&format!(" --schema {}", crate::shell_argument(schema)));
+        }
+        command.push_str(" --json");
+        error.safe_next_commands = vec![command.clone()];
+        error.repair_commands = vec![command];
+        Err(error)
+    }
+
     /// The settings used by this connection, without any credential material.
     /// Confirmation verification uses this same instance before submission.
     fn confirmation_target(&self) -> local_store::WriteConfirmationTarget {
@@ -5533,6 +5602,9 @@ mod test_support {
 
     struct ScriptedProfile {
         profile: String,
+        account: String,
+        user: String,
+        role: Option<String>,
         database: Option<String>,
         schema: Option<String>,
         script: Script,
@@ -5560,6 +5632,9 @@ mod test_support {
         SCRIPTED.with(|slot| {
             *slot.borrow_mut() = Some(ScriptedProfile {
                 profile: profile.to_owned(),
+                account: "xy12345.us-east-1".to_owned(),
+                user: "SVC_TEST".to_owned(),
+                role: None,
                 database: database.map(str::to_owned),
                 schema: schema.map(str::to_owned),
                 script: script.clone(),
@@ -5568,15 +5643,25 @@ mod test_support {
         script
     }
 
+    pub(super) fn set_catalog_target(account: &str, user: &str, role: Option<&str>) {
+        SCRIPTED.with(|slot| {
+            if let Some(scripted) = slot.borrow_mut().as_mut() {
+                scripted.account = account.to_owned();
+                scripted.user = user.to_owned();
+                scripted.role = role.map(str::to_owned);
+            }
+        });
+    }
+
     pub(super) fn scripted_conn(profile: &str, overrides: &SessionOverrides) -> Option<LiveConn> {
         SCRIPTED.with(|slot| {
             let slot = slot.borrow();
             let scripted = slot.as_ref().filter(|entry| entry.profile == profile)?;
-            let account = "xy12345.us-east-1";
+            let account = &scripted.account;
             Some(LiveConn {
                 profile: profile.to_owned(),
                 account: account.to_owned(),
-                user: "SVC_TEST".to_owned(),
+                user: scripted.user.clone(),
                 warehouse: overrides
                     .warehouse
                     .clone()
@@ -5586,7 +5671,7 @@ mod test_support {
                     .clone()
                     .or_else(|| scripted.database.clone()),
                 schema: overrides.schema.clone().or_else(|| scripted.schema.clone()),
-                role: overrides.role.clone(),
+                role: overrides.role.clone().or_else(|| scripted.role.clone()),
                 statement_timeout_seconds: overrides
                     .statement_timeout
                     .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECONDS),
@@ -6931,6 +7016,180 @@ mod tests {
             "{profile}"
         );
         assert_eq!(profile_script.submitted().len(), 1);
+    }
+
+    #[test]
+    fn catalog_source_binding_refuses_repointed_profiles_before_submission() {
+        let profile = "catalog_source_binding";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "bound-source-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(scan["ok"], true, "{scan}");
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (snapshot, canonical) = stored_stage_scan(profile);
+        assert!(
+            snapshot
+                .provenance
+                .profile_fingerprint
+                .starts_with("catalog-target-v1:")
+        );
+        assert!(!canonical.contains("xy12345.us-east-1"));
+        assert!(!canonical.contains("SVC_TEST"));
+
+        for (account, user, role) in [
+            ("another-account", "SVC_TEST", None),
+            ("xy12345.us-east-1", "OTHER_USER", None),
+            ("xy12345.us-east-1", "SVC_TEST", Some("OTHER_ROLE")),
+        ] {
+            let script = install(profile, None, None, Vec::new());
+            test_support::set_catalog_target(account, user, role);
+            let spec = crate::dataset_mode::DatasetQuerySpec {
+                dataset_id: dataset_id.clone(),
+                limit: Some("5".to_owned()),
+                ..Default::default()
+            };
+            let query = envelope(run_dataset_query_outcome(
+                OutputFormat::Json,
+                "bound-source-query".to_owned(),
+                spec,
+                &QueryRunOptions::default(),
+            ));
+            assert_eq!(query["ok"], false, "{query}");
+            assert_eq!(query["error"]["code"], "FSNOW-7002", "{query}");
+            assert!(query["repair_commands"][0].as_str().is_some_and(|command| {
+                command.contains("catalog scan") && command.contains("ANALYTICS")
+            }));
+            let stats = envelope(dataset_profile_execute_outcome(
+                OutputFormat::Json,
+                "bound-source-stats".to_owned(),
+                dataset_id.clone(),
+            ));
+            assert_eq!(stats["error"]["code"], "FSNOW-7002", "{stats}");
+            assert!(
+                script.submitted().is_empty(),
+                "no query or warehouse probe may run"
+            );
+        }
+
+        // An explicit role override changes the submitting authority too.
+        let script = install(profile, None, None, Vec::new());
+        let query = envelope(run_dataset_query_outcome(
+            OutputFormat::Json,
+            "bound-source-role-override".to_owned(),
+            crate::dataset_mode::DatasetQuerySpec {
+                dataset_id,
+                ..Default::default()
+            },
+            &QueryRunOptions {
+                role: Some("ANALYST".to_owned()),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(query["error"]["code"], "FSNOW-7002", "{query}");
+        assert!(script.submitted().is_empty());
+    }
+
+    #[test]
+    fn catalog_source_binding_accepts_a_matching_role_override() {
+        let profile = "catalog_source_role";
+        install(profile, None, None, information_schema_script());
+        let before = test_support::scripted_conn(profile, &SessionOverrides::default())
+            .expect("scripted profile")
+            .catalog_profile_fingerprint();
+        test_support::set_catalog_target("xy12345.us-east-1", "SVC_TEST", Some("ANALYST"));
+        let rescan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "source-after-role-change".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(rescan["ok"], true, "{rescan}");
+        let (after, _) = stored_stage_scan(profile);
+        assert_ne!(before, after.provenance.profile_fingerprint);
+        let dataset_id = rescan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .expect("rescanned dataset id");
+        let script = install(
+            profile,
+            None,
+            None,
+            vec![Ok(completed(
+                "01b2c3d4-0000-0000-0000-00000000ab01",
+                &[("ENTITY_ID", "TEXT")],
+                &[vec![Some("ENTITY123")]],
+            ))],
+        );
+        test_support::set_catalog_target("xy12345.us-east-1", "SVC_TEST", Some("ANALYST"));
+        let query = envelope(run_dataset_query_outcome(
+            OutputFormat::Json,
+            "matching-role-override".to_owned(),
+            crate::dataset_mode::DatasetQuerySpec {
+                dataset_id: dataset_id.to_owned(),
+                select: vec!["ENTITY_ID".to_owned()],
+                ..Default::default()
+            },
+            &QueryRunOptions {
+                role: Some("ANALYST".to_owned()),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(query["ok"], true, "{query}");
+        let submitted = script.submitted();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(request_json(&submitted[0])["role"], "ANALYST");
+    }
+
+    #[test]
+    fn catalog_source_binding_allows_rotation_and_operational_overrides() -> Result<(), String> {
+        let script = install("catalog_identity", None, None, Vec::new());
+        let mut conn = LiveConn::resolve("catalog_identity", &SessionOverrides::default())
+            .map_err(|error| error.to_string())?;
+        let expected = conn.catalog_profile_fingerprint();
+        conn.warehouse = "OTHER_WH".to_owned();
+        conn.database = Some("OTHER_DEFAULT_DB".to_owned());
+        conn.schema = Some("OTHER_DEFAULT_SCHEMA".to_owned());
+        conn.statement_timeout_seconds = 30;
+        conn.max_polls = 2;
+        conn.auth_profile = build_auth_profile("ROTATED_CREDENTIAL_HANDLE", "oauth_bearer")
+            .map_err(|error| error.to_string())?;
+        conn.require_catalog_target(&expected)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(conn.catalog_profile_fingerprint(), expected);
+        assert!(script.submitted().is_empty());
+
+        // Embedded TUI queries use the same connection guard. Old snapshots
+        // remain browsable, but cannot silently authorize a live submission.
+        let query = envelope(run_query_outcome(
+            OutputFormat::Json,
+            "legacy-catalog-query".to_owned(),
+            "catalog_identity".to_owned(),
+            "SELECT 1",
+            &QueryRunOptions {
+                catalog_profile_fingerprint: Some("profile:legacy".to_owned()),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(query["error"]["code"], "FSNOW-7002", "{query}");
+        assert!(
+            query["error"]["message"]
+                .as_str()
+                .is_some_and(|message| { message.contains("predates source binding") })
+        );
+        assert!(script.submitted().is_empty());
+        Ok(())
     }
 
     #[test]

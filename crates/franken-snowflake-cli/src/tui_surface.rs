@@ -154,11 +154,16 @@ pub fn launch_outcome(
     }
     let dataset_count = snapshot.datasets.len();
     let column_count = snapshot.columns.len();
-    let app = SnowflakeTuiApp::from_catalog_snapshot(&snapshot);
+    let mut app = SnowflakeTuiApp::from_catalog_snapshot(&snapshot);
+    app.query.profile_id = Some(profile.clone());
+    app.query.profile_fingerprint = snapshot.provenance.profile_fingerprint.clone();
     let run_result = {
         #[cfg(feature = "live")]
         {
-            let executor = build_query_executor(profile.clone());
+            let executor = build_query_executor(
+                profile.clone(),
+                snapshot.provenance.profile_fingerprint.clone(),
+            );
             run_terminal_with_executor(app, Some(executor))
         }
         #[cfg(not(feature = "live"))]
@@ -220,7 +225,10 @@ pub fn launch_outcome(
 /// operator raises the cancel flag, and renders compact result lines for the
 /// log pane.
 #[cfg(feature = "live")]
-fn build_query_executor(profile: String) -> franken_snowflake_tui::QueryExecutor {
+fn build_query_executor(
+    profile: String,
+    profile_fingerprint: String,
+) -> franken_snowflake_tui::QueryExecutor {
     std::sync::Arc::new(
         move |sql: &str,
               bindings: &BTreeMap<String, TypedBinding>,
@@ -236,6 +244,7 @@ fn build_query_executor(profile: String) -> franken_snowflake_tui::QueryExecutor
             }];
             }
             let options = crate::QueryRunOptions {
+                catalog_profile_fingerprint: Some(profile_fingerprint.clone()),
                 bindings_json: serde_json::to_string(bindings).ok(),
                 ..crate::QueryRunOptions::default()
             };

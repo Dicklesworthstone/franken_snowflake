@@ -215,6 +215,9 @@ struct Invocation {
 /// ignored. Every field is honored by the live path or rejected up front.
 #[derive(Debug, Default)]
 struct QueryRunOptions {
+    /// Source binding for embedded callers that planned against cached metadata.
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    catalog_profile_fingerprint: Option<String>,
     bindings_env: Option<String>,
     query_tag: Option<String>,
     /// Row emit cap for the envelope (default [`live::ROW_EMIT_CAP`]).
@@ -1481,6 +1484,7 @@ fn dataset_spec(
 
 fn query_run_options(args: &[String]) -> QueryRunOptions {
     QueryRunOptions {
+        catalog_profile_fingerprint: None,
         bindings_env: value_after(args, "--bindings-env"),
         query_tag: value_after(args, "--query-tag"),
         limit: value_after(args, "--limit"),

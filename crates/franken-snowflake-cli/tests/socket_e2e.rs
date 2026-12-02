@@ -3233,6 +3233,63 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
         query.context()
     );
 
+    // Reusing the same profile label with another principal or authority must
+    // not submit SQL planned from the old catalog. Exercise persisted metadata,
+    // the process boundary, and the actual live connection resolver.
+    let rebound_out = h.dir.join("rebound.csv");
+    let rebound_out_arg = rebound_out.to_str().expect("export destination");
+    for (key, value) in [
+        ("FRANKEN_SNOWFLAKE_SOCK_USER", "ANOTHER_USER"),
+        ("FRANKEN_SNOWFLAKE_SOCK_ROLE", "ANOTHER_ROLE"),
+        ("FRANKEN_SNOWFLAKE_SOCK_ACCOUNT", "another-account"),
+    ] {
+        for args in [
+            vec!["query", "run", "--dataset", dataset_id.as_str(), "--json"],
+            vec![
+                "dataset",
+                "profile",
+                dataset_id.as_str(),
+                "--execute",
+                "--json",
+            ],
+            vec![
+                "export",
+                "run",
+                "--dataset",
+                dataset_id.as_str(),
+                "--format",
+                "csv",
+                "--out",
+                rebound_out_arg,
+                "--json",
+            ],
+        ] {
+            let rejected = h.finish(
+                &args,
+                h.command(server.port, &args)
+                    .env(key, value)
+                    .output()
+                    .expect("spawn"),
+            );
+            assert_eq!(rejected.exit, 7, "{}", rejected.context());
+            assert_eq!(rejected.envelope["error"]["code"], "FSNOW-7002");
+            assert!(
+                rejected.envelope["repair_commands"][0]
+                    .as_str()
+                    .is_some_and(|command| command.contains("catalog scan"))
+            );
+            assert_eq!(
+                server.seen().len(),
+                9,
+                "changed catalog target must not submit"
+            );
+            assert!(
+                !rebound_out.exists(),
+                "refusal must not create an export artifact"
+            );
+        }
+    }
+
     // Graph verbs over the persisted snapshot (reality-check bead oj0.34),
     // all offline: the mock sees no further request.
     let relates = h.run(
@@ -3373,21 +3430,25 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
     assert_eq!(ledger.envelope["data"]["count"], 1, "{}", ledger.context());
     assert_eq!(server.seen().len(), 9, "graph verbs and search are offline");
 
-    // Tags the role cannot read: the scan still lands, as partial_success
-    // (exit 1) with a warning naming the source.
-    let tagged = h.run(
-        server.port,
-        &[
-            "catalog",
-            "scan",
-            "sock",
-            "--database",
-            "DB",
-            "--schema",
-            "PUBLIC",
-            "--tags",
-            "--json",
-        ],
+    // Rescanning under the new role repairs its source binding. Tags the role
+    // cannot read still yield partial_success with a warning naming the source.
+    let tagged_args = [
+        "catalog",
+        "scan",
+        "sock",
+        "--database",
+        "DB",
+        "--schema",
+        "PUBLIC",
+        "--tags",
+        "--json",
+    ];
+    let tagged = h.finish(
+        &tagged_args,
+        h.command(server.port, &tagged_args)
+            .env("FRANKEN_SNOWFLAKE_SOCK_ROLE", "ANOTHER_ROLE")
+            .output()
+            .expect("spawn rescan"),
     );
     assert_eq!(tagged.exit, 1, "{}", tagged.context());
     assert_eq!(
@@ -3431,6 +3492,27 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
         0,
         "a superseded snapshot answered: {}",
         superseded.context()
+    );
+
+    // A matching explicit role now executes against the refreshed metadata.
+    let repaired = h.run(
+        server.port,
+        &[
+            "query",
+            "run",
+            "--dataset",
+            &dataset_id,
+            "--role",
+            "ANOTHER_ROLE",
+            "--json",
+        ],
+    );
+    assert_eq!(repaired.exit, 0, "{}", repaired.context());
+    assert_eq!(repaired.envelope["data"]["row_count"], 1);
+    let requests = server.seen();
+    assert_eq!(
+        requests.last().expect("repaired query").body_json()["role"],
+        "ANOTHER_ROLE"
     );
 }
 

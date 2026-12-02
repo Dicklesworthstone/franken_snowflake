@@ -1800,6 +1800,7 @@ pub struct ProfilePlan {
     pub database: String,
     pub schema: String,
     pub object: String,
+    pub profile_fingerprint: String,
     pub profiled_columns: Vec<String>,
     pub skipped_columns: Vec<String>,
     pub statement_timeout_seconds: u32,
@@ -1856,6 +1857,7 @@ pub fn build_profile_plan(
         database: manifest.database.clone(),
         schema: manifest.schema.clone(),
         object: manifest.object.clone(),
+        profile_fingerprint: manifest.provenance.profile_fingerprint.clone(),
         profiled_columns: profiled,
         skipped_columns: skipped,
         statement_timeout_seconds: 60,
@@ -1868,6 +1870,10 @@ pub fn profile_plan_json(plan: &ProfilePlan, executed: bool) -> Vec<(&'static st
     vec![
         ("dataset_id", json_string(plan.dataset_id.clone())),
         ("profile_id", json_string(plan.profile.clone())),
+        (
+            "profile_fingerprint",
+            json_string(plan.profile_fingerprint.clone()),
+        ),
         (
             "object",
             json_string(quote_qualified_object(
