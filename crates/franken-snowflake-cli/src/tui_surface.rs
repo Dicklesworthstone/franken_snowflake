@@ -1,20 +1,22 @@
 //! `fsnow tui --profile <profile>`: the interactive catalog browser and query
-//! planner (FrankenTUI) over the local store's latest catalog snapshot for the
+//! planner (FrankenTUI) over the local store's current catalog scopes for the
 //! profile. Compiled only with the `tui` feature; the default build answers a
 //! typed refusal from `tui_dispatch`.
 //!
 //! What runs here is offline by default: browsing the persisted snapshot and
 //! planning raw SQL through the shared planner. With the `live` feature the
 //! launch injects an executor, so Enter on a planned query runs it through
-//! the same live path as `query run` (blocking v1: the result lines land in
-//! the log pane when the statement returns). Without `live`, submit logs a
-//! typed pointer to `fsnow query run`.
+//! the same live path as `query run` on a background task. Progress and
+//! cancellation remain interactive, and quitting waits for query cleanup.
+//! Without `live`, submit logs a typed pointer to `fsnow query run`.
 
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 
 #[cfg(feature = "live")]
 use std::collections::BTreeMap;
 
+use franken_snowflake_cache::CatalogSnapshotRecord;
 use franken_snowflake_catalog::model::CatalogSnapshot;
 #[cfg(feature = "live")]
 use franken_snowflake_catalog::planner::TypedBinding;
@@ -26,12 +28,57 @@ use franken_snowflake_tui::run_terminal;
 #[cfg(feature = "live")]
 use franken_snowflake_tui::{ExecutorLine, run_terminal_with_executor};
 
-use crate::catalog_surface::{DATA_SOURCE_CACHE, store_error, typed_error};
+use crate::catalog_surface::{
+    DATA_SOURCE_CACHE, DatasetLookupError, current_catalog_snapshot, dataset_lookup_error_outcome,
+    store_error, typed_error,
+};
 use crate::local_store;
 use crate::{Body, Json, Outcome, OutputFormat, base_envelope, json_object, json_string};
 
 const COMMAND_ID: &str = "tui";
 const CONTRACT_ID: &str = "fsnow.tui.launch.v1";
+
+struct TuiCatalog {
+    snapshot: CatalogSnapshot,
+    record: CatalogSnapshotRecord,
+    omitted_datasets: usize,
+}
+
+/// Compose all current scopes, then keep the browser tied to the newest
+/// scan's account/user/role identity. A profile name can be repointed between
+/// scans; older metadata from another target must not produce queries against
+/// a lookalike object on the newest target.
+fn current_tui_catalog(
+    store: &local_store::Store,
+    profile: &str,
+) -> Result<Option<TuiCatalog>, DatasetLookupError> {
+    let Some((mut snapshot, record)) = current_catalog_snapshot(store, profile, None, None)? else {
+        return Ok(None);
+    };
+    let original_count = snapshot.datasets.len();
+    let fingerprint = snapshot.provenance.profile_fingerprint.as_str();
+    snapshot
+        .datasets
+        .retain(|dataset| dataset.provenance.profile_fingerprint == fingerprint);
+    let omitted_datasets = original_count.saturating_sub(snapshot.datasets.len());
+    {
+        let dataset_ids: BTreeSet<&str> = snapshot
+            .datasets
+            .iter()
+            .map(|dataset| dataset.id.as_str())
+            .collect();
+        // Columns also create browser nodes, so filtering only the manifests
+        // would reintroduce an omitted target through its column inventory.
+        snapshot
+            .columns
+            .retain(|column| dataset_ids.contains(column.dataset_id.as_str()));
+    }
+    Ok(Some(TuiCatalog {
+        snapshot,
+        record,
+        omitted_datasets,
+    }))
+}
 
 /// Launch the interactive session and, once it ends, report what was browsed.
 pub fn launch_outcome(
@@ -76,8 +123,12 @@ pub fn launch_outcome(
     let scan_command = format!(
         "franken-snowflake catalog scan {profile} --database <db> --schema <schema> --json"
     );
-    let record = match store.cache.latest_catalog_snapshot(&profile, None, None) {
-        Ok(Some(record)) => record,
+    let TuiCatalog {
+        snapshot,
+        record,
+        omitted_datasets,
+    } = match current_tui_catalog(&store, &profile) {
+        Ok(Some(catalog)) => catalog,
         Ok(None) => {
             return typed_error(
                 format,
@@ -96,40 +147,12 @@ pub fn launch_outcome(
             );
         }
         Err(error) => {
-            return typed_error(
-                format,
-                COMMAND_ID,
-                CONTRACT_ID,
-                request_id,
-                Some(profile),
-                SnowflakeErrorCode::MetadataError,
-                format!("local store read failed: {error}"),
-                vec![json_string("local store")],
-                vec!["franken-snowflake doctor --json".to_owned()],
-                Vec::new(),
-                Vec::new(),
-            );
-        }
-    };
-    let snapshot: CatalogSnapshot = match serde_json::from_str(&record.payload.canonical) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return typed_error(
-                format,
-                COMMAND_ID,
-                CONTRACT_ID,
-                request_id,
-                Some(profile),
-                SnowflakeErrorCode::MetadataError,
-                format!(
-                    "stored snapshot {} is not readable: {error}",
-                    record.snapshot_id
-                ),
-                vec![json_string("local store")],
-                vec![scan_command],
-                Vec::new(),
-                Vec::new(),
-            );
+            let mut outcome =
+                dataset_lookup_error_outcome(format, COMMAND_ID, CONTRACT_ID, request_id, error);
+            if let Body::Envelope { envelope, .. } = &mut outcome.body {
+                envelope.profile_id = Some(profile);
+            }
+            return outcome;
         }
     };
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
@@ -157,6 +180,19 @@ pub fn launch_outcome(
     let mut app = SnowflakeTuiApp::from_catalog_snapshot(&snapshot);
     app.query.profile_id = Some(profile.clone());
     app.query.profile_fingerprint = snapshot.provenance.profile_fingerprint.clone();
+    let omitted_warning = (omitted_datasets > 0).then(|| {
+        format!(
+            "{omitted_datasets} catalog datasets whose account, user and role cannot be matched to the newest scan were omitted; rescan their scopes for this profile"
+        )
+    });
+    if let Some(message) = &omitted_warning {
+        app.logs.push(franken_snowflake_tui::TuiLogLine {
+            event: "catalog_load".to_owned(),
+            outcome: "refusal".to_owned(),
+            message: message.clone(),
+            code: None,
+        });
+    }
     let run_result = {
         #[cfg(feature = "live")]
         {
@@ -196,6 +232,25 @@ pub fn launch_outcome(
             ("profile_id", json_string(profile.clone())),
             ("snapshot_id", json_string(record.snapshot_id.clone())),
             (
+                "source_snapshot_ids",
+                Json::Array(
+                    snapshot
+                        .source_snapshot_ids
+                        .iter()
+                        .cloned()
+                        .map(json_string)
+                        .collect(),
+                ),
+            ),
+            (
+                "profile_fingerprint",
+                json_string(snapshot.provenance.profile_fingerprint.clone()),
+            ),
+            (
+                "omitted_datasets",
+                Json::Number(i64::try_from(omitted_datasets).unwrap_or(i64::MAX)),
+            ),
+            (
                 "datasets",
                 Json::Number(i64::try_from(dataset_count).unwrap_or(i64::MAX)),
             ),
@@ -212,10 +267,31 @@ pub fn launch_outcome(
         "franken-snowflake query plan --profile <profile> --sql <sql> --json".to_owned(),
         "franken-snowflake dataset inspect <dataset-id> --json".to_owned(),
     ];
+    if let Some(message) = omitted_warning {
+        envelope.warnings.push(json_string(message));
+        envelope.safe_next_commands.push(scan_command);
+    }
     Outcome {
         status: CoreExitCode::Success,
         body: Body::Envelope { envelope, format },
     }
+}
+
+/// Omit absent positional bindings instead of passing an invalid empty
+/// bindings payload to the shared live query validator.
+#[cfg(feature = "live")]
+fn planned_query_options(
+    profile_fingerprint: &str,
+    bindings: &BTreeMap<String, TypedBinding>,
+) -> Result<crate::QueryRunOptions, serde_json::Error> {
+    let bindings_json = (!bindings.is_empty())
+        .then(|| serde_json::to_string(bindings))
+        .transpose()?;
+    Ok(crate::QueryRunOptions {
+        catalog_profile_fingerprint: Some(profile_fingerprint.to_owned()),
+        bindings_json,
+        ..crate::QueryRunOptions::default()
+    })
 }
 
 /// Build the host-side executor the TUI calls when the operator submits a
@@ -243,10 +319,14 @@ fn build_query_executor(
                     .to_owned(),
             }];
             }
-            let options = crate::QueryRunOptions {
-                catalog_profile_fingerprint: Some(profile_fingerprint.clone()),
-                bindings_json: serde_json::to_string(bindings).ok(),
-                ..crate::QueryRunOptions::default()
+            let options = match planned_query_options(&profile_fingerprint, bindings) {
+                Ok(options) => options,
+                Err(_) => {
+                    return vec![ExecutorLine {
+                        outcome: "error".to_owned(),
+                        message: "could not encode the planned query bindings".to_owned(),
+                    }];
+                }
             };
             let cancel = hooks.cancel;
             let progress = std::sync::Mutex::new(hooks.progress);
@@ -458,6 +538,246 @@ fn render_outcome_lines(outcome: &mut Outcome) -> Vec<ExecutorLine> {
 mod tests {
     use super::*;
     use franken_snowflake_cache::{CatalogSnapshotRecord, ContentAddress, VerifiedPayload};
+
+    fn memory_store() -> local_store::Store {
+        local_store::Store {
+            cache: Box::new(franken_snowflake_cache::InMemoryCache::new()),
+            backend: local_store::StoreBackend::File,
+            skipped_lines: 0,
+            dir: std::path::PathBuf::new(),
+        }
+    }
+
+    fn persist_scope(
+        store: &local_store::Store,
+        id: &str,
+        database: &str,
+        schema: &str,
+        objects: &[&str],
+        fingerprint: &str,
+        captured_at_ms: u64,
+    ) {
+        use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
+        use franken_snowflake_catalog::model::{
+            CatalogDiscoveryScope, ColumnCatalogEntry, DatasetKind, DatasetManifest, DtypeClass,
+            RightsClass,
+        };
+
+        let input = CatalogDiscoveryInput {
+            profile_id: "tui-fixture".to_owned(),
+            profile_fingerprint: fingerprint.to_owned(),
+            database: Some(database.to_owned()),
+            schema: Some(schema.to_owned()),
+            object: None,
+            snapshot_id: id.to_owned(),
+            discovered_at: "2026-11-30T00:00:00Z".to_owned(),
+            data_source: DataSourceClass::Fixture,
+            command_id: "catalog.scan".to_owned(),
+            trace_id: id.to_owned(),
+            redactions_applied: Vec::new(),
+        };
+        let mut snapshot = CatalogSnapshot::empty(input.provenance());
+        snapshot.discovery_scope = Some(CatalogDiscoveryScope {
+            database: input.database.clone(),
+            schema: input.schema.clone(),
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        for object in objects {
+            let dataset_id = format!("tui-fixture:{database}:{schema}:{object}");
+            snapshot.datasets.push(DatasetManifest {
+                id: dataset_id.clone(),
+                profile: input.profile_id.clone(),
+                database: database.to_owned(),
+                schema: schema.to_owned(),
+                object: (*object).to_owned(),
+                kind: DatasetKind::Table,
+                rights_class: RightsClass::Restricted,
+                default_limit: 100,
+                max_rows_without_export: 1_000,
+                approx_row_count: None,
+                bytes: None,
+                description: None,
+                provenance: input.provenance(),
+                fields: Vec::new(),
+            });
+            snapshot.columns.push(ColumnCatalogEntry {
+                dataset_id,
+                database: database.to_owned(),
+                schema: schema.to_owned(),
+                object: (*object).to_owned(),
+                column: "ID".to_owned(),
+                ordinal: 1,
+                snowflake_type: "TEXT".to_owned(),
+                dtype_class: DtypeClass::String,
+                nullable: true,
+                precision: None,
+                scale: None,
+                length: None,
+                aliases: Vec::new(),
+                comment: None,
+                tags: Vec::new(),
+                provenance: Some(input.provenance()),
+            });
+        }
+        persist_snapshot(&*store.cache, &input, &snapshot, captured_at_ms)
+            .expect("persist a valid catalog scope");
+    }
+
+    fn catalog(store: &local_store::Store) -> TuiCatalog {
+        match current_tui_catalog(store, "tui-fixture") {
+            Ok(Some(catalog)) => catalog,
+            Ok(None) => panic!("expected persisted catalog scopes"),
+            Err(_) => panic!("valid catalog scopes must compose"),
+        }
+    }
+
+    fn browser_objects(snapshot: &CatalogSnapshot) -> BTreeSet<String> {
+        let app = SnowflakeTuiApp::from_catalog_snapshot(snapshot);
+        let mut objects = BTreeSet::new();
+        for database in &app.catalog.databases {
+            for schema in &database.schemas {
+                for table in &schema.tables {
+                    assert_eq!(
+                        table.columns.len(),
+                        1,
+                        "each fixture table has its ID column"
+                    );
+                    objects.insert(format!("{}.{}.{}", database.name, schema.name, table.name));
+                }
+            }
+        }
+        objects
+    }
+
+    #[test]
+    fn tui_browses_current_scopes_across_databases_and_respects_rescans() {
+        let store = memory_store();
+        let target = "catalog-target-v1:current";
+        persist_scope(&store, "a", "DB", "PUBLIC", &["OLD", "KEEP"], target, 1);
+        persist_scope(&store, "b", "DB", "OTHER", &["SALES"], target, 2);
+        persist_scope(&store, "c", "WAREHOUSE", "RAW", &["DEVICES"], target, 3);
+        persist_scope(&store, "d", "DB", "PUBLIC", &["KEEP"], target, 4);
+
+        let current = catalog(&store);
+        assert_eq!(current.omitted_datasets, 0);
+        assert_eq!(current.snapshot.provenance.profile_fingerprint, target);
+        assert_eq!(
+            current.snapshot.provenance.snapshot_id,
+            current.record.snapshot_id
+        );
+        assert_eq!(
+            browser_objects(&current.snapshot),
+            BTreeSet::from([
+                "DB.PUBLIC.KEEP".to_owned(),
+                "DB.OTHER.SALES".to_owned(),
+                "WAREHOUSE.RAW.DEVICES".to_owned(),
+            ])
+        );
+        assert_eq!(
+            current
+                .snapshot
+                .source_snapshot_ids
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["b".to_owned(), "c".to_owned(), "d".to_owned()])
+        );
+    }
+
+    #[test]
+    fn tui_omits_other_targets_and_their_columns_without_rebinding_them() {
+        for newest_objects in [vec!["CURRENT"], Vec::new()] {
+            let store = memory_store();
+            persist_scope(
+                &store,
+                "old-target",
+                "DB",
+                "OLD",
+                &["LEGACY"],
+                "profile:tui-fixture",
+                1,
+            );
+            persist_scope(
+                &store,
+                "new-target",
+                "DB",
+                "PUBLIC",
+                &newest_objects,
+                "catalog-target-v1:current",
+                2,
+            );
+            let current = catalog(&store);
+            assert_eq!(current.omitted_datasets, 1);
+            assert_eq!(
+                current.snapshot.provenance.profile_fingerprint, "catalog-target-v1:current",
+                "an empty newest scope must not adopt an older dataset's identity"
+            );
+            assert_eq!(current.snapshot.columns.len(), newest_objects.len());
+            let expected = newest_objects
+                .iter()
+                .map(|object| format!("DB.PUBLIC.{object}"))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(browser_objects(&current.snapshot), expected);
+        }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn finite_tui_query_plans_do_not_send_empty_bindings() {
+        use franken_snowflake_tui::{TuiAction, TuiEvent};
+
+        for sql in ["SELECT 1 LIMIT 1", "SELECT 1 FETCH FIRST 1 ROW ONLY"] {
+            let mut app = SnowflakeTuiApp::default();
+            app.query.sql = sql.to_owned();
+            let TuiAction::PlanQuery(plan) = app.apply_event(TuiEvent::QuerySubmit) else {
+                panic!("finite query must produce a TUI plan");
+            };
+            assert!(plan.bindings.is_empty());
+            let options = planned_query_options("catalog-target-v1:current", &plan.bindings)
+                .expect("encode the plan");
+            assert!(options.bindings_json.is_none());
+            assert_eq!(
+                options.catalog_profile_fingerprint.as_deref(),
+                Some("catalog-target-v1:current")
+            );
+            assert!(
+                crate::query_options::resolve_bindings(
+                    options.bindings_env.as_deref(),
+                    options.bindings_json.as_deref(),
+                    &|_| None,
+                )
+                .expect("shared live validation accepts the unbound plan")
+                .is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn tui_default_limit_bindings_survive_shared_live_validation() {
+        use franken_snowflake_tui::{TuiAction, TuiEvent};
+
+        let mut app = SnowflakeTuiApp::default();
+        let TuiAction::PlanQuery(plan) = app.apply_event(TuiEvent::QuerySubmit) else {
+            panic!("the default query must produce a bounded TUI plan");
+        };
+        assert_eq!(plan.bindings.len(), 1);
+        let options = planned_query_options("catalog-target-v1:current", &plan.bindings)
+            .expect("encode the plan");
+        let bindings = crate::query_options::resolve_bindings(
+            options.bindings_env.as_deref(),
+            options.bindings_json.as_deref(),
+            &|_| None,
+        )
+        .expect("shared live validation accepts the bounded plan")
+        .expect("the pushed limit remains bound");
+        let bound = bindings.get("1").expect("first limit binding");
+        let planned = plan.bindings.get("1").expect("planned limit binding");
+        assert_eq!(bound.value_type, planned.binding_type);
+        assert_eq!(bound.value, planned.value);
+        assert_eq!(bindings.len(), plan.bindings.len());
+    }
 
     /// Bead w0i.11 + 2yqv: driver events become progress-pane ticks with
     /// poll-bounded budget countdown on `DriverEvent::Polled`.

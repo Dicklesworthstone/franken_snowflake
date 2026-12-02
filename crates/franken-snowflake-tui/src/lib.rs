@@ -956,7 +956,7 @@ mod ftui_surface {
     pub struct ExecutionHooks {
         /// Progress ticks for the progress pane, in order.
         pub progress: Sender<ProgressTick>,
-        /// Set when the operator cancels the statement (Esc on the progress pane).
+        /// Set when the operator cancels the statement or quits while it runs.
         pub cancel: Arc<AtomicBool>,
     }
 
@@ -990,6 +990,7 @@ mod ftui_surface {
         app: SnowflakeTuiApp,
         executor: Option<QueryExecutor>,
         running: Option<Running>,
+        quit_requested: bool,
     }
 
     impl ExecutorModel {
@@ -1000,6 +1001,7 @@ mod ftui_surface {
                 app,
                 executor,
                 running: None,
+                quit_requested: false,
             }
         }
 
@@ -1046,6 +1048,7 @@ mod ftui_surface {
 
         fn act(&mut self, action: TuiAction) -> Cmd<TuiMessage> {
             match action {
+                TuiAction::Quit => self.request_quit(),
                 TuiAction::PlanQuery(plan) => {
                     let Some(executor) = self.executor.clone() else {
                         self.log(
@@ -1090,6 +1093,25 @@ mod ftui_surface {
             }
         }
 
+        /// Keep the event loop alive until the executor has finished its remote
+        /// cancellation and local cleanup. Exiting now would drop the result
+        /// channel while the statement may still be running on Snowflake.
+        fn request_quit(&mut self) -> Cmd<TuiMessage> {
+            let Some(running) = &self.running else {
+                return Cmd::quit();
+            };
+            running.cancel.store(true, Ordering::SeqCst);
+            if !self.quit_requested {
+                self.quit_requested = true;
+                self.log(
+                    "progress",
+                    "quit requested; cancelling the active statement and waiting for cleanup"
+                        .to_owned(),
+                );
+            }
+            Cmd::none()
+        }
+
         fn drain_progress(&mut self) {
             let Some(running) = &self.running else {
                 return;
@@ -1117,7 +1139,11 @@ mod ftui_surface {
             } else {
                 StatementPhase::Complete
             };
-            Cmd::tick(IDLE_TICK)
+            if self.quit_requested {
+                Cmd::quit()
+            } else {
+                Cmd::tick(IDLE_TICK)
+            }
         }
 
         /// Read-only access to the wrapped app (test and overlay support).
@@ -1128,14 +1154,23 @@ mod ftui_surface {
         }
     }
 
+    impl Drop for ExecutorModel {
+        fn drop(&mut self) {
+            // Terminal I/O failures can end the loop without a Quit event.
+            // Request cancellation on that path too; ordinary quits wait for
+            // finish() before dropping the model.
+            if let Some(running) = &self.running {
+                running.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     impl Model for ExecutorModel {
         type Message = TuiMessage;
 
         fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
             match msg {
-                TuiMessage::App(TuiEvent::Quit) => Cmd::quit(),
                 TuiMessage::Key(key) => match event_for_key(self.app.focus, key) {
-                    Some(TuiEvent::Quit) => Cmd::quit(),
                     Some(event) => self.apply(event),
                     None => Cmd::none(),
                 },
@@ -1635,6 +1670,144 @@ mod tests {
                 pointer.message
             );
             Ok(())
+        }
+
+        #[test]
+        fn quitting_before_the_task_starts_cancels_and_waits_for_its_result() {
+            use ftui::{KeyCode, KeyEvent, Modifiers};
+
+            for (focus, quit) in [
+                (FocusPane::Catalog, TuiMessage::App(TuiEvent::Quit)),
+                (
+                    FocusPane::Catalog,
+                    TuiMessage::Key(KeyEvent::new(KeyCode::Char('q'))),
+                ),
+                (
+                    FocusPane::Query,
+                    TuiMessage::Key(
+                        KeyEvent::new(KeyCode::Char('c')).with_modifiers(Modifiers::CTRL),
+                    ),
+                ),
+            ] {
+                let executor: crate::ftui_surface::QueryExecutor = Arc::new(
+                    |_: &str, _: &BTreeMap<String, TypedBinding>, hooks: ExecutionHooks| {
+                        assert!(
+                            hooks.cancel.load(Ordering::SeqCst),
+                            "quit must reach a task that has not submitted yet"
+                        );
+                        vec![ExecutorLine {
+                            outcome: "error".to_owned(),
+                            message: "cancelled before submission".to_owned(),
+                        }]
+                    },
+                );
+                let mut model = ExecutorModel::new(
+                    SnowflakeTuiApp {
+                        focus,
+                        ..SnowflakeTuiApp::default()
+                    },
+                    Some(executor),
+                );
+                let submitted = model.update(TuiMessage::App(TuiEvent::QuerySubmit));
+                let mut background = tasks(submitted);
+                assert_eq!(background.len(), 1);
+                assert!(matches!(model.update(quit.clone()), Cmd::None));
+                assert!(matches!(model.update(quit), Cmd::None));
+                assert!(matches!(
+                    model.update(TuiMessage::App(TuiEvent::QuerySubmit)),
+                    Cmd::None
+                ));
+                assert_eq!(
+                    model
+                        .app()
+                        .logs
+                        .iter()
+                        .filter(|line| line.message.contains("waiting for cleanup"))
+                        .count(),
+                    1,
+                    "repeated quit requests must not bypass cleanup or flood the log"
+                );
+
+                let finished = background.remove(0)();
+                assert!(matches!(model.update(finished), Cmd::Quit));
+                assert_eq!(model.app().progress.phase, StatementPhase::Cancelled);
+            }
+        }
+
+        #[test]
+        fn quitting_a_running_query_waits_for_remote_cleanup() {
+            let (started, running) = std::sync::mpsc::channel::<ExecutionHooks>();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            let executor: crate::ftui_surface::QueryExecutor = Arc::new(
+                move |_: &str, _: &BTreeMap<String, TypedBinding>, hooks: ExecutionHooks| {
+                    let cancel = Arc::clone(&hooks.cancel);
+                    started.send(hooks).expect("report running query");
+                    released
+                        .lock()
+                        .expect("cleanup gate")
+                        .recv()
+                        .expect("release cleanup");
+                    assert!(cancel.load(Ordering::SeqCst));
+                    vec![ExecutorLine {
+                        outcome: "error".to_owned(),
+                        message: "remote cancellation and receipt cleanup finished".to_owned(),
+                    }]
+                },
+            );
+            let mut model = ExecutorModel::new(SnowflakeTuiApp::default(), Some(executor));
+            let submitted = model.update(TuiMessage::App(TuiEvent::QuerySubmit));
+            let task = tasks(submitted).remove(0);
+            let worker = std::thread::spawn(task);
+            let hooks = running
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the executor started");
+
+            assert!(matches!(
+                model.update(TuiMessage::App(TuiEvent::Quit)),
+                Cmd::None
+            ));
+            assert!(hooks.cancel.load(Ordering::SeqCst));
+            assert!(matches!(model.update(TuiMessage::Tick), Cmd::None));
+            assert!(matches!(
+                model.update(TuiMessage::App(TuiEvent::Quit)),
+                Cmd::None
+            ));
+            assert!(!model.app().logs.iter().any(|line| {
+                line.message == "remote cancellation and receipt cleanup finished"
+            }));
+
+            release.send(()).expect("release cleanup");
+            let finished = worker.join().expect("executor finishes");
+            assert!(matches!(model.update(finished), Cmd::Quit));
+            assert!(model.app().logs.iter().any(|line| {
+                line.message == "remote cancellation and receipt cleanup finished"
+            }));
+            assert_eq!(model.app().progress.phase, StatementPhase::Cancelled);
+        }
+
+        #[test]
+        fn quitting_an_idle_model_exits_immediately() {
+            let mut model = ExecutorModel::new(SnowflakeTuiApp::default(), Some(ok_executor()));
+            assert!(matches!(
+                model.update(TuiMessage::App(TuiEvent::Quit)),
+                Cmd::Quit
+            ));
+        }
+
+        #[test]
+        fn dropping_the_model_requests_cancellation_after_terminal_failure() {
+            let executor: crate::ftui_surface::QueryExecutor = Arc::new(
+                |_: &str, _: &BTreeMap<String, TypedBinding>, hooks: ExecutionHooks| {
+                    assert!(hooks.cancel.load(Ordering::SeqCst));
+                    Vec::new()
+                },
+            );
+            let mut model = ExecutorModel::new(SnowflakeTuiApp::default(), Some(executor));
+            let submitted = model.update(TuiMessage::App(TuiEvent::QuerySubmit));
+            let task = tasks(submitted).remove(0);
+            drop(model);
+            let _ = task();
         }
 
         /// Bead w0i.11: submit returns at once (the query runs on a task), the
