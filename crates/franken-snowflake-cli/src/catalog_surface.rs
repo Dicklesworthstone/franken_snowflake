@@ -2568,6 +2568,8 @@ pub struct ExportPlanSpec {
     pub profile: Option<String>,
     pub sql: Option<String>,
     pub query_id: Option<String>,
+    /// Local exports may use the same semantic dataset source as query run.
+    pub dataset: Option<crate::dataset_mode::DatasetQuerySpec>,
     pub location: Option<String>,
     pub format: Option<String>,
     pub compression: Option<String>,

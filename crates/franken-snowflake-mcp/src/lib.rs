@@ -1238,7 +1238,11 @@ mod fastmcp_surface {
     /// Parameters for `export_plan` (stage unload plan) and `export_run` (local file).
     fn export_params(plan: bool) -> Vec<ParamSpec> {
         let mut params = vec![
-            ParamSpec::string("profile", "Profile id the export belongs to.", true),
+            ParamSpec::string(
+                "profile",
+                "Profile id; dataset exports default to their catalog profile, raw exports to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
+                plan,
+            ),
             ParamSpec::string(
                 "sql",
                 "Read-only SELECT to export. Mutually exclusive with query_id.",
@@ -1285,6 +1289,26 @@ mod fastmcp_surface {
         } else {
             params.extend([
                 ParamSpec::string(
+                    "dataset_id",
+                    "Catalog dataset id; exclusive with sql and query_id.",
+                    false,
+                ),
+                ParamSpec::string("entity", "Dataset entity-axis value.", false),
+                ParamSpec::string("from", "Inclusive start of the dataset time range.", false),
+                ParamSpec::string("to", "Inclusive end of the dataset time range.", false),
+                ParamSpec::string("as_of", "Dataset Time Travel timestamp.", false),
+                ParamSpec::string("select", "Comma-separated dataset projection columns.", false),
+                ParamSpec::string(
+                    "filter",
+                    "Dataset predicate AST as a JSON string; values become typed bindings.",
+                    false,
+                ),
+                ParamSpec::string(
+                    "limit",
+                    "Intentionally export at most this many dataset rows (must not exceed max_rows). Without it, export all matching rows or refuse if max_rows is exceeded.",
+                    false,
+                ),
+                ParamSpec::string(
                     "out",
                     "File path relative to the server's export directory (<data_dir>/exports); absolute paths, `..` and symlinks are refused.",
                     true,
@@ -1311,79 +1335,101 @@ mod fastmcp_surface {
     }
 
     fn export_args(verb: &str, arguments: &Value) -> McpResult<Vec<String>> {
-        let mut args = vec![
-            "export".to_string(),
-            verb.to_string(),
-            "--profile".to_string(),
-            required_string(arguments, "profile")?,
-        ];
+        let mut args = vec!["export".to_string(), verb.to_string()];
+        if verb == "plan" {
+            args.extend([
+                "--profile".to_owned(),
+                required_string(arguments, "profile")?,
+            ]);
+        } else if let Some(profile) = optional_string(arguments, "profile")? {
+            args.extend(["--profile".to_owned(), profile]);
+        }
+        let dataset = optional_string(arguments, "dataset_id")?;
+        if verb == "plan" && dataset.is_some() {
+            return Err(invalid_params(
+                "dataset_id is supported by export_run; export_plan requires sql or query_id",
+                None,
+            ));
+        }
+        let dataset_mode = dataset.is_some();
         match (
             optional_string(arguments, "sql")?,
             optional_string(arguments, "query_id")?,
+            dataset,
         ) {
-            (Some(sql), None) => {
-                args.push("--sql".to_string());
-                args.push(sql);
-            }
-            (None, Some(query_id)) => {
-                args.push("--query-id".to_string());
-                args.push(query_id);
-            }
-            (Some(_), Some(_)) => {
+            (Some(sql), None, None) => args.extend(["--sql".to_owned(), sql]),
+            (None, Some(query_id), None) => args.extend(["--query-id".to_owned(), query_id]),
+            (None, None, Some(dataset)) => args.extend(["--dataset".to_owned(), dataset]),
+            (None, None, None) => {
                 return Err(invalid_params(
-                    "pass either `sql` or `query_id`, not both",
+                    "one of `dataset_id`, `sql` or `query_id` is required",
                     None,
                 ));
             }
-            (None, None) => {
+            _ => {
                 return Err(invalid_params(
-                    "one of `sql` or `query_id` is required",
+                    "pass exactly one of `dataset_id`, `sql` or `query_id`",
                     None,
                 ));
             }
         }
         if let Some(format) = optional_string(arguments, "format")? {
-            args.push("--format".to_string());
-            args.push(format);
+            args.extend(["--format".to_owned(), format]);
         }
         if verb == "plan" {
-            args.push("--location".to_string());
-            args.push(required_string(arguments, "location")?);
+            args.extend([
+                "--location".to_owned(),
+                required_string(arguments, "location")?,
+            ]);
             for (key, flag) in [
                 ("compression", "--compression"),
                 ("header", "--header"),
                 ("max_file_size", "--max-file-size"),
             ] {
                 if let Some(value) = optional_string(arguments, key)? {
-                    args.push(flag.to_string());
-                    args.push(value);
+                    args.extend([flag.to_owned(), value]);
                 }
             }
             if optional_bool(arguments, "overwrite")?.unwrap_or(false) {
-                args.push("--overwrite".to_string());
+                args.push("--overwrite".to_owned());
             }
             if optional_bool(arguments, "single")?.unwrap_or(false) {
-                args.push("--single".to_string());
+                args.push("--single".to_owned());
             }
         } else {
+            for (key, flag) in [
+                ("entity", "--entity"),
+                ("from", "--from"),
+                ("to", "--to"),
+                ("as_of", "--as-of"),
+                ("select", "--select"),
+                ("filter", "--filter"),
+                ("limit", "--limit"),
+            ] {
+                if let Some(value) = optional_string(arguments, key)? {
+                    if !dataset_mode {
+                        return Err(invalid_params(
+                            "dataset selection fields require `dataset_id`",
+                            Some(json!({"field": key})),
+                        ));
+                    }
+                    args.extend([flag.to_owned(), value]);
+                }
+            }
             if let Some(compression) = optional_string(arguments, "compression")? {
-                args.push("--compression".to_string());
-                args.push(compression);
+                args.extend(["--compression".to_owned(), compression]);
             }
             if let Some(max_rows) = optional_string(arguments, "max_rows")? {
-                args.push("--max-rows".to_string());
-                args.push(max_rows);
+                args.extend(["--max-rows".to_owned(), max_rows]);
             }
-            args.push("--out".to_string());
-            args.push(required_string(arguments, "out")?);
+            args.extend(["--out".to_owned(), required_string(arguments, "out")?]);
             if optional_bool(arguments, "overwrite")?.unwrap_or(false) {
-                args.push("--overwrite".to_string());
+                args.push("--overwrite".to_owned());
             }
-            // An MCP caller never chooses an arbitrary filesystem path: the
-            // export is always confined under <data_dir>/exports.
-            args.push("--sandbox-out".to_string());
+            // An MCP caller never chooses an arbitrary filesystem path.
+            args.push("--sandbox-out".to_owned());
         }
-        args.push("--json".to_string());
+        args.push("--json".to_owned());
         Ok(args)
     }
 
@@ -1995,6 +2041,79 @@ mod fastmcp_surface {
                 .cli_args(&json!({"profile": "demo", "database": "DB", "schema": "PUBLIC"}))
                 .map_err(|error| format!("{error:?}"))?;
             assert!(!defaults.iter().any(|arg| arg == "--max-stage-refs"));
+            Ok(())
+        }
+
+        #[test]
+        fn dataset_export_tools_preserve_selection_and_refuse_mixed_sources() -> Result<(), String>
+        {
+            let filter = r#"{"column":"AMOUNT","op":"gte","value":"12345678901234567890.123"}"#;
+            let args = ReadVerb::ExportRun
+                .cli_args(&json!({
+                    "dataset_id": "orders",
+                    "entity": "customer ' 1",
+                    "from": "2024-01-01",
+                    "to": "2024-12-31",
+                    "as_of": "2025-01-01T00:00:00Z",
+                    "select": "EVENT_DATE,AMOUNT",
+                    "filter": filter,
+                    "limit": "100",
+                    "max_rows": "200",
+                    "format": "jsonl",
+                    "compression": "gzip",
+                    "out": "orders.jsonl.gz",
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(!args.iter().any(|arg| arg == "--profile"));
+            assert!(args.iter().any(|arg| arg == "--sandbox-out"));
+            for (flag, value) in [
+                ("--dataset", "orders"),
+                ("--entity", "customer ' 1"),
+                ("--from", "2024-01-01"),
+                ("--to", "2024-12-31"),
+                ("--as-of", "2025-01-01T00:00:00Z"),
+                ("--select", "EVENT_DATE,AMOUNT"),
+                ("--filter", filter),
+                ("--limit", "100"),
+                ("--max-rows", "200"),
+                ("--compression", "gzip"),
+            ] {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == value)
+                );
+            }
+            for arguments in [
+                json!({"dataset_id":"orders", "sql":"select 1", "out":"x.csv"}),
+                json!({"dataset_id":"orders", "query_id":"qid", "out":"x.csv"}),
+                json!({"sql":"select 1", "filter":filter, "out":"x.csv"}),
+                json!({"query_id":"qid", "limit":"10", "out":"x.csv"}),
+                json!({"out":"x.csv"}),
+            ] {
+                assert!(
+                    ReadVerb::ExportRun.cli_args(&arguments).is_err(),
+                    "{arguments}"
+                );
+            }
+            assert!(
+                ReadVerb::ExportPlan
+                    .cli_args(&json!({
+                        "profile":"demo", "dataset_id":"orders", "location":"@exports"
+                    }))
+                    .is_err()
+            );
+            let params = export_params(false);
+            assert!(params.iter().any(|param| param.name == "dataset_id"));
+            assert!(
+                params
+                    .iter()
+                    .any(|param| param.name == "profile" && !param.required)
+            );
+            assert!(
+                !export_params(true)
+                    .iter()
+                    .any(|param| param.name == "dataset_id")
+            );
             Ok(())
         }
 

@@ -3,7 +3,7 @@
 use franken_snowflake_export::{ParquetWriterOptions, StreamingParquetExport};
 
 use super::{
-    ExportColumn, ExportReceipt, LiveConn, LiveRows, QueryRequestOptions, ResultSet, RowSink,
+    ExportColumn, ExportQuery, ExportReceipt, LiveConn, LiveRows, ResultSet, RowSink,
     SnowflakeError, SnowflakeErrorCode, execute_streaming, max_rows_error,
 };
 use crate::export_path::ArtifactFile;
@@ -71,6 +71,10 @@ impl ParquetSink {
 }
 
 impl RowSink for ParquetSink {
+    fn prefers_raw_partitions(&self) -> bool {
+        true
+    }
+
     fn accept(
         &mut self,
         result_set: &ResultSet,
@@ -117,7 +121,7 @@ impl RowSink for ParquetSink {
 
 pub(super) fn stream_parquet_export(
     conn: &LiveConn,
-    sql: &str,
+    query: ExportQuery<'_>,
     file: ArtifactFile,
     options: ParquetWriterOptions,
     max_rows: usize,
@@ -130,7 +134,7 @@ pub(super) fn stream_parquet_export(
         options,
         max_rows,
     };
-    let (rows, sink) = execute_streaming(conn, sql, QueryRequestOptions::default(), sink)?;
+    let (rows, sink) = execute_streaming(conn, query.sql, query.options, sink)?;
     let writer = sink.writer.ok_or_else(|| {
         SnowflakeError::new(
             SnowflakeErrorCode::Internal,
@@ -162,7 +166,7 @@ mod tests {
     use super::*;
     use crate::catalog_surface::ExportPlanSpec;
     use crate::live::test_support::{completed, install};
-    use crate::live::{SessionOverrides, export_run_outcome};
+    use crate::live::{QueryRequestOptions, SessionOverrides, export_run_outcome};
     use crate::{Body, OutputFormat};
 
     struct ExportTestDir(std::path::PathBuf);
@@ -334,7 +338,10 @@ mod tests {
         let target = crate::export_path::resolve_out(&out.display().to_string(), None, false)?;
         let result = stream_parquet_export(
             &conn,
-            "select id from events",
+            ExportQuery {
+                sql: "select id from events",
+                options: QueryRequestOptions::default(),
+            },
             crate::export_path::open_artifact(&target)?,
             ParquetWriterOptions::default(),
             10,

@@ -4259,6 +4259,448 @@ fn receipt_refetch_reads_the_result_cache_by_query_id() {
     );
 }
 
+/// The small real catalog used by semantic export tests. Its numeric precision
+/// and inferred axes survive discovery, persistence, planning, and submission.
+fn dataset_export_discovery(request: &Seen) -> Option<MockHttpResponse> {
+    if !request.is_submit() {
+        return None;
+    }
+    let body = request.body_json();
+    let statement = body["statement"].as_str().unwrap_or_default();
+    if statement.contains("INFORMATION_SCHEMA.TABLES") {
+        return Some(result_set(
+            "01b2c3d4-0000-0000-0000-00000000f160",
+            &[
+                ("TABLE_CATALOG", "TEXT", None, None),
+                ("TABLE_SCHEMA", "TEXT", None, None),
+                ("TABLE_NAME", "TEXT", None, None),
+                ("TABLE_TYPE", "TEXT", None, None),
+                ("COMMENT", "TEXT", None, None),
+                ("ROW_COUNT", "FIXED", Some(38), Some(0)),
+                ("BYTES", "FIXED", Some(38), Some(0)),
+            ],
+            &[vec![
+                Some("DB"),
+                Some("PUBLIC"),
+                Some("EVENTS"),
+                Some("BASE TABLE"),
+                None,
+                Some("3"),
+                Some("256"),
+            ]],
+        ));
+    }
+    if statement.contains("INFORMATION_SCHEMA.COLUMNS") {
+        let column = |name, ordinal, kind, precision, scale| {
+            vec![
+                Some("DB"),
+                Some("PUBLIC"),
+                Some("EVENTS"),
+                Some(name),
+                Some(ordinal),
+                Some(kind),
+                precision,
+                scale,
+                None,
+                Some("YES"),
+                None,
+            ]
+        };
+        return Some(result_set(
+            "01b2c3d4-0000-0000-0000-00000000f161",
+            &[
+                ("TABLE_CATALOG", "TEXT", None, None),
+                ("TABLE_SCHEMA", "TEXT", None, None),
+                ("TABLE_NAME", "TEXT", None, None),
+                ("COLUMN_NAME", "TEXT", None, None),
+                ("ORDINAL_POSITION", "FIXED", Some(9), Some(0)),
+                ("DATA_TYPE", "TEXT", None, None),
+                ("NUMERIC_PRECISION", "FIXED", Some(9), Some(0)),
+                ("NUMERIC_SCALE", "FIXED", Some(9), Some(0)),
+                ("CHARACTER_MAXIMUM_LENGTH", "FIXED", Some(9), Some(0)),
+                ("IS_NULLABLE", "TEXT", None, None),
+                ("COMMENT", "TEXT", None, None),
+            ],
+            &[
+                column("EVENT_DATE", "1", "DATE", None, None),
+                column("ENTITY_ID", "2", "TEXT", None, None),
+                column("AMOUNT", "3", "NUMBER", Some("38"), Some("2")),
+                column("ACTIVE", "4", "BOOLEAN", None, None),
+            ],
+        ));
+    }
+    if statement.starts_with("SHOW") || statement.contains("INFORMATION_SCHEMA.") {
+        return Some(result_set(
+            "01b2c3d4-0000-0000-0000-00000000f162",
+            &[("NAME", "TEXT", None, None)],
+            &[],
+        ));
+    }
+    None
+}
+
+fn scan_export_dataset(harness: &Harness, server: &MockServer) -> String {
+    let scan = harness.run(
+        server.port,
+        &[
+            "catalog",
+            "scan",
+            "sock",
+            "--database",
+            "DB",
+            "--schema",
+            "PUBLIC",
+            "--json",
+        ],
+    );
+    assert_eq!(scan.exit, 0, "{}", scan.context());
+    let dataset = &scan.envelope["data"]["datasets"][0];
+    assert_eq!(dataset["roles"]["time_index"][0], "EVENT_DATE");
+    assert_eq!(dataset["roles"]["entity_key"][0], "ENTITY_ID");
+    dataset["dataset_id"]
+        .as_str()
+        .expect("discovered dataset id")
+        .to_owned()
+}
+
+/// Semantic exports keep the catalog's profile, session, axes, projection,
+/// time travel, typed bindings, and receipt identity across all streaming formats.
+#[test]
+fn dataset_export_streams_typed_plans_with_catalog_profile_and_receipts() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f163";
+    const ENTITY: &str = "ENTITY'123";
+    const AMOUNT: &str = "9007199254740993.25";
+    const FILTER: &str = r#"{"and":[{"column":"AMOUNT","op":"gte","value":"9007199254740993.25"},{"column":"ACTIVE","op":"eq","value":true}]}"#;
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if let Some(discovery) = dataset_export_discovery(request) {
+            return discovery;
+        }
+        if request.is_submit() {
+            return result_set(
+                HANDLE,
+                &[
+                    ("EVENT_DATE", "DATE", None, None),
+                    ("ENTITY_ID", "TEXT", None, None),
+                    ("AMOUNT", "FIXED", Some(38), Some(2)),
+                    ("ACTIVE", "BOOLEAN", None, None),
+                ],
+                &[vec![
+                    Some("18262"),
+                    Some(ENTITY),
+                    Some(AMOUNT),
+                    Some("true"),
+                ]],
+            );
+        }
+        not_found()
+    });
+    let h = Harness::new("dataset-export", &cert);
+    let dataset_id = scan_export_dataset(&h, &server);
+    for (format, compression, limit) in [
+        ("csv", "gzip", Some("1")),
+        ("jsonl", "gzip", None),
+        ("parquet", "snappy", Some("1")),
+    ] {
+        let out = h.dir.join(format!("dataset.{format}"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let mut args = vec![
+            "export",
+            "run",
+            "--dataset",
+            &dataset_id,
+            "--entity",
+            ENTITY,
+            "--from",
+            "2019-01-01",
+            "--to",
+            "2021-01-01",
+            "--as-of",
+            "2021-01-02T00:00:00Z",
+            "--select",
+            "EVENT_DATE,ENTITY_ID,AMOUNT,ACTIVE",
+            "--filter",
+            FILTER,
+            "--format",
+            format,
+            "--compression",
+            compression,
+            "--out",
+            &out_arg,
+            "--json",
+        ];
+        if let Some(limit) = limit {
+            args.extend_from_slice(&["--limit", limit]);
+        }
+        let before = server.seen().len();
+        let mut command = h.command(server.port, &args);
+        command
+            .env("FRANKEN_SNOWFLAKE_DEFAULT_PROFILE", "wrong")
+            .env("FRANKEN_SNOWFLAKE_WRONG_EXPORT_MAX_ROWS", "0")
+            .env("FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_ROWS", "2")
+            .env("FRANKEN_SNOWFLAKE_SOCK_DATABASE", "WRONG_DB")
+            .env("FRANKEN_SNOWFLAKE_SOCK_SCHEMA", "WRONG_SCHEMA")
+            .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "120");
+        let run = h.finish(&args, command.output().expect("spawn"));
+        assert_eq!(run.exit, 0, "{format}: {}", run.context());
+        assert_eq!(run.envelope["profile_id"], "sock");
+        assert_eq!(run.envelope["data"]["dataset_id"], dataset_id);
+        assert_eq!(run.envelope["data"]["max_rows"], 2);
+        assert_eq!(
+            run.envelope["data"]["dataset_limit"],
+            serde_json::json!(limit.map(|_| 1))
+        );
+        assert_eq!(run.envelope["data"]["streamed"], true);
+        assert!(
+            run.envelope["data"]["dataset_plan_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "{}",
+            run.context()
+        );
+
+        let seen = server.seen();
+        assert_eq!(seen.len(), before + 1, "{seen:?}");
+        let body = seen[before].body_json();
+        let sql = body["statement"].as_str().expect("compiled statement");
+        assert!(
+            sql.starts_with(
+                r#"SELECT "EVENT_DATE", "ENTITY_ID", "AMOUNT", "ACTIVE" FROM "DB"."PUBLIC"."EVENTS""#
+            ),
+            "{sql}"
+        );
+        for fragment in [
+            " AT(TIMESTAMP => '2021-01-02T00:00:00Z'::TIMESTAMP_TZ)",
+            r#""ENTITY_ID" = ?"#,
+            r#""EVENT_DATE" >= ?"#,
+            r#""EVENT_DATE" <= ?"#,
+            r#""AMOUNT" >= ?"#,
+            r#""ACTIVE" = ?"#,
+        ] {
+            assert!(sql.contains(fragment), "{sql}");
+        }
+        assert!(sql.ends_with(" LIMIT ?"), "{sql}");
+        assert!(!sql.contains(ENTITY) && !sql.contains(AMOUNT), "{sql}");
+        assert_eq!(
+            body["bindings"],
+            serde_json::json!({
+                "1": {"type": "TEXT", "value": ENTITY},
+                "2": {"type": "TEXT", "value": "2019-01-01"},
+                "3": {"type": "TEXT", "value": "2021-01-01"},
+                "4": {"type": "TEXT", "value": AMOUNT},
+                "5": {"type": "BOOLEAN", "value": "true"},
+                "6": {"type": "FIXED", "value": limit.unwrap_or("3")}
+            }),
+            "{body}"
+        );
+        assert_eq!(body["database"], "DB");
+        assert_eq!(body["schema"], "PUBLIC");
+        assert_eq!(body["warehouse"], "SOCK_WH");
+        assert_eq!(body["timeout"], 60);
+        assert_eq!(
+            body["parameters"]["QUERY_TAG"], run.envelope["request_id"],
+            "{body}"
+        );
+
+        let bytes = fs::read(&out).expect("export artifact");
+        let receipt: franken_snowflake_export::ExportReceipt =
+            serde_json::from_value(run.envelope["data"]["export_receipt"].clone())
+                .expect("export receipt");
+        receipt
+            .content_address
+            .verify(&bytes)
+            .expect("artifact content hash");
+        assert_eq!(receipt.row_count, Some(1));
+        assert_eq!(run.envelope["data"]["bytes_written"], bytes.len());
+        if format == "parquet" {
+            assert_eq!(receipt.content_encoding, None);
+            let input = franken_snowflake_export::read_parquet_records(&bytes)
+                .expect("read typed Parquet artifact");
+            assert_eq!(input.row_count(), 1);
+            assert_eq!(
+                input.partitions[0].rows[0],
+                vec![
+                    Some("2020-01-01".to_owned()),
+                    Some(ENTITY.to_owned()),
+                    Some(AMOUNT.to_owned()),
+                    Some("true".to_owned()),
+                ]
+            );
+        } else {
+            assert_eq!(receipt.content_encoding.as_deref(), Some("gzip"));
+            let decoded =
+                franken_snowflake_export::gzip_decompress(&bytes).expect("complete gzip stream");
+            let expected = if format == "csv" {
+                "EVENT_DATE,ENTITY_ID,AMOUNT,ACTIVE\n2020-01-01,ENTITY'123,9007199254740993.25,true\n"
+            } else {
+                "{\"EVENT_DATE\":\"2020-01-01\",\"ENTITY_ID\":\"ENTITY'123\",\"AMOUNT\":9007199254740993.25,\"ACTIVE\":true}\n"
+            };
+            assert_eq!(decoded, expected.as_bytes(), "{format}");
+        }
+        let receipt_hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("query receipt hash");
+        let shown = h.run(server.port, &["receipt", "show", receipt_hash, "--json"]);
+        assert_eq!(shown.exit, 0, "{}", shown.context());
+        let query_receipt = &shown.envelope["data"]["receipt"];
+        assert_eq!(query_receipt["extra"]["dataset_id"], dataset_id);
+        assert_eq!(
+            query_receipt["extra"]["dataset_plan_id"],
+            run.envelope["data"]["dataset_plan_id"]
+        );
+        assert_eq!(query_receipt["query_tag"], body["parameters"]["QUERY_TAG"]);
+        assert_eq!(server.seen().len(), seen.len(), "receipt lookup is offline");
+    }
+}
+
+/// An omitted limit probes cap + 1 and refuses an oversized export atomically.
+/// Invalid semantic requests refuse locally before opening or submitting work.
+#[test]
+fn dataset_export_probes_overflow_and_refuses_invalid_requests_before_submit() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f164";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if let Some(discovery) = dataset_export_discovery(request) {
+            return discovery;
+        }
+        if request.is_submit() {
+            return result_set(
+                HANDLE,
+                &[("ENTITY_ID", "TEXT", None, None)],
+                &[vec![Some("A")], vec![Some("B")], vec![Some("C")]],
+            );
+        }
+        if request.method == "POST" && request.path().ends_with("/cancel") {
+            return scenarios::cancel();
+        }
+        not_found()
+    });
+    let h = Harness::new("dataset-export-refusal", &cert);
+    let dataset_id = scan_export_dataset(&h, &server);
+    for (format, compression, overwrite) in [("csv", "gzip", false), ("parquet", "snappy", true)] {
+        let out = h.dir.join(format!("capped.{format}"));
+        let out_arg = out.to_string_lossy().into_owned();
+        if overwrite {
+            fs::write(&out, b"previous complete artifact").expect("existing destination");
+        }
+        let mut args = vec![
+            "export",
+            "run",
+            "--dataset",
+            &dataset_id,
+            "--select",
+            "ENTITY_ID",
+            "--format",
+            format,
+            "--compression",
+            compression,
+            "--out",
+            &out_arg,
+            "--max-rows",
+            "2",
+            "--json",
+        ];
+        if overwrite {
+            args.push("--overwrite");
+        }
+        let before = server.seen().len();
+        let refused = h.run(server.port, &args);
+        assert_ne!(refused.exit, 0, "{}", refused.context());
+        assert_eq!(
+            refused.envelope["error"]["code"],
+            "FSNOW-3004",
+            "{}",
+            refused.context()
+        );
+        let seen = server.seen();
+        let submits: Vec<&Seen> = seen[before..]
+            .iter()
+            .filter(|request| request.is_submit())
+            .collect();
+        assert_eq!(submits.len(), 1, "{seen:?}");
+        let body = submits[0].body_json();
+        assert_eq!(
+            body["bindings"],
+            serde_json::json!({"1": {"type": "FIXED", "value": "3"}}),
+            "{body}"
+        );
+        if overwrite {
+            assert_eq!(
+                fs::read(&out).expect("preserved destination"),
+                b"previous complete artifact"
+            );
+        } else {
+            assert!(!out.exists(), "oversized export publishes no artifact");
+        }
+    }
+
+    let invalid: &[(&str, &[&str])] = &[
+        ("mixed-sql", &["--sql", "select 1"]),
+        ("mixed-query-id", &["--query-id", HANDLE]),
+        (
+            "filter",
+            &[
+                "--filter",
+                r#"{"column":"AMOUNT","op":"eq","value":{"nested":1}}"#,
+            ],
+        ),
+        ("profile", &["--profile", "wrong"]),
+        ("limit", &["--limit", "3"]),
+    ];
+    for (label, extra) in invalid {
+        let out = h.dir.join(format!("invalid-{label}.csv"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let mut args = vec![
+            "export",
+            "run",
+            "--dataset",
+            &dataset_id,
+            "--format",
+            "csv",
+            "--out",
+            &out_arg,
+            "--max-rows",
+            "2",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let before = server.seen().len();
+        let refused = h.run(server.port, &args);
+        assert_ne!(refused.exit, 0, "{label}: {}", refused.context());
+        assert_eq!(
+            refused.envelope["error"]["code"],
+            franken_snowflake_core::error::SnowflakeErrorCode::UsageError.stable_code(),
+            "{label}: {}",
+            refused.context()
+        );
+        if *label == "profile" {
+            assert!(
+                refused.envelope["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("belongs to profile")),
+                "{}",
+                refused.context()
+            );
+        }
+        if *label == "filter" {
+            assert_eq!(
+                refused.envelope["data"]["refusals"][0]["code"],
+                "FSNOW_FILTER_VALUE",
+                "{}",
+                refused.context()
+            );
+        }
+        assert_eq!(server.seen().len(), before, "{label} submitted a request");
+        assert!(!out.exists(), "{label} created an artifact");
+    }
+    assert!(
+        files_under(&h.dir)
+            .iter()
+            .all(|path| !path.to_string_lossy().contains("fsnow-tmp")),
+        "refusals leave no temporary artifacts"
+    );
+}
+
 /// `export run` streams CSV to the file over TLS (reality-check bead E5):
 /// every partition's rows in order, temporal cells as typed text; `--max-rows`
 /// refuses a larger result, cancels the statement and leaves no file.

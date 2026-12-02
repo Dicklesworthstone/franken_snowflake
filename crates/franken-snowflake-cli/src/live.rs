@@ -88,10 +88,13 @@ use crate::catalog_surface::{self, DATA_SOURCE_CACHE, ExportPlanSpec};
 use crate::local_store::{self, ExecutionFacts, RequestIdentity, ResultCompleteness, Store};
 pub(crate) use crate::query_options::ROW_EMIT_CAP;
 #[cfg(test)]
-use crate::query_options::{DEFAULT_STATEMENT_TIMEOUT_SECONDS, is_safe_env_name};
 use crate::query_options::{
-    MAX_ROW_EMIT_CAP, QueryTagPolicy, SessionOverrides, parse_limit, query_tag_policy,
-    resolve_statement_timeout, session_overrides, validate_identifier, validate_query_tag,
+    DEFAULT_EXPORT_MAX_ROWS, DEFAULT_STATEMENT_TIMEOUT_SECONDS, is_safe_env_name,
+};
+use crate::query_options::{
+    MAX_ROW_EMIT_CAP, QueryTagPolicy, SessionOverrides, export_max_rows, parse_limit,
+    query_tag_policy, resolve_statement_timeout, session_overrides, validate_identifier,
+    validate_query_tag,
 };
 use crate::{
     Body, GraphOutput, Json, OutputFormat, QueryRunOptions, base_envelope, error_info, json_array,
@@ -117,6 +120,32 @@ struct QueryRequestOptions {
     /// Stop fetching partitions once this many rows are assembled (the
     /// envelope's emit cap); `None` downloads every partition.
     row_cap: Option<usize>,
+}
+
+impl QueryRequestOptions {
+    fn for_dataset(plan: &franken_snowflake_catalog::planner::QueryPlan) -> Self {
+        let bindings: BTreeMap<String, Binding> = plan
+            .bindings
+            .iter()
+            .map(|(position, binding)| {
+                (
+                    position.clone(),
+                    Binding::new(binding.binding_type.clone(), binding.value.clone()),
+                )
+            })
+            .collect();
+        Self {
+            bindings: (!bindings.is_empty()).then_some(bindings),
+            query_tag: Some(plan.guardrails.query_tag.clone()),
+            ..Self::default()
+        }
+    }
+}
+
+/// The exact SQL and typed options shared by every local export writer.
+struct ExportQuery<'a> {
+    sql: &'a str,
+    options: QueryRequestOptions,
 }
 
 /// A column's name/type/nullability/precision/scale, projected from the
@@ -785,23 +814,7 @@ pub fn run_dataset_query_outcome(
     };
     // Every planner binding becomes a positional SQL API binding; values never
     // enter the SQL text.
-    let bindings: BTreeMap<String, Binding> = planned
-        .plan
-        .bindings
-        .iter()
-        .map(|(position, binding)| {
-            (
-                position.clone(),
-                Binding::new(binding.binding_type.clone(), binding.value.clone()),
-            )
-        })
-        .collect();
-    let request_options = QueryRequestOptions {
-        row_cap: None,
-        bindings: (!bindings.is_empty()).then_some(bindings),
-        query_tag: Some(planned.plan.guardrails.query_tag.clone()),
-        sql_api_request_id: None,
-    };
+    let request_options = QueryRequestOptions::for_dataset(&planned.plan);
     let rows = match execute(&conn, &planned.plan.sql, request_options) {
         Ok(rows) => {
             if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
@@ -1941,7 +1954,35 @@ pub fn export_run_outcome(
     out: Option<String>,
     sandbox_out: bool,
 ) -> crate::Outcome {
-    let profile = spec.profile.clone().unwrap_or_default();
+    if spec.dataset.is_some() && (spec.sql.is_some() || spec.query_id.is_some()) {
+        return failure_outcome(
+            format,
+            "export.run",
+            "fsnow.export.run.v1",
+            request_id,
+            spec.profile.clone().unwrap_or_default(),
+            &SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                "Choose exactly one source: --dataset, --sql, or --query-id.",
+            ),
+        );
+    }
+    let planned = match &spec.dataset {
+        Some(dataset) => match crate::dataset_mode::plan_dataset_export(
+            format,
+            &request_id,
+            dataset,
+            spec.max_rows.as_deref(),
+        ) {
+            Ok(planned) => Some(planned),
+            Err(outcome) => return outcome,
+        },
+        None => None,
+    };
+    let profile = planned.as_ref().map_or_else(
+        || spec.profile.clone().unwrap_or_default(),
+        |planned| planned.profile.clone(),
+    );
     let fail = |error: &SnowflakeError| {
         failure_outcome(
             format,
@@ -1980,14 +2021,23 @@ pub fn export_run_outcome(
             Ok(target) => target,
             Err(message) => return fail(&usage(&format!("export run refused: {message}"))),
         };
-    let sql = match (spec.sql.clone(), spec.query_id.clone()) {
-        (Some(sql), None) => sql,
-        (None, Some(query_id)) => match (CopySource::ResultScan { query_id }).to_sql() {
+    let sql = match (&planned, spec.sql.clone(), spec.query_id.clone()) {
+        (Some(planned), None, None) => planned.plan.sql.clone(),
+        (None, Some(sql), None) => sql,
+        (None, None, Some(query_id)) => match (CopySource::ResultScan { query_id }).to_sql() {
             Ok(sql) => sql,
             Err(error) => return fail(&usage(&format!("export run refused: {error}"))),
         },
-        (None, None) => return fail(&usage("Provide --sql <select> or --query-id <id>.")),
-        (Some(_), Some(_)) => return fail(&usage("Choose either --sql or --query-id, not both.")),
+        (None, None, None) => {
+            return fail(&usage(
+                "Provide --dataset <id>, --sql <select>, or --query-id <id>.",
+            ));
+        }
+        _ => {
+            return fail(&usage(
+                "Choose exactly one source: --dataset, --sql, or --query-id.",
+            ));
+        }
     };
     if !crate::is_select_like(&sql) || crate::has_multiple_statements(&sql) {
         return fail(&SnowflakeError::new(
@@ -2072,16 +2122,37 @@ pub fn export_run_outcome(
         Some(franken_snowflake_export::ParquetCompression::Uncompressed) => "none",
         None => text_compression.as_str(),
     };
-    let conn = match LiveConn::resolve(&profile, &SessionOverrides::default()) {
+    let overrides = planned
+        .as_ref()
+        .map_or_else(SessionOverrides::default, |planned| SessionOverrides {
+            database: Some(planned.dataset.manifest.database.clone()),
+            schema: Some(planned.dataset.manifest.schema.clone()),
+            statement_timeout: Some(planned.plan.guardrails.statement_timeout_seconds),
+            ..SessionOverrides::default()
+        });
+    let conn = match LiveConn::resolve(&profile, &overrides) {
         Ok(conn) => conn
             .tagged("export.run", &request_id)
+            .with_statement_tag(
+                planned
+                    .as_ref()
+                    .map(|planned| planned.plan.guardrails.query_tag.as_str()),
+            )
             .with_progress(spec.progress),
         Err(error) => return fail(&error),
     };
-    let max_rows = match export_max_rows(spec.max_rows.as_deref(), &profile) {
-        Ok(max_rows) => max_rows,
-        Err(error) => return fail(&error),
+    let max_rows = match planned.as_ref().and_then(|planned| planned.export_max_rows) {
+        Some(max_rows) => max_rows,
+        None => match export_max_rows(spec.max_rows.as_deref(), &profile) {
+            Ok(max_rows) => max_rows,
+            Err(error) => return fail(&error),
+        },
     };
+    let mut request_options = planned
+        .as_ref()
+        .map_or_else(QueryRequestOptions::default, |planned| {
+            QueryRequestOptions::for_dataset(&planned.plan)
+        });
     let created_at_ms = local_store::now_unix_ms();
     let target_label = redact(&out_path).into_owned();
     let text_format = match export_format {
@@ -2104,7 +2175,10 @@ pub fn export_run_outcome(
         };
         match stream_text_export(
             &conn,
-            &sql,
+            ExportQuery {
+                sql: &sql,
+                options: request_options,
+            },
             file,
             TextExportOptions {
                 format: text_format,
@@ -2138,7 +2212,10 @@ pub fn export_run_outcome(
         };
         match parquet_export::stream_parquet_export(
             &conn,
-            &sql,
+            ExportQuery {
+                sql: &sql,
+                options: request_options,
+            },
             file,
             options,
             max_rows,
@@ -2160,10 +2237,7 @@ pub fn export_run_outcome(
     } else {
         // Frame materialization needs the complete result. Stop the fetch just
         // past --max-rows so an oversized result is refused.
-        let request_options = QueryRequestOptions {
-            row_cap: Some(max_rows.saturating_add(1)),
-            ..QueryRequestOptions::default()
-        };
+        request_options.row_cap = Some(max_rows.saturating_add(1));
         let rows = match execute(&conn, &sql, request_options) {
             Ok(rows) => rows,
             Err(error) => {
@@ -2297,6 +2371,8 @@ pub fn export_run_outcome(
             "content_hash": receipt.content_address.digest_hex,
             "byte_len": receipt.content_address.byte_len,
             "streamed": streamed,
+            "dataset_id": planned.as_ref().map(|planned| &planned.dataset.manifest.id),
+            "dataset_plan_id": planned.as_ref().map(|planned| &planned.plan.plan_id),
         }),
     );
     if let (Some(receipt_id), Ok(store)) = (receipt_hash.as_ref(), local_store::open_store()) {
@@ -2363,33 +2439,40 @@ pub fn export_run_outcome(
         ]),
     );
     stamp_live(&mut envelope, &profile, &rows, receipt_hash.clone());
+    if let Some(planned) = &planned {
+        if let Json::Object(data) = &mut envelope.data {
+            data.push((
+                "dataset_id".to_owned(),
+                json_string(planned.dataset.manifest.id.clone()),
+            ));
+            data.push((
+                "dataset_plan_id".to_owned(),
+                json_string(planned.plan.plan_id.clone()),
+            ));
+            data.push((
+                "dataset_limit".to_owned(),
+                Json::from_value(
+                    &spec
+                        .dataset
+                        .as_ref()
+                        .and_then(|dataset| dataset.limit.as_deref())
+                        .and_then(|limit| limit.parse::<u64>().ok()),
+                ),
+            ));
+        }
+        warnings.extend(
+            planned
+                .plan
+                .warnings
+                .iter()
+                .map(|warning| json_string(format!("{}: {}", warning.code, warning.message))),
+        );
+    }
     envelope.warnings = warnings;
     envelope.safe_next_commands = vec![receipt_show_command(receipt_hash.as_deref())];
     crate::Outcome {
         status: CoreExitCode::Success,
         body: Body::Envelope { envelope, format },
-    }
-}
-
-/// Default `--max-rows` for `export run` (reality-check bead E5).
-const DEFAULT_EXPORT_MAX_ROWS: usize = 1_000_000;
-
-/// `--max-rows`, else `<PREFIX>_EXPORT_MAX_ROWS`, else 1,000,000.
-fn export_max_rows(flag: Option<&str>, profile: &str) -> Result<usize, SnowflakeError> {
-    let env_name = format!("{}_EXPORT_MAX_ROWS", crate::profile_env_prefix(profile));
-    let (raw, source) = match flag {
-        Some(value) => (Some(value.to_owned()), "--max-rows".to_owned()),
-        None => (env_value(&env_name), env_name),
-    };
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_EXPORT_MAX_ROWS);
-    };
-    match raw.trim().parse::<usize>() {
-        Ok(value) if value > 0 => Ok(value),
-        _ => Err(SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            format!("{source} must be a positive row count (got `{raw}`)"),
-        )),
     }
 }
 
@@ -2706,6 +2789,10 @@ impl ExportSink {
 }
 
 impl RowSink for ExportSink {
+    fn prefers_raw_partitions(&self) -> bool {
+        true
+    }
+
     fn accept(
         &mut self,
         result_set: &ResultSet,
@@ -2850,7 +2937,7 @@ fn execute_streaming<S: RowSink + 'static>(
 /// address covers exactly the bytes written.
 fn stream_text_export(
     conn: &LiveConn,
-    sql: &str,
+    query: ExportQuery<'_>,
     file: crate::export_path::ArtifactFile,
     options: TextExportOptions,
     max_rows: usize,
@@ -2863,7 +2950,7 @@ fn stream_text_export(
         writer: None,
         max_rows,
     };
-    let (rows, sink) = execute_streaming(conn, sql, QueryRequestOptions::default(), sink)?;
+    let (rows, sink) = execute_streaming(conn, query.sql, query.options, sink)?;
     let Some(writer) = sink.writer else {
         return Err(SnowflakeError::new(
             SnowflakeErrorCode::Internal,

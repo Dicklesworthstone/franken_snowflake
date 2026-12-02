@@ -743,14 +743,36 @@ that live transport and credentials are required); it never fakes an execution.
 | `fsnow receipt show <receipt-hash> --json` | Look up a content-addressed query receipt, its partition evidence, and the audit events that reference it |
 | `fsnow receipt refetch <receipt-hash> [--profile <p>] [--limit <rows>] [--raw-cells] --json` | Re-read a completed statement's rows from Snowflake's result cache (`RESULT_SCAN` on the receipt's query id, kept about 24 hours) without running it again; an older receipt is refused (`FSNOW-7001`), an unknown one is `FSNOW-7002` (live feature) |
 | `fsnow export plan --profile <p> --sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl] [--compression gzip] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json` | Build a content-addressed `COPY INTO <stage>` plan (Snowflake-side unload) and the exact `query write` command that executes it |
-| `fsnow export run --profile <p> --sql <select>\|--query-id <id> --format csv\|jsonl\|parquet\|frame [--compression none\|snappy\|gzip] --out <path> [--overwrite] [--max-rows <n>] [--progress] --json` | Run a read live and write a content-addressed local CSV/JSONL/Parquet/frame artifact (live feature; frame requires `--features frankenpandas`). CSV, JSONL, and Parquet stream to an atomic temporary file as partitions arrive; a result over `--max-rows` (default 1000000) is refused with no file left. `--progress` (also on `query run`) writes one JSON object per statement event (`submitted`, `polled`, `partition_fetched` with rows and bytes, `completed`) to stderr; stdout stays the single envelope. An existing file is replaced only with `--overwrite` (atomically, via rename); a symlink or non-file target is refused. The envelope reports `resolved_path` and `overwrote` |
+| `fsnow export run [--profile <p>] --dataset <id>\|--sql <select>\|--query-id <id> --format csv\|jsonl\|parquet\|frame [--compression none\|snappy\|gzip] --out <path> [--overwrite] [--max-rows <n>] [--progress] --json` | Run a read live and write a content-addressed local CSV/JSONL/Parquet/frame artifact (live feature; frame requires `--features frankenpandas`). CSV, JSONL, and Parquet stream to an atomic temporary file as partitions arrive; a result over `--max-rows` (default 1000000) is refused with no file left. `--progress` (also on `query run`) writes one JSON object per statement event (`submitted`, `polled`, `partition_fetched` with rows and bytes, `completed`) to stderr; stdout stays the single envelope. An existing file is replaced only with `--overwrite` (atomically, via rename); a symlink or non-file target is refused. The envelope reports `resolved_path` and `overwrote` |
 
 ```bash
 fsnow export plan --profile demo-prod --sql "select * from events" --location @my_stage/exports/run_001 --format jsonl --json
 fsnow export run --profile demo-prod --sql "select * from events limit 1000" --format csv --out events.csv --json
 fsnow export run --profile demo-prod --sql "select * from events" --format jsonl --compression gzip --out events.jsonl.gz --json
+fsnow export run --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --max-rows 2000000 --format parquet --out events.parquet --json
 fsnow receipt show 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 --json
 ```
+
+Dataset exports use the same semantic planner as `query run --dataset`: `--entity`,
+`--from`, `--to`, `--as-of`, `--select`, and `--filter` retain typed bindings and
+quoted catalog identifiers. The dataset's recorded profile, database, and schema
+select the source; an explicit conflicting `--profile` is refused before submission.
+The global default profile does not redirect a dataset export.
+
+Without `--limit`, the export requests all matching rows up to an overflow probe
+of `--max-rows + 1`. If more than `--max-rows` rows match, it refuses with no
+published partial file. It does **not** silently reuse the manifest's small
+interactive default. Use `--limit N` to deliberately export a smaller selection;
+`N` must not exceed `--max-rows`. CSV, JSONL (including gzip), and Parquet consume
+validated raw partitions without retaining an additional owned string for every
+cell. Frame output remains a materialized result.
+
+Successful dataset exports include `dataset_id`, `dataset_plan_id`, and
+`dataset_limit` (null when the whole matching selection was requested), alongside
+the artifact's verified content hash and durable query receipt. The MCP
+`export_run` tool accepts `dataset_id` and the same selection fields; its output
+remains confined to the server's export directory.
+
 
 Local CSV and JSONL accept `--compression none` (the default) or `gzip`.
 Gzip encoding streams with the rows; `bytes_written` and the BLAKE3 content

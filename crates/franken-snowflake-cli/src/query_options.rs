@@ -16,6 +16,7 @@ pub(crate) const DEFAULT_STATEMENT_TIMEOUT_SECONDS: u32 = 60;
 pub(crate) const MAX_STATEMENT_TIMEOUT_SECONDS: u32 = 86_400;
 pub(crate) const ROW_EMIT_CAP: usize = 1_000;
 pub(crate) const MAX_ROW_EMIT_CAP: usize = 100_000;
+pub(crate) const DEFAULT_EXPORT_MAX_ROWS: usize = 1_000_000;
 const MAX_BINDINGS_JSON_BYTES: usize = 1_048_576;
 const MAX_BINDING_COUNT: usize = 1_000;
 const MAX_QUERY_TAG_BYTES: usize = 2_000;
@@ -125,6 +126,32 @@ pub(crate) fn parse_limit(raw: Option<&str>) -> Result<usize, SnowflakeError> {
                 format!("--limit must be 1..={MAX_ROW_EMIT_CAP} rows (got `{raw}`)"),
             )),
         },
+    }
+}
+
+/// Local exports share the same explicit flag > source profile > default bound,
+/// including when the source profile comes from a dataset's cached manifest.
+pub(crate) fn export_max_rows(flag: Option<&str>, profile: &str) -> Result<usize, SnowflakeError> {
+    let env_name = format!("{}_EXPORT_MAX_ROWS", crate::profile_env_prefix(profile));
+    let (raw, source) = match flag {
+        Some(value) => (Some(value.to_owned()), "--max-rows".to_owned()),
+        None => (
+            std::env::var(&env_name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            env_name,
+        ),
+    };
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_EXPORT_MAX_ROWS);
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(value) if value > 0 => Ok(value),
+        _ => Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!("{source} must be a positive row count (got `{raw}`)"),
+        )),
     }
 }
 

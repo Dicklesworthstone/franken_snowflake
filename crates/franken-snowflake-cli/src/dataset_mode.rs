@@ -45,6 +45,13 @@ pub struct PlannedDataset {
     pub dataset: StoredDataset,
     /// The profile the query will run under.
     pub profile: String,
+    /// Export refusal boundary, independent of an intentional SQL `--limit`.
+    pub export_max_rows: Option<usize>,
+}
+
+enum DatasetPlanPurpose<'a> {
+    Query,
+    Export { max_rows: Option<&'a str> },
 }
 
 /// Map a planner refusal code to the CLI's stable error code.
@@ -124,6 +131,43 @@ pub fn plan_dataset(
     request_id: &str,
     spec: &DatasetQuerySpec,
 ) -> Result<PlannedDataset, Outcome> {
+    plan_dataset_for(
+        format,
+        command_id,
+        output_contract_id,
+        request_id,
+        spec,
+        DatasetPlanPurpose::Query,
+    )
+}
+
+/// Compile a dataset directly for a local export. Without an explicit limit,
+/// request one extra row so an oversized selection is refused, never silently
+/// exported as the manifest's small interactive default.
+pub fn plan_dataset_export(
+    format: OutputFormat,
+    request_id: &str,
+    spec: &DatasetQuerySpec,
+    max_rows: Option<&str>,
+) -> Result<PlannedDataset, Outcome> {
+    plan_dataset_for(
+        format,
+        "export.run",
+        "fsnow.export.run.v1",
+        request_id,
+        spec,
+        DatasetPlanPurpose::Export { max_rows },
+    )
+}
+
+fn plan_dataset_for(
+    format: OutputFormat,
+    command_id: &'static str,
+    output_contract_id: &'static str,
+    request_id: &str,
+    spec: &DatasetQuerySpec,
+    purpose: DatasetPlanPurpose<'_>,
+) -> Result<PlannedDataset, Outcome> {
     let usage = |message: String| {
         let mut envelope = base_envelope(
             false,
@@ -147,7 +191,7 @@ pub fn plan_dataset(
         }
     };
 
-    let limit = match spec.limit.as_deref() {
+    let mut limit = match spec.limit.as_deref() {
         None => None,
         Some(raw) => match raw.parse::<u64>() {
             Ok(value) if value > 0 => Some(value),
@@ -209,6 +253,27 @@ pub fn plan_dataset(
     }
     let profile = dataset.manifest.profile.clone();
 
+    let export_max_rows = match purpose {
+        DatasetPlanPurpose::Query => None,
+        DatasetPlanPurpose::Export { max_rows: flag } => {
+            let max_rows = crate::query_options::export_max_rows(flag, &profile)
+                .map_err(|error| usage(error.message))?;
+            let max_rows_u64 = u64::try_from(max_rows)
+                .map_err(|_| usage("--max-rows exceeds the supported row count".to_owned()))?;
+            if limit.is_some_and(|limit| limit > max_rows_u64) {
+                return Err(usage(
+                    "dataset export --limit must not exceed --max-rows; raise the export bound or request fewer rows".to_owned(),
+                ));
+            }
+            if limit.is_none() {
+                limit = Some(max_rows_u64.checked_add(1).ok_or_else(|| {
+                    usage("--max-rows must leave room for an overflow-detection row".to_owned())
+                })?);
+            }
+            Some(max_rows)
+        }
+    };
+
     let request = DatasetQueryRequest {
         dataset_id: dataset.manifest.id.clone(),
         select: spec.select.clone(),
@@ -218,7 +283,7 @@ pub fn plan_dataset(
         as_of: spec.as_of.clone(),
         filter,
         limit,
-        export_mode: false,
+        export_mode: export_max_rows.is_some(),
         confirmation_token: None,
         warehouse: None,
         profile_fingerprint: format!("profile:{profile}"),
@@ -254,6 +319,7 @@ pub fn plan_dataset(
         plan,
         dataset,
         profile,
+        export_max_rows,
     })
 }
 

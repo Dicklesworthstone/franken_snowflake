@@ -623,9 +623,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "export.run",
-        invocation: "franken-snowflake export run --profile <profile> --sql <select>|--query-id <id> --format csv|jsonl|parquet|frame [--compression none|snappy|gzip] --out <path> --json",
+        invocation: "franken-snowflake export run [--profile <profile>] --dataset <id>|--sql <select>|--query-id <id> --format csv|jsonl|parquet|frame [--compression none|snappy|gzip] --out <path> [--max-rows <n>] --json",
         output_contract_id: "fsnow.export.run.v1",
-        description: "Run a read statement live and write a content-addressed local CSV/JSONL/Parquet/frame artifact (live feature).",
+        description: "Export a semantic dataset selection or raw read into a content-addressed local CSV/JSONL/Parquet/frame artifact. Dataset filters retain typed bindings; --max-rows refuses oversized selections, while dataset --limit intentionally selects fewer rows (live feature).",
         read_only: true,
         provider_network: true,
         mutates_local_state: true,
@@ -1453,6 +1453,17 @@ fn dataset_spec(
             vec![],
         ));
     }
+    let select = dataset_mode::parse_select(value_after(args, "--select").as_deref());
+    if flag_present(args, "--select") && select.is_empty() {
+        return Err(usage_error(
+            output,
+            command_id,
+            output_contract_id,
+            "--select must name at least one dataset column.",
+            vec![],
+            vec![],
+        ));
+    }
     Ok(Some(dataset_mode::DatasetQuerySpec {
         dataset_id,
         // A dataset already names its source. A global default profile must
@@ -1462,7 +1473,7 @@ fn dataset_spec(
         from: value_after(args, "--from"),
         to: value_after(args, "--to"),
         as_of: value_after(args, "--as-of"),
-        select: dataset_mode::parse_select(value_after(args, "--select").as_deref()),
+        select,
         filter: raw_value_after(args, "--filter"),
         limit: value_after(args, "--limit"),
     }))
@@ -1489,6 +1500,7 @@ fn export_plan_spec(args: &[String]) -> catalog_surface::ExportPlanSpec {
         profile: resolve_profile(value_after(args, "--profile")),
         sql: raw_value_after(args, "--sql"),
         query_id: value_after(args, "--query-id"),
+        dataset: None,
         location: value_after(args, "--location"),
         format: value_after(args, "--format"),
         compression: value_after(args, "--compression"),
@@ -1506,11 +1518,39 @@ fn parse_export(args: &[String], output: OutputFormat) -> Result<Command, Outcom
         Some("plan") => Ok(Command::ExportPlan {
             spec: export_plan_spec(args),
         }),
-        Some("run") => Ok(Command::ExportRun {
-            spec: export_plan_spec(args),
-            out: value_after(args, "--out"),
-            sandbox_out: has_flag(args, "--sandbox-out"),
-        }),
+        Some("run") => {
+            let mut spec = export_plan_spec(args);
+            spec.dataset = dataset_spec(args, output, "export.run", "fsnow.export.run.v1")?;
+            if spec.dataset.is_some() && spec.query_id.is_some() {
+                return Err(usage_error(
+                    output,
+                    "export.run",
+                    "fsnow.export.run.v1",
+                    "Choose exactly one source: --dataset, --sql, or --query-id.",
+                    vec![],
+                    vec![],
+                ));
+            }
+            if spec.dataset.is_none() && flag_present(args, "--limit") {
+                return Err(usage_error(
+                    output,
+                    "export.run",
+                    "fsnow.export.run.v1",
+                    "export run --limit requires --dataset; use SQL LIMIT for raw SQL or --max-rows for the export refusal boundary.",
+                    vec![],
+                    vec![],
+                ));
+            }
+            if let Some(dataset) = &spec.dataset {
+                // The catalog's profile is authoritative when --profile is absent.
+                spec.profile = dataset.profile.clone();
+            }
+            Ok(Command::ExportRun {
+                spec,
+                out: value_after(args, "--out"),
+                sandbox_out: has_flag(args, "--sandbox-out"),
+            })
+        }
         Some(other) => Err(usage_error(
             output,
             "export.plan",
@@ -3286,64 +3326,78 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             ),
             OUTPUT_INPUT,
         ],
-        "export.run" => vec![
-            PROFILE_INPUT,
-            input(
-                "sql",
-                "string",
-                false,
-                "Source SELECT (--sql); exclusive with query_id",
-            ),
-            input(
-                "query_id",
-                "string",
-                false,
-                "Snowflake query id to export via RESULT_SCAN (--query-id)",
-            ),
-            input(
-                "format",
-                "string",
-                false,
-                "csv (default), jsonl, parquet, or frame (--format)",
-            ),
-            input(
-                "compression",
-                "string",
-                false,
-                "CSV/JSONL: none (default) or gzip; Parquet: snappy (default), gzip, or none; frame: none (--compression)",
-            ),
-            input(
-                "out",
-                "string",
-                true,
-                "Local file path for the artifact (--out); an existing file is refused unless --overwrite, and a symlink or non-file target is always refused",
-            ),
-            input(
-                "overwrite",
-                "boolean",
-                false,
-                "Atomically replace an existing --out file (--overwrite)",
-            ),
-            input(
-                "sandbox_out",
-                "boolean",
-                false,
-                "Confine --out to a relative path, without `..` or symlinked components, under <data dir>/exports (--sandbox-out; the MCP export_run tool always sets it)",
-            ),
-            input(
-                "max_rows",
-                "integer",
-                false,
-                "Refuse (FSNOW-3004) a result with more rows than this (--max-rows; default <PREFIX>_EXPORT_MAX_ROWS or 1000000)",
-            ),
-            input(
-                "progress",
-                "boolean",
-                false,
-                "One JSON object per statement event (submitted, polled, partition_fetched, completed) on stderr (--progress)",
-            ),
-            OUTPUT_INPUT,
-        ],
+        "export.run" => {
+            let mut inputs = vec![
+                input(
+                    "profile",
+                    "string",
+                    false,
+                    "Profile id; dataset mode defaults to its catalog profile, raw SQL/query-id mode to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE (--profile)",
+                ),
+                input(
+                    "sql",
+                    "string",
+                    false,
+                    "Source SELECT (--sql); exclusive with dataset and query_id",
+                ),
+                input(
+                    "query_id",
+                    "string",
+                    false,
+                    "Snowflake query id to export via RESULT_SCAN (--query-id)",
+                ),
+                input(
+                    "format",
+                    "string",
+                    false,
+                    "csv (default), jsonl, parquet, or frame (--format)",
+                ),
+                input(
+                    "compression",
+                    "string",
+                    false,
+                    "CSV/JSONL: none (default) or gzip; Parquet: snappy (default), gzip, or none; frame: none (--compression)",
+                ),
+                input(
+                    "out",
+                    "string",
+                    true,
+                    "Local file path for the artifact (--out); an existing file is refused unless --overwrite, and a symlink or non-file target is always refused",
+                ),
+                input(
+                    "overwrite",
+                    "boolean",
+                    false,
+                    "Atomically replace an existing --out file (--overwrite)",
+                ),
+                input(
+                    "sandbox_out",
+                    "boolean",
+                    false,
+                    "Confine --out to a relative path, without `..` or symlinked components, under <data dir>/exports (--sandbox-out; the MCP export_run tool always sets it)",
+                ),
+                input(
+                    "max_rows",
+                    "integer",
+                    false,
+                    "Refuse (FSNOW-3004) a result with more rows than this (--max-rows; default <PREFIX>_EXPORT_MAX_ROWS or 1000000)",
+                ),
+                input(
+                    "progress",
+                    "boolean",
+                    false,
+                    "One JSON object per statement event (submitted, polled, partition_fetched, completed) on stderr (--progress)",
+                ),
+                OUTPUT_INPUT,
+            ];
+            inputs.extend(dataset_mode_inputs().into_iter().map(|mut spec| {
+                if spec.name == "limit" {
+                    spec.description = "Intentionally export at most this many dataset rows (--limit; requires --dataset and must not exceed --max-rows). Without it, export all matching rows or refuse if the export cap is exceeded.";
+                }
+                spec
+            }));
+            inputs
+        }
         "tui" => vec![PROFILE_INPUT],
         "text.index" => vec![
             PROFILE_INPUT,
@@ -5826,23 +5880,38 @@ fn export_run_dispatch(
     out: Option<String>,
     _sandbox_out: bool,
 ) -> Outcome {
+    let mut profile = spec.profile;
+    let mut data = vec![
+        ("out", option_json(out)),
+        ("format", option_json(spec.format)),
+        (
+            "requires",
+            json_array(vec![
+                json_string("live SQL API transport (build with --features live)"),
+                json_string("profile credential handles"),
+            ]),
+        ),
+    ];
+    if let Some(dataset) = &spec.dataset {
+        let planned = match dataset_mode::plan_dataset_export(
+            format,
+            &request_id,
+            dataset,
+            spec.max_rows.as_deref(),
+        ) {
+            Ok(planned) => planned,
+            Err(outcome) => return outcome,
+        };
+        profile = Some(planned.profile.clone());
+        data.extend(dataset_mode::plan_json(&planned));
+    }
     live_transport_required_with_data(
         format,
         "export.run",
         "fsnow.export.run.v1",
         request_id,
-        spec.profile,
-        json_object(vec![
-            ("out", option_json(out)),
-            ("format", option_json(spec.format)),
-            (
-                "requires",
-                json_array(vec![
-                    json_string("live SQL API transport (build with --features live)"),
-                    json_string("profile credential handles"),
-                ]),
-            ),
-        ]),
+        profile,
+        json_object(data),
         vec![
             "franken-snowflake export plan --profile <profile> --sql <select> --location @stage/path --json"
                 .to_string(),
@@ -6024,14 +6093,22 @@ fn validate_known_flags(output: OutputFormat, args: &[String]) -> Result<(), Out
                     vec![],
                 ));
             }
-            if flag_requires_value(flag_name) && !arg.contains('=') {
-                let Some(next) = args.get(index + 1) else {
-                    return Err(missing_flag_value_outcome(output, flag_name));
-                };
-                if next.starts_with('-') && !flag_allows_flag_like_value(flag_name) {
-                    return Err(missing_flag_value_outcome(output, flag_name));
+            if flag_requires_value(flag_name) {
+                if let Some((_, value)) = arg.split_once('=') {
+                    if value.is_empty() {
+                        return Err(missing_flag_value_outcome(output, flag_name));
+                    }
+                } else {
+                    let Some(next) = args.get(index + 1) else {
+                        return Err(missing_flag_value_outcome(output, flag_name));
+                    };
+                    if next.is_empty()
+                        || (next.starts_with('-') && !flag_allows_flag_like_value(flag_name))
+                    {
+                        return Err(missing_flag_value_outcome(output, flag_name));
+                    }
+                    skip_next = true;
                 }
-                skip_next = true;
             }
             continue;
         }
@@ -6239,6 +6316,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--limit"
             | "--location"
             | "--max-file-size"
+            | "--max-rows"
             | "--max-stage-refs"
             | "--name"
             | "--out"
@@ -6953,6 +7031,146 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn dataset_export_parser_preserves_selection_and_rejects_ignored_flags() -> Result<(), String> {
+        let filter = r#"{"column":"AMOUNT","op":"gte","value":"12345678901234567890.123"}"#;
+        let invocation = parse_invocation(
+            [
+                "export",
+                "run",
+                "--dataset",
+                "orders",
+                "--entity",
+                "customer ' 1",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-12-31",
+                "--as-of",
+                "2025-01-01T00:00:00Z",
+                "--select",
+                "EVENT_DATE,AMOUNT",
+                "--filter",
+                filter,
+                "--limit",
+                "100",
+                "--max-rows",
+                "200",
+                "--out",
+                "orders.jsonl.gz",
+                "--format",
+                "jsonl",
+                "--compression",
+                "gzip",
+                "--sandbox-out",
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let Command::ExportRun {
+            spec,
+            out,
+            sandbox_out,
+        } = invocation.command
+        else {
+            return Err("dataset source did not select export run".to_owned());
+        };
+        // A global default must never become an explicit dataset-profile override.
+        assert!(spec.profile.is_none());
+        assert_eq!(out.as_deref(), Some("orders.jsonl.gz"));
+        assert!(sandbox_out);
+        assert_eq!(spec.max_rows.as_deref(), Some("200"));
+        let dataset = spec.dataset.ok_or("missing dataset source")?;
+        assert!(dataset.profile.is_none());
+        assert_eq!(dataset.dataset_id, "orders");
+        assert_eq!(dataset.entity.as_deref(), Some("customer ' 1"));
+        assert_eq!(dataset.from.as_deref(), Some("2024-01-01"));
+        assert_eq!(dataset.to.as_deref(), Some("2024-12-31"));
+        assert_eq!(dataset.as_of.as_deref(), Some("2025-01-01T00:00:00Z"));
+        assert_eq!(dataset.select, ["EVENT_DATE", "AMOUNT"]);
+        assert_eq!(dataset.filter.as_deref(), Some(filter));
+        assert_eq!(dataset.limit.as_deref(), Some("100"));
+        for flags in [
+            vec!["--dataset", "orders", "--sql", "select 1"],
+            vec!["--dataset", "orders", "--query-id", "qid"],
+            vec!["--sql", "select 1", "--entity", "customer"],
+            vec!["--sql", "select 1", "--limit", "10"],
+            vec!["--query-id", "qid", "--filter", filter],
+            vec!["--dataset", "orders", "--bindings-env", "UNUSED_BINDINGS"],
+            vec!["--dataset", "orders", "--select", ","],
+            vec!["--dataset", "orders", "--select", " , "],
+            vec!["--dataset", "orders", "--select", " "],
+        ] {
+            let mut args = vec!["export".to_owned(), "run".to_owned()];
+            args.extend(flags.into_iter().map(str::to_owned));
+            assert!(parse_invocation(args).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_export_refuses_missing_selection_and_cap_values() {
+        for flag in [
+            "--dataset",
+            "--entity",
+            "--filter",
+            "--limit",
+            "--max-rows",
+            "--from",
+            "--to",
+            "--as-of",
+            "--select",
+        ] {
+            for value_args in [
+                vec![format!("{flag}=")],
+                vec![flag.to_owned(), String::new()],
+                vec![flag.to_owned()],
+            ] {
+                let mut args: Vec<String> = [
+                    "export",
+                    "run",
+                    "--dataset",
+                    "orders",
+                    "--out",
+                    "orders.csv",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+                args.extend(value_args);
+                let error = parse_invocation(args).expect_err("empty values must be refused");
+                let Body::Envelope { envelope, .. } = error.body else {
+                    panic!("missing flag value must return an error envelope");
+                };
+                let error = envelope.error.expect("missing-value diagnostic");
+                assert!(
+                    error
+                        .message
+                        .contains(&format!("Missing value for `{flag}`")),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+
+        let args = [
+            "export",
+            "run",
+            "--dataset",
+            "orders",
+            "--max-rows",
+            "--out",
+            "orders.csv",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(parse_invocation(args).is_err());
     }
 
     #[cfg(unix)]
