@@ -522,7 +522,10 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         }
     }
 
-    /// Fetch partitions in order and stream them into the caller's sink.
+    /// Fetch completed partitions in order and stream them into the caller's
+    /// sink. Non-200 responses are typed failures, never partition data. A
+    /// cancellation at any await boundary honors the request's cleanup policy
+    /// before preserving the original cancellation reason.
     pub async fn stream_partitions<S>(
         &self,
         cx: &Cx,
@@ -532,31 +535,32 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
     where
         S: PartitionSink,
     {
-        if cx.checkpoint().is_err() {
-            return TransportOutcome::cancelled(cancel_reason_or(
-                cx,
-                CancelReason::parent_cancelled,
-            ));
-        }
         let summary = match request.plan() {
             Ok(summary) => summary,
             Err(error) => return TransportOutcome::err(error.into_snowflake_error()),
         };
+        if cx.checkpoint().is_err() {
+            let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
+            return self
+                .cancel_stream_after_local_cancel(cx, &request, reason)
+                .await;
+        }
         for partition in request.seed_partitions.iter().cloned() {
             if cx.checkpoint().is_err() {
                 let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
                 return self
-                    .cancel_stream_after_local_cancel(cx, &request, &summary, reason)
+                    .cancel_stream_after_local_cancel(cx, &request, reason)
                     .await;
             }
-            if let Err(error) = sink.accept(cx, partition).await {
-                return TransportOutcome::err(error.into_snowflake_error());
-            }
+            let accepted = sink.accept(cx, partition).await;
             if cx.checkpoint().is_err() {
                 let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
                 return self
-                    .cancel_stream_after_local_cancel(cx, &request, &summary, reason)
+                    .cancel_stream_after_local_cancel(cx, &request, reason)
                     .await;
+            }
+            if let Err(error) = accepted {
+                return TransportOutcome::err(error.into_snowflake_error());
             }
         }
 
@@ -564,10 +568,10 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             if cx.checkpoint().is_err() {
                 let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
                 return self
-                    .cancel_stream_after_local_cancel(cx, &request, &summary, reason)
+                    .cancel_stream_after_local_cancel(cx, &request, reason)
                     .await;
             }
-            let body: PartitionBody = match self
+            let fetched: TransportOutcome<PartitionBody> = self
                 .execute(
                     cx,
                     PlannedTransportRequest::partition(
@@ -578,26 +582,47 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                     ),
                     TransportRouteKind::Partition,
                 )
-                .await
-            {
+                .await;
+            // A successful exchange can become ready on the same wake as a
+            // local cancel. Check before handing its bytes to a side-effecting
+            // sink, and do not let a transport error hide that cancellation.
+            let reason = match &fetched {
+                TransportOutcome::Cancelled(reason) => Some(reason.clone()),
+                TransportOutcome::Ok(_) | TransportOutcome::Err(_)
+                    if cx.checkpoint().is_err() =>
+                {
+                    Some(cancel_reason_or(cx, CancelReason::parent_cancelled))
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return self
+                    .cancel_stream_after_local_cancel(cx, &request, reason)
+                    .await;
+            }
+            let body = match fetched {
                 TransportOutcome::Ok(body) => body,
                 TransportOutcome::Err(error) => return TransportOutcome::err(error),
                 TransportOutcome::Cancelled(reason) => return TransportOutcome::cancelled(reason),
                 TransportOutcome::Panicked(payload) => return TransportOutcome::panicked(payload),
             };
+            if let Some(error) = partition_stream_status_error(body.status, partition) {
+                return TransportOutcome::err(error);
+            }
             let decoded = DecodedPartition {
                 partition,
                 body: body.body,
                 compression: body.compression,
             };
-            if let Err(error) = sink.accept(cx, decoded).await {
-                return TransportOutcome::err(error.into_snowflake_error());
-            }
+            let accepted = sink.accept(cx, decoded).await;
             if cx.checkpoint().is_err() {
                 let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
                 return self
-                    .cancel_stream_after_local_cancel(cx, &request, &summary, reason)
+                    .cancel_stream_after_local_cancel(cx, &request, reason)
                     .await;
+            }
+            if let Err(error) = accepted {
+                return TransportOutcome::err(error.into_snowflake_error());
             }
         }
 
@@ -608,7 +633,6 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         &self,
         cx: &Cx,
         request: &PartitionStreamRequest,
-        _summary: &PartitionStreamSummary,
         reason: CancelReason,
     ) -> TransportOutcome<PartitionStreamSummary> {
         if request.remote_cancel_on_local_cancel {
@@ -625,6 +649,50 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             TransportOutcome::cancelled(reason)
         }
     }
+}
+
+/// The low-level fetch API retains status and body so the SQL API driver can
+/// refresh credentials or parse failure details. A streaming sink has no such
+/// status channel: only completed partition bytes may cross that boundary.
+fn partition_stream_status_error(
+    status: StatusClass,
+    partition: u32,
+) -> Option<franken_snowflake_core::error::SnowflakeError> {
+    use franken_snowflake_core::error::{SnowflakeError, SnowflakeErrorCode};
+
+    let (code, detail) = match status {
+        StatusClass::Completed => return None,
+        StatusClass::Unauthorized => (
+            SnowflakeErrorCode::CredentialExpired,
+            "the bearer credential was rejected (HTTP 401)",
+        ),
+        StatusClass::StatementTimeout => (
+            SnowflakeErrorCode::StatementTimeout,
+            "the statement timed out (HTTP 408)",
+        ),
+        StatusClass::QueryFailure => (
+            SnowflakeErrorCode::StatementFailed,
+            "the statement failed (HTTP 422)",
+        ),
+        StatusClass::RateLimited => (
+            SnowflakeErrorCode::RateLimited,
+            "the server rate-limited the request (HTTP 429)",
+        ),
+        StatusClass::Running => (
+            SnowflakeErrorCode::UpstreamError,
+            "the statement is still running (HTTP 202)",
+        ),
+        StatusClass::ServerErrorRetryable | StatusClass::Unexpected => (
+            SnowflakeErrorCode::UpstreamError,
+            "the server returned an unexpected HTTP status",
+        ),
+    };
+    // Upstream response bodies can contain SQL, values, and credentials. This
+    // transport layer deliberately reports only the partition and status class.
+    Some(SnowflakeError::new(
+        code,
+        format!("partition {partition} was not completed: {detail}"),
+    ))
 }
 
 fn stream_cancel_cleanup_outcome<T>(
@@ -4297,9 +4365,247 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingPartitionSink {
+        accepted: Vec<DecodedPartition>,
+    }
+
+    impl PartitionSink for RecordingPartitionSink {
+        fn accept(
+            &mut self,
+            _cx: &Cx,
+            partition: DecodedPartition,
+        ) -> impl Future<Output = Result<(), TransportError>> {
+            self.accepted.push(partition);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn partition_stream_request() -> PartitionStreamRequest {
+        PartitionStreamRequest {
+            auth: auth(),
+            statement_handle: StatementHandle::new("stmt-stream"),
+            first_partition: 1,
+            end_partition_exclusive: 3,
+            max_concurrent_fetches: 2,
+            child_budget: Budget::unlimited(),
+            remote_cancel_on_local_cancel: true,
+            seed_partitions: vec![decoded_partition(0)],
+        }
+    }
+
+    #[test]
+    fn partition_stream_never_delivers_http_error_bodies_or_fetches_past_them() {
+        use franken_snowflake_core::error::SnowflakeErrorCode;
+
+        asupersync::test_utils::run_test(|| async {
+            for (status, code) in [
+                (202, SnowflakeErrorCode::UpstreamError),
+                (204, SnowflakeErrorCode::UpstreamError),
+                (400, SnowflakeErrorCode::UpstreamError),
+                (401, SnowflakeErrorCode::CredentialExpired),
+                (403, SnowflakeErrorCode::UpstreamError),
+                (404, SnowflakeErrorCode::UpstreamError),
+                (408, SnowflakeErrorCode::StatementTimeout),
+                (422, SnowflakeErrorCode::StatementFailed),
+                (429, SnowflakeErrorCode::RetryBudgetExhausted),
+                (503, SnowflakeErrorCode::RetryBudgetExhausted),
+            ] {
+                let client = scripted_client(
+                    1,
+                    vec![
+                        ok_json(status, r#"{"message":"private upstream query detail"}"#),
+                        ok_json(200, r#"[["must not be fetched"]]"#),
+                    ],
+                );
+                let cx = Cx::for_testing();
+                let mut sink = RecordingPartitionSink::default();
+                let outcome = client
+                    .stream_partitions(&cx, partition_stream_request(), &mut sink)
+                    .await;
+                match outcome {
+                    TransportOutcome::Err(error) => {
+                        assert_eq!(error.code, code, "HTTP {status}: {error:?}");
+                        assert!(!error.message.contains("private upstream query detail"));
+                    }
+                    other => assert!(
+                        matches!(other, TransportOutcome::Err(_)),
+                        "HTTP {status} was not refused: {other:?}",
+                    ),
+                }
+                assert_eq!(sink.accepted, vec![decoded_partition(0)], "HTTP {status}");
+                assert_eq!(client.client.requests().len(), 1, "HTTP {status}");
+            }
+        });
+    }
+
+    #[test]
+    fn partition_stream_delivers_seeds_identity_and_gzip_partitions_in_order() {
+        use asupersync::http::compress::{Compressor, GzipCompressor};
+
+        asupersync::test_utils::run_test(|| async {
+            let first = br#"[["one"]]"#;
+            let second = br#"[["two"]]"#;
+            let mut compressed = Vec::new();
+            let mut compressor = GzipCompressor::new();
+            assert!(compressor.compress(first, &mut compressed).is_ok());
+            assert!(compressor.finish(&mut compressed).is_ok());
+            let compressed_len = compressed.len();
+            let client = scripted_client(
+                1,
+                vec![
+                    Ok(Response::new(200, "OK", compressed)
+                        .with_header("content-encoding", "gzip")),
+                    Ok(Response::new(200, "OK", second.to_vec())),
+                ],
+            );
+            let cx = Cx::for_testing();
+            let mut sink = RecordingPartitionSink::default();
+            let outcome = client
+                .stream_partitions(&cx, partition_stream_request(), &mut sink)
+                .await;
+            assert!(
+                matches!(outcome, TransportOutcome::Ok(ref summary)
+                    if summary.planned_partitions == 2 && summary.accepted_seed_partitions == 1),
+                "{outcome:?}",
+            );
+            assert_eq!(
+                sink.accepted
+                    .iter()
+                    .map(|body| body.partition)
+                    .collect::<Vec<_>>(),
+                vec![0, 1, 2],
+            );
+            assert_eq!(sink.accepted[1].body, first);
+            assert_eq!(sink.accepted[2].body, second);
+            assert_eq!(
+                sink.accepted[1].compression.content_encoding,
+                ContentEncoding::Gzip,
+            );
+            assert_eq!(
+                sink.accepted[1].compression.compressed_bytes,
+                compressed_len as u64,
+            );
+            assert_eq!(
+                sink.accepted[1].compression.uncompressed_bytes,
+                first.len() as u64,
+            );
+            let requests = client.client.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].url.ends_with("stmt-stream?partition=1"));
+            assert!(requests[1].url.ends_with("stmt-stream?partition=2"));
+        });
+    }
+
+    #[test]
+    fn partition_stream_cleans_up_fetch_cancellation_before_delivering_late_data() {
+        asupersync::test_utils::run_test(|| async {
+            for (response, cancel_in_flight, expected_kind) in [
+                (Err(AsupersyncClientError::Cancelled), true, CancelKind::User),
+                (ok_json(200, r#"[["late data"]]"#), true, CancelKind::User),
+                (network_error(), true, CancelKind::User),
+                (
+                    Err(AsupersyncClientError::DeadlineExceeded),
+                    false,
+                    CancelKind::Deadline,
+                ),
+            ] {
+                let cx = Cx::for_testing();
+                let mut raw = ScriptedRaw::new(vec![response, ok_json(200, "{}")]);
+                raw.cancel_in_flight = cancel_in_flight.then(|| cx.clone());
+                let client = SnowflakeHttpClient::new(fast_retry_config(1), raw);
+                let request = PartitionStreamRequest {
+                    seed_partitions: Vec::new(),
+                    ..partition_stream_request()
+                };
+                let mut sink = RecordingPartitionSink::default();
+                let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                assert!(
+                    matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                        if reason.kind == expected_kind),
+                    "{outcome:?}",
+                );
+                assert!(sink.accepted.is_empty());
+                let requests = client.client.requests();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0].method, Method::Get);
+                assert_eq!(requests[1].method, Method::Post);
+                assert!(requests[1].url.ends_with("/stmt-stream/cancel"));
+                assert!(
+                    requests[1]
+                        .timeout
+                        .is_some_and(|limit| !limit.is_zero()
+                            && limit <= DEFAULT_CANCEL_ATTEMPT_TIMEOUT)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn partition_stream_honors_preexisting_cancellation_cleanup_policy() {
+        asupersync::test_utils::run_test(|| async {
+            for (kind, enabled, cleanup_status, expected_requests) in [
+                (CancelKind::User, true, 200, 1),
+                (CancelKind::User, true, 503, 1),
+                (CancelKind::User, false, 200, 0),
+                (CancelKind::ParentCancelled, true, 200, 0),
+            ] {
+                let cx = Cx::for_testing();
+                cx.cancel_with(kind, Some("stopped before streaming"));
+                let client = scripted_client(1, vec![ok_json(cleanup_status, "{}")]);
+                let request = PartitionStreamRequest {
+                    end_partition_exclusive: 1,
+                    remote_cancel_on_local_cancel: enabled,
+                    seed_partitions: Vec::new(),
+                    ..partition_stream_request()
+                };
+                let mut sink = RecordingPartitionSink::default();
+                let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                assert!(
+                    matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                        if reason.kind == kind),
+                    "{outcome:?}",
+                );
+                assert!(sink.accepted.is_empty());
+                let requests = client.client.requests();
+                assert_eq!(requests.len(), expected_requests);
+                assert!(requests.iter().all(|request| {
+                    request.method == Method::Post
+                        && request.url.ends_with("/stmt-stream/cancel")
+                }));
+            }
+        });
+    }
+
+    #[test]
+    fn partition_stream_cleans_up_an_exhausted_child_budget_without_fetching() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::for_testing();
+            let client = scripted_client(1, vec![ok_json(200, "{}")]);
+            let request = PartitionStreamRequest {
+                child_budget: Budget::new().with_deadline(Time::ZERO),
+                seed_partitions: Vec::new(),
+                ..partition_stream_request()
+            };
+            let mut sink = RecordingPartitionSink::default();
+            let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+            assert!(
+                matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                    if reason.kind == CancelKind::Deadline),
+                "{outcome:?}",
+            );
+            assert!(sink.accepted.is_empty());
+            let requests = client.client.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, Method::Post);
+            assert!(requests[0].url.ends_with("/stmt-stream/cancel"));
+        });
+    }
+
     struct CancellingSink {
         cx: Cx,
         accepted: u32,
+        reject: bool,
     }
 
     impl PartitionSink for CancellingSink {
@@ -4311,8 +4617,52 @@ mod tests {
             self.accepted = self.accepted.saturating_add(1);
             self.cx
                 .cancel_with(CancelKind::User, Some("partition sink cancelled"));
-            std::future::ready(Ok(()))
+            std::future::ready(if self.reject {
+                Err(TransportError::new(
+                    TransportErrorCode::ResponseDecodeFailed,
+                    "sink stopped after cancellation",
+                ))
+            } else {
+                Ok(())
+            })
         }
+    }
+
+    #[test]
+    fn partition_stream_sink_cancellation_does_not_become_a_sink_error() {
+        asupersync::test_utils::run_test(|| async {
+            for seed in [true, false] {
+                let cx = Cx::for_testing();
+                let responses = if seed {
+                    vec![ok_json(200, "{}")]
+                } else {
+                    vec![ok_json(200, "[]"), ok_json(200, "{}")]
+                };
+                let client = scripted_client(1, responses);
+                let mut request = partition_stream_request();
+                if !seed {
+                    request.seed_partitions.clear();
+                }
+                let mut sink = CancellingSink {
+                    cx: cx.clone(),
+                    accepted: 0,
+                    reject: true,
+                };
+                let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                assert!(
+                    matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                        if reason.kind == CancelKind::User),
+                    "{outcome:?}",
+                );
+                assert_eq!(sink.accepted, 1);
+                let requests = client.client.requests();
+                assert_eq!(requests.len(), if seed { 1 } else { 2 });
+                assert!(requests.last().is_some_and(|request| {
+                    request.method == Method::Post
+                        && request.url.ends_with("/stmt-stream/cancel")
+                }));
+            }
+        });
     }
 
     #[test]
@@ -4343,6 +4693,7 @@ mod tests {
         let mut sink = CancellingSink {
             cx: cx.clone(),
             accepted: 0,
+            reject: false,
         };
 
         let outcome = poll_ready(client.stream_partitions(&cx, request, &mut sink));
