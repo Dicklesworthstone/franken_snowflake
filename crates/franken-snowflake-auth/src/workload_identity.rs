@@ -1,18 +1,17 @@
-//! RFC 7523 Native OIDC Workload Identity Federation for keyless cloud agents.
+//! Snowflake SQL API workload identity authentication from provider-issued tokens.
 //!
-//! Enables agents running in Kubernetes (IRSA, projected service account tokens),
-//! AWS, GCP, Azure, or GitHub Actions to authenticate to Snowflake by exchanging
-//! a short-lived OIDC JWT assertion for a Snowflake OAuth session token without
-//! storing any static private keys or PATs.
+//! The normal profile path uses DocumentedWifAuth and sends
+//! `WIF.<PROVIDER>.<token>` directly to Snowflake. It never exchanges the assertion.
+//! Official protocol: https://docs.snowflake.com/en/developer-guide/sql-api/authenticating
+//! ("Using workload identity federation", consulted 2026-12-01).
 //!
-//! Conforms strictly to:
-//! - RFC 7523: JSON Web Token (JWT) Profile for OAuth 2.0 Client Authentication
-//!   and Authorization Grants (`urn:ietf:params:oauth:grant-type:jwt-bearer`).
-//! - RFC 7519: JSON Web Token (JWT) format and standard claims (`exp`, `iat`, `iss`, `sub`).
-//! - Snowflake OAuth 2.0 Workload Identity token-exchange endpoint.
+//! The earlier RFC 7523 experiment remains below for explicit experimental
+//! callers. It is not Snowflake SQL API workload identity federation, and
+//! AuthProfile refuses to resolve its legacy configuration.
 
 use std::fmt;
 use std::future::Future;
+use std::io::Read;
 use std::path::Path;
 
 use asupersync::Cx;
@@ -21,6 +20,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
+use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::redaction_policy::REDACTED;
@@ -76,20 +76,17 @@ impl OidcHttpExchange for AsupersyncHttpClient {
     }
 }
 
-/// A non-secret pointer to an OIDC token assertion.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Bound credential-file reads before allocating from an untrusted source.
+const MAX_PROVIDER_ASSERTION_BYTES: usize = 64 * 1024;
+
+/// A non-secret pointer to an OIDC token assertion. Serialized diagnostics and
+/// formatting expose only opaque handles, including for projected token files.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OidcTokenSource {
-    EnvVar {
-        #[serde(skip_serializing)]
-        name: String,
-    },
-    File {
-        path: String,
-    },
-    SecretProvider {
-        handle: String,
-    },
+    EnvVar { name: String },
+    File { path: String },
+    SecretProvider { handle: String },
 }
 
 impl OidcTokenSource {
@@ -110,11 +107,20 @@ impl OidcTokenSource {
         }
     }
 
+    pub(crate) fn validate_handle(&self) -> Result<(), AuthError> {
+        let (kind, handle) = match self {
+            Self::EnvVar { name } => ("environment variable", name),
+            Self::File { path } => ("token file", path),
+            Self::SecretProvider { handle } => ("secret provider", handle),
+        };
+        crate::validate_secret_source_handle(kind, handle)
+    }
+
     #[must_use]
     pub fn credential_handle(&self) -> String {
         match self {
             Self::EnvVar { name } => opaque_credential_handle("env", name),
-            Self::File { path } => format!("file:{path}"),
+            Self::File { path } => opaque_credential_handle("file", path),
             Self::SecretProvider { handle } => opaque_credential_handle("provider", handle),
         }
     }
@@ -138,7 +144,7 @@ impl OidcTokenSource {
                 } else {
                     SecretPresence::Missing
                 };
-                (SecretSourceKind::EnvVar, presence)
+                (SecretSourceKind::File, presence)
             }
             Self::SecretProvider { .. } => (
                 SecretSourceKind::SecretProvider,
@@ -148,44 +154,91 @@ impl OidcTokenSource {
     }
 
     pub fn resolve<R: SecretResolver>(&self, resolver: &R) -> Result<SecretValue, AuthError> {
-        match self {
-            Self::EnvVar { name } => resolver.read_env_secret(name),
+        self.validate_handle()?;
+        let resolved = match self {
+            Self::EnvVar { name } => resolver
+                .read_env_secret(name)
+                .map_err(|error| self.opaque_resolver_error(error))?,
             Self::File { path } => {
-                let content =
-                    std::fs::read_to_string(path).map_err(|err| AuthError::OidcAssertionIo {
-                        path: path.clone(),
-                        reason: err.to_string(),
-                    })?;
-                let trimmed = content.trim();
-                if trimmed.is_empty() {
-                    return Err(AuthError::OidcAssertionMalformed {
-                        reason: format!("token file `{path}` is empty"),
-                        remediation: "ensure projected service account token or file contains a non-empty OIDC JWT".to_string(),
+                let io_error = |error: std::io::Error| AuthError::OidcAssertionIo {
+                    path: self.credential_handle(),
+                    reason: error.to_string(),
+                };
+                let metadata = std::fs::metadata(path).map_err(io_error)?;
+                if !metadata.is_file() {
+                    return Err(AuthError::OidcAssertionIo {
+                        path: self.credential_handle(),
+                        reason: "credential source is not a regular file".to_owned(),
                     });
                 }
-                SecretValue::new(trimmed)
+                let file = std::fs::File::open(path).map_err(io_error)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_PROVIDER_ASSERTION_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(io_error)?;
+                if bytes.len() > MAX_PROVIDER_ASSERTION_BYTES {
+                    return Err(assertion_too_large());
+                }
+                let content =
+                    String::from_utf8(bytes).map_err(|_| AuthError::OidcAssertionMalformed {
+                        reason: "provider token file is not UTF-8".to_owned(),
+                        remediation: "supply a file containing one provider-issued JWT".to_owned(),
+                    })?;
+                SecretValue::new(content.trim())?
             }
-            Self::SecretProvider { handle } => resolver.read_provider_secret(handle),
+            Self::SecretProvider { handle } => resolver
+                .read_provider_secret(handle)
+                .map_err(|error| self.opaque_resolver_error(error))?,
+        };
+        if resolved.expose_secret().len() > MAX_PROVIDER_ASSERTION_BYTES {
+            return Err(assertion_too_large());
         }
+        Ok(resolved)
+    }
+
+    fn opaque_resolver_error(&self, error: AuthError) -> AuthError {
+        match error {
+            AuthError::MissingEnvVar { .. } => AuthError::MissingEnvVar {
+                name: self.credential_handle(),
+                next_command: "franken-snowflake profile validate <profile> --json".to_owned(),
+            },
+            AuthError::UnsupportedSecretProvider { .. } => AuthError::UnsupportedSecretProvider {
+                handle: self.credential_handle(),
+            },
+            error => error,
+        }
+    }
+}
+
+fn assertion_too_large() -> AuthError {
+    AuthError::OidcAssertionMalformed {
+        reason: "provider token exceeds the 64 KiB credential limit".to_owned(),
+        remediation: "supply one provider-issued JWT, not a credential bundle".to_owned(),
+    }
+}
+
+impl Serialize for OidcTokenSource {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let kind = match self {
+            Self::EnvVar { .. } => "env_var",
+            Self::File { .. } => "file",
+            Self::SecretProvider { .. } => "secret_provider",
+        };
+        let mut state = serializer.serialize_struct("OidcTokenSource", 2)?;
+        state.serialize_field("kind", kind)?;
+        state.serialize_field("credential_handle", &self.credential_handle())?;
+        state.end()
     }
 }
 
 impl fmt::Debug for OidcTokenSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EnvVar { name } => f
-                .debug_struct("OidcTokenSource::EnvVar")
-                .field("credential_handle", &opaque_credential_handle("env", name))
-                .finish(),
-            Self::File { path } => f
-                .debug_struct("OidcTokenSource::File")
-                .field("path", path)
-                .finish(),
-            Self::SecretProvider { handle } => f
-                .debug_struct("OidcTokenSource::SecretProvider")
-                .field("handle", handle)
-                .finish(),
-        }
+        f.debug_struct("OidcTokenSource")
+            .field("credential_handle", &self.credential_handle())
+            .finish()
     }
 }
 
@@ -779,7 +832,7 @@ impl fmt::Display for WorkloadIdentityAuth {
 //
 // Official Snowflake SQL API authentication reference:
 // https://docs.snowflake.com/en/developer-guide/sql-api/authenticating
-// ("Using workload identity federation", consulted 2026-09-23 / 2026-10-14):
+// ("Using workload identity federation", consulted 2026-12-01):
 //
 // - Header: `Authorization: Bearer WIF.{AWS|AZURE|GCP|OIDC}.{token}`
 // - Header: `X-Snowflake-Authorization-Token-Type: WORKLOAD_IDENTITY_FEDERATION`
@@ -835,10 +888,8 @@ impl WifProvider {
             "azure" => Ok(Self::Azure),
             "gcp" => Ok(Self::Gcp),
             "oidc" => Ok(Self::Oidc),
-            other => Err(AuthError::OidcAssertionMalformed {
-                reason: format!(
-                    "unsupported WIF provider `{other}`; expected one of aws, azure, gcp, or oidc"
-                ),
+            _ => Err(AuthError::OidcAssertionMalformed {
+                reason: "unsupported WIF provider; expected aws, azure, gcp, or oidc".to_owned(),
                 remediation: "set <PREFIX>_WIF_PROVIDER to aws, azure, gcp, or oidc".to_string(),
             }),
         }
@@ -887,10 +938,12 @@ pub fn build_wif_auth_headers(
     ))
 }
 
-/// Stateful Workload Identity Federation authenticator implementing Snowflake's
-/// documented `WIF.{AWS|AZURE|GCP|OIDC}.{token}` SQL API protocol with zero
-/// `/oauth/token-request` token exchange, pre-expiry JWT `exp` refresh, and
-/// single-retry re-acquisition on mid-flight HTTP `401`.
+/// Stateful authentication with provider-issued JWT attestations. Snowflake
+/// verifies the signature, issuer, audience, and service-user binding; the client
+/// rejects malformed or expired credentials before deriving request headers.
+/// Credential files and provider handles are re-read before expiry and once per
+/// unauthorized callback. The SQL API driver owns the single-retry HTTP budget.
+/// This path has no token exchange or other network operation.
 #[derive(Clone)]
 pub struct DocumentedWifAuth {
     provider: WifProvider,
@@ -900,6 +953,9 @@ pub struct DocumentedWifAuth {
     cached_credential: Option<SecretValue>,
     cached_issued_at_unix_seconds: Option<i64>,
     cached_expires_at_unix_seconds: Option<i64>,
+    /// Use a successful 401 re-acquisition for the next request header without
+    /// immediately repeating the pre-expiry source read.
+    retry_credential_ready: bool,
 }
 
 impl DocumentedWifAuth {
@@ -919,6 +975,7 @@ impl DocumentedWifAuth {
             cached_credential: None,
             cached_issued_at_unix_seconds: None,
             cached_expires_at_unix_seconds: None,
+            retry_credential_ready: false,
         }
     }
 
@@ -944,12 +1001,27 @@ impl DocumentedWifAuth {
         resolver: &R,
         now_unix_seconds: i64,
     ) -> Result<AuthHeaders, AuthError> {
+        let retry_credential_ready = std::mem::take(&mut self.retry_credential_ready);
+        if retry_credential_ready
+            && let Some(exp) = self.cached_expires_at_unix_seconds
+            && exp <= now_unix_seconds
+        {
+            self.cached_credential = None;
+            self.cached_issued_at_unix_seconds = None;
+            self.cached_expires_at_unix_seconds = None;
+            return Err(AuthError::OidcAssertionExpired {
+                expires_at_unix_seconds: exp,
+                now_unix_seconds,
+                remediation: "refresh the provider credential source before retrying".to_owned(),
+            });
+        }
         let should_refresh = match (&self.cached_credential, self.cached_expires_at_unix_seconds) {
-            (None, _) => true,
+            (None, _) | (Some(_), None) => true,
             (Some(_), Some(exp)) => {
-                exp.saturating_sub(now_unix_seconds) <= self.refresh_before_expiry_seconds as i64
+                !retry_credential_ready
+                    && exp.saturating_sub(now_unix_seconds)
+                        <= i64::try_from(self.refresh_before_expiry_seconds).unwrap_or(i64::MAX)
             }
-            (Some(_), None) => false,
         };
 
         if should_refresh {
@@ -968,24 +1040,95 @@ impl DocumentedWifAuth {
         resolver: &R,
         now_unix_seconds: i64,
     ) -> Result<(), AuthError> {
+        // An invalid replacement must never leave an old credential usable.
+        self.retry_credential_ready = false;
+        self.cached_credential = None;
+        self.cached_issued_at_unix_seconds = None;
+        self.cached_expires_at_unix_seconds = None;
         let resolved = self.assertion_source.resolve(resolver)?;
         let raw = resolved.expose_secret().trim();
-        // When the provider token is a 3-segment JWT (AWS STS web-identity JWT,
-        // GCP ID token, Azure JWT, or OIDC JWT), validate `exp > now_unix_seconds`
-        // before sending any request.
-        if raw.split('.').count() == 3 {
-            let claims = parse_and_validate_oidc_assertion(raw, now_unix_seconds)?;
-            self.cached_issued_at_unix_seconds = claims.iat.or(Some(now_unix_seconds));
-            self.cached_expires_at_unix_seconds = Some(claims.exp);
-        } else {
-            self.cached_issued_at_unix_seconds = Some(now_unix_seconds);
-            self.cached_expires_at_unix_seconds = None;
-        }
-        // Validate wire formatting early so control characters fail closed.
-        let _ = format_wif_bearer_token(self.provider, raw)?;
+        let claims = validate_provider_assertion(raw, now_unix_seconds)?;
+        self.cached_issued_at_unix_seconds = claims.iat;
+        self.cached_expires_at_unix_seconds = Some(claims.exp);
         self.cached_credential = Some(resolved);
         Ok(())
     }
+
+    /// Make exactly one source read after a rejected request. Custom secret
+    /// providers use this together with headers_with_resolver_at; the normal
+    /// SnowflakeAuth implementation resolves process env and projected files.
+    pub fn on_unauthorized_with_resolver_at<R: SecretResolver>(
+        &mut self,
+        resolver: &R,
+        now_unix_seconds: i64,
+    ) -> crate::ReauthDecision {
+        match self.force_reacquire_with_resolver_at(resolver, now_unix_seconds) {
+            Ok(()) => {
+                self.retry_credential_ready = true;
+                crate::ReauthDecision::ResignJwt {
+                    reason: format!(
+                        "workload identity ({}) returned 401 mid-poll; re-acquired provider token before retrying",
+                        self.provider
+                    ),
+                }
+            }
+            Err(error) => crate::ReauthDecision::ReauthRequired {
+                lane: AuthLane::WorkloadIdentityFederation,
+                credential_handle: self.credential_handle.clone(),
+                reason: format!(
+                    "workload identity ({}) provider credential refresh failed ({}); refresh its credential source",
+                    self.provider,
+                    error.stable_code()
+                ),
+            },
+        }
+    }
+}
+
+/// Validate JWT shape and expiry without interpreting it as a trusted identity.
+/// Snowflake remains responsible for cryptographic and identity verification.
+fn validate_provider_assertion(
+    raw: &str,
+    now_unix_seconds: i64,
+) -> Result<OidcAssertionClaims, AuthError> {
+    let malformed = || AuthError::OidcAssertionMalformed {
+        reason: "provider attestation must be a signed, three-part base64url JWT with valid claims"
+            .to_owned(),
+        remediation: "supply the provider-issued JWT, without a Bearer or WIF prefix".to_owned(),
+    };
+    let mut parts = raw.split('.');
+    let header = parts.next().ok_or_else(malformed)?;
+    let payload = parts.next().ok_or_else(malformed)?;
+    let signature = parts.next().ok_or_else(malformed)?;
+    if parts.next().is_some()
+        || [header, payload, signature].iter().any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return Err(malformed());
+    }
+    let header_bytes = URL_SAFE_NO_PAD.decode(header).map_err(|_| malformed())?;
+    let header_value: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|_| malformed())?;
+    let _algorithm = header_value
+        .get("alg")
+        .and_then(serde_json::Value::as_str)
+        .filter(|algorithm| !algorithm.is_empty() && !algorithm.eq_ignore_ascii_case("none"))
+        .ok_or_else(malformed)?;
+    if URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| malformed())?
+        .is_empty()
+    {
+        return Err(malformed());
+    }
+    parse_and_validate_oidc_assertion(raw, now_unix_seconds).map_err(|error| match error {
+        expired @ AuthError::OidcAssertionExpired { .. } => expired,
+        _ => malformed(),
+    })
 }
 
 impl SnowflakeAuth for DocumentedWifAuth {
@@ -1014,30 +1157,14 @@ impl SnowflakeAuth for DocumentedWifAuth {
             issued_at_unix_seconds: self.cached_issued_at_unix_seconds,
             expires_at_unix_seconds: self.cached_expires_at_unix_seconds,
             expected_validity_seconds,
-            max_validity_seconds: Some(3600),
+            // The one-hour key-pair JWT cap does not describe provider tokens.
+            max_validity_seconds: None,
             refresh_before_expiry_seconds: Some(self.refresh_before_expiry_seconds),
         }
     }
 
     fn on_unauthorized_mid_poll(&mut self, now_unix_seconds: i64) -> crate::ReauthDecision {
-        self.cached_credential = None;
-        match self.force_reacquire_with_resolver_at(&crate::ProcessSecretResolver, now_unix_seconds)
-        {
-            Ok(()) => crate::ReauthDecision::ResignJwt {
-                reason: format!(
-                    "workload identity ({}) returned 401 mid-poll; re-acquired provider token before retrying",
-                    self.provider
-                ),
-            },
-            Err(error) => crate::ReauthDecision::ReauthRequired {
-                lane: AuthLane::WorkloadIdentityFederation,
-                credential_handle: self.credential_handle.clone(),
-                reason: format!(
-                    "workload identity ({}) returned 401 and provider token re-acquisition failed: {error}",
-                    self.provider
-                ),
-            },
-        }
+        self.on_unauthorized_with_resolver_at(&crate::ProcessSecretResolver, now_unix_seconds)
     }
 }
 
@@ -1052,6 +1179,7 @@ impl fmt::Debug for DocumentedWifAuth {
             )
             .field("credential_handle", &self.credential_handle)
             .field("cached_credential", &REDACTED)
+            .field("retry_credential_ready", &self.retry_credential_ready)
             .field(
                 "cached_issued_at_unix_seconds",
                 &self.cached_issued_at_unix_seconds,

@@ -118,6 +118,8 @@ pub enum AuthError {
     UnsupportedAuthLane {
         lane: AuthLane,
     },
+    /// The preserved RFC 7523 experiment is not a Snowflake SQL API auth lane.
+    WorkloadIdentityTokenExchangeUnsupported,
     InvalidPrivateKey {
         reason: String,
     },
@@ -193,6 +195,9 @@ impl fmt::Display for AuthError {
             Self::UnsupportedAuthLane { lane } => {
                 write!(f, "auth lane {lane} is not implemented yet")
             }
+            Self::WorkloadIdentityTokenExchangeUnsupported => f.write_str(
+                "legacy RFC 7523 token exchange is not Snowflake SQL API workload identity federation; use a documented workload identity profile with a provider-issued token",
+            ),
             Self::InvalidPrivateKey { reason } => {
                 write!(f, "invalid RSA private key material: {reason}")
             }
@@ -275,6 +280,7 @@ impl fmt::Display for AuthLane {
 #[serde(rename_all = "snake_case")]
 pub enum SecretSourceKind {
     EnvVar,
+    File,
     SecretProvider,
 }
 
@@ -528,6 +534,22 @@ impl CredentialLifetime {
                     ceil_div_i64(remaining.max(0), 60)
                 ),
             }),
+            AuthLane::WorkloadIdentityFederation
+                if remaining
+                    <= i64::try_from(
+                        self.refresh_before_expiry_seconds
+                            .unwrap_or(DEFAULT_PRE_EXPIRY_REFRESH_SECONDS),
+                    )
+                    .unwrap_or(i64::MAX) =>
+            {
+                Some(CredentialLifetimeWarning {
+                    lane: self.lane,
+                    message: format!(
+                        "workload identity provider token expires in {} second(s); refresh its credential source before long polling",
+                        remaining.max(0)
+                    ),
+                })
+            }
             _ => None,
         }
     }
@@ -1008,11 +1030,20 @@ pub enum AuthProfile {
         issued_at_unix_seconds: Option<i64>,
         expires_at_unix_seconds: Option<i64>,
     },
+    /// Preserved legacy RFC 7523 configuration. Normal resolution refuses it;
+    /// use DocumentedWorkloadIdentity for Snowflake SQL API requests.
     WorkloadIdentityFederation {
         token_source: OidcTokenSource,
         token_url: Option<String>,
         scope: Option<String>,
         client_id: Option<String>,
+        refresh_before_expiry_seconds: Option<u64>,
+    },
+    /// A provider-issued attestation sent directly to the SQL API. There is no
+    /// token endpoint, OAuth scope, client ID, or token-exchange request.
+    DocumentedWorkloadIdentity {
+        provider: WifProvider,
+        token_source: OidcTokenSource,
         refresh_before_expiry_seconds: Option<u64>,
     },
 }
@@ -1049,6 +1080,8 @@ impl AuthProfile {
         }
     }
 
+    /// Preserve a legacy RFC 7523 configuration for inspection. Normal resolve
+    /// refuses it; use documented_workload_identity for Snowflake SQL API auth.
     #[must_use]
     pub fn workload_identity_federation(token_source: OidcTokenSource) -> Self {
         Self::WorkloadIdentityFederation {
@@ -1060,13 +1093,29 @@ impl AuthProfile {
         }
     }
 
+    /// Build the documented, direct-token Snowflake workload identity lane.
+    #[must_use]
+    pub fn documented_workload_identity(
+        provider: WifProvider,
+        token_source: OidcTokenSource,
+        refresh_before_expiry_seconds: Option<u64>,
+    ) -> Self {
+        Self::DocumentedWorkloadIdentity {
+            provider,
+            token_source,
+            refresh_before_expiry_seconds,
+        }
+    }
+
     #[must_use]
     pub fn lane(&self) -> AuthLane {
         match self {
             Self::Pat { .. } => AuthLane::ProgrammaticAccessToken,
             Self::KeyPairJwt { .. } => AuthLane::KeyPairJwt,
             Self::OAuthBearer { .. } => AuthLane::OAuthBearer,
-            Self::WorkloadIdentityFederation { .. } => AuthLane::WorkloadIdentityFederation,
+            Self::WorkloadIdentityFederation { .. } | Self::DocumentedWorkloadIdentity { .. } => {
+                AuthLane::WorkloadIdentityFederation
+            }
         }
     }
 
@@ -1087,7 +1136,8 @@ impl AuthProfile {
                 }
                 statuses
             }
-            Self::WorkloadIdentityFederation { token_source, .. } => {
+            Self::WorkloadIdentityFederation { token_source, .. }
+            | Self::DocumentedWorkloadIdentity { token_source, .. } => {
                 let (source_kind, presence) = token_source.probe_offline(resolver);
                 vec![SecretSourceStatus {
                     source_kind,
@@ -1140,23 +1190,22 @@ impl AuthProfile {
                 *expires_at_unix_seconds,
             )
             .map(AuthMechanism::OAuthBearer),
-            Self::WorkloadIdentityFederation {
+            Self::WorkloadIdentityFederation { .. } => {
+                Err(AuthError::WorkloadIdentityTokenExchangeUnsupported)
+            }
+            Self::DocumentedWorkloadIdentity {
+                provider,
                 token_source,
-                token_url,
-                scope,
-                client_id,
                 refresh_before_expiry_seconds,
             } => {
-                let auth = WorkloadIdentityAuth::new(
-                    account,
-                    user,
-                    token_source.clone(),
-                    token_url.clone(),
-                    scope.clone(),
-                    client_id.clone(),
-                    *refresh_before_expiry_seconds,
-                )?;
-                Ok(AuthMechanism::WorkloadIdentityFederation(Box::new(auth)))
+                token_source.validate_handle()?;
+                Ok(AuthMechanism::DocumentedWorkloadIdentity(Box::new(
+                    DocumentedWifAuth::new(
+                        *provider,
+                        token_source.clone(),
+                        *refresh_before_expiry_seconds,
+                    ),
+                )))
             }
         }
     }
@@ -1215,6 +1264,19 @@ impl fmt::Debug for AuthProfile {
                     refresh_before_expiry_seconds,
                 )
                 .finish(),
+            Self::DocumentedWorkloadIdentity {
+                provider,
+                token_source,
+                refresh_before_expiry_seconds,
+            } => f
+                .debug_struct("AuthProfile::DocumentedWorkloadIdentity")
+                .field("provider", provider)
+                .field("token_source", token_source)
+                .field(
+                    "refresh_before_expiry_seconds",
+                    refresh_before_expiry_seconds,
+                )
+                .finish(),
         }
     }
 }
@@ -1265,7 +1327,9 @@ pub enum AuthMechanism {
     // secret key off the stack. Match arms auto-deref through the `Box`.
     KeyPairJwt(Box<KeyPairJwtAuth>),
     OAuthBearer(OAuthBearerAuth),
+    /// Preserved experimental exchange mechanism; not resolved by AuthProfile.
     WorkloadIdentityFederation(Box<WorkloadIdentityAuth>),
+    DocumentedWorkloadIdentity(Box<DocumentedWifAuth>),
 }
 
 impl SnowflakeAuth for AuthMechanism {
@@ -1275,6 +1339,7 @@ impl SnowflakeAuth for AuthMechanism {
             Self::KeyPairJwt(auth) => auth.lane(),
             Self::OAuthBearer(auth) => auth.lane(),
             Self::WorkloadIdentityFederation(auth) => auth.lane(),
+            Self::DocumentedWorkloadIdentity(auth) => auth.lane(),
         }
     }
 
@@ -1284,6 +1349,7 @@ impl SnowflakeAuth for AuthMechanism {
             Self::KeyPairJwt(auth) => auth.credential_handle(),
             Self::OAuthBearer(auth) => auth.credential_handle(),
             Self::WorkloadIdentityFederation(auth) => auth.credential_handle(),
+            Self::DocumentedWorkloadIdentity(auth) => auth.credential_handle(),
         }
     }
 
@@ -1293,6 +1359,7 @@ impl SnowflakeAuth for AuthMechanism {
             Self::KeyPairJwt(auth) => auth.headers_at(now_unix_seconds),
             Self::OAuthBearer(auth) => auth.headers_at(now_unix_seconds),
             Self::WorkloadIdentityFederation(auth) => auth.headers_at(now_unix_seconds),
+            Self::DocumentedWorkloadIdentity(auth) => auth.headers_at(now_unix_seconds),
         }
     }
 
@@ -1302,6 +1369,7 @@ impl SnowflakeAuth for AuthMechanism {
             Self::KeyPairJwt(auth) => auth.lifetime(),
             Self::OAuthBearer(auth) => auth.lifetime(),
             Self::WorkloadIdentityFederation(auth) => auth.lifetime(),
+            Self::DocumentedWorkloadIdentity(auth) => auth.lifetime(),
         }
     }
 
@@ -1311,6 +1379,9 @@ impl SnowflakeAuth for AuthMechanism {
             Self::KeyPairJwt(auth) => auth.on_unauthorized_mid_poll(now_unix_seconds),
             Self::OAuthBearer(auth) => auth.on_unauthorized_mid_poll(now_unix_seconds),
             Self::WorkloadIdentityFederation(auth) => {
+                auth.on_unauthorized_mid_poll(now_unix_seconds)
+            }
+            Self::DocumentedWorkloadIdentity(auth) => {
                 auth.on_unauthorized_mid_poll(now_unix_seconds)
             }
         }
@@ -1334,6 +1405,10 @@ impl fmt::Debug for AuthMechanism {
                 .finish(),
             Self::WorkloadIdentityFederation(auth) => f
                 .debug_tuple("AuthMechanism::WorkloadIdentityFederation")
+                .field(auth)
+                .finish(),
+            Self::DocumentedWorkloadIdentity(auth) => f
+                .debug_tuple("AuthMechanism::DocumentedWorkloadIdentity")
                 .field(auth)
                 .finish(),
         }
