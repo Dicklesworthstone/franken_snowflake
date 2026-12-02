@@ -4050,6 +4050,9 @@ async fn cancel_on_signal<T>(cx: &Cx, work: impl std::future::Future<Output = T>
 }
 
 /// The signal-independent core of [`cancel_on_signal`] (unit-testable).
+/// Check cancellation before every work poll, including the first: a ready
+/// submission or result must not overtake an already-cancelled caller. Once
+/// cancelled, keep driving the work so its remote cleanup can finish.
 async fn cancel_on_flags<T>(
     cx: &Cx,
     work: impl std::future::Future<Output = T>,
@@ -4064,8 +4067,32 @@ async fn cancel_on_flags<T>(
         let tick = asupersync::time::sleep(cx.now_for_observability(), SIGNAL_CHECK_INTERVAL);
         let mut tick = std::pin::pin!(tick);
         let finished = std::future::poll_fn(|task| {
+            if !raised {
+                if interrupt.load(Ordering::SeqCst) {
+                    cx.cancel_with(CancelKind::User, Some("interrupted (SIGINT)"));
+                    signal_notice("SIGINT");
+                    raised = true;
+                } else if terminate.load(Ordering::SeqCst) {
+                    cx.cancel_with(CancelKind::Shutdown, Some("terminated (SIGTERM)"));
+                    signal_notice("SIGTERM");
+                    raised = true;
+                } else if external.as_ref().is_some_and(|cancelled| cancelled()) {
+                    cx.cancel_with(
+                        CancelKind::User,
+                        Some("the request was cancelled (MCP cancellation or TUI Esc)"),
+                    );
+                    raised = true;
+                }
+            }
             if let Poll::Ready(value) = work.as_mut().poll(task) {
                 return Poll::Ready(Some(value));
+            }
+            // Sleep is itself a cancellation point. Polling it after a cancel
+            // would repeatedly finish the timer and spin here while cleanup
+            // needs the runtime to drive I/O. Let the work's own wakeups resume
+            // it instead, including when its Cx was cancelled elsewhere.
+            if raised || cx.is_cancel_requested() {
+                return Poll::Pending;
             }
             if tick.as_mut().poll(task).is_ready() {
                 return Poll::Ready(None);
@@ -4075,23 +4102,6 @@ async fn cancel_on_flags<T>(
         .await;
         if let Some(value) = finished {
             return value;
-        }
-        if !raised {
-            if interrupt.load(Ordering::SeqCst) {
-                cx.cancel_with(CancelKind::User, Some("interrupted (SIGINT)"));
-                signal_notice("SIGINT");
-                raised = true;
-            } else if terminate.load(Ordering::SeqCst) {
-                cx.cancel_with(CancelKind::Shutdown, Some("terminated (SIGTERM)"));
-                signal_notice("SIGTERM");
-                raised = true;
-            } else if external.as_ref().is_some_and(|cancelled| cancelled()) {
-                cx.cancel_with(
-                    CancelKind::User,
-                    Some("the request was cancelled (MCP cancellation or TUI Esc)"),
-                );
-                raised = true;
-            }
         }
     }
 }
@@ -8603,46 +8613,338 @@ mod tests {
         );
     }
 
-    /// Reality-check bead E1: a pending interrupt cancels the statement's
-    /// context with `User` (terminate: `Shutdown`), which is what makes the
-    /// driver fire the remote cancel; with nothing pending the work finishes
-    /// untouched.
-    #[test]
-    fn a_pending_signal_cancels_the_statement_context() {
-        let run = |interrupt: bool, terminate: bool, external: bool| {
+    mod cancellation {
+        use super::*;
+        use std::cell::Cell;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        use franken_snowflake_core::cancel::CancelReason;
+        use franken_snowflake_core::outcome::SnowflakeOutcome;
+        use franken_snowflake_http::{
+            CancelHttpResponse, PartitionBody, PartitionHttpRequest, PollHttpRequest,
+            PollHttpResponse, SubmitHttpRequest, SubmitHttpResponse, TransportOutcome,
+        };
+        use franken_snowflake_sqlapi::driver::{
+            StatementOutcome, StatementTransport, run_statement,
+        };
+
+        /// The real driver runs against this transport, with a single pending
+        /// submit poll and a separately acknowledged remote cancel. No sockets
+        /// or clock advances are needed to choose the cancellation interleaving.
+        #[derive(Default)]
+        struct CancellationTransport {
+            yield_submit: bool,
+            running: bool,
+            submits: Cell<usize>,
+            cancels: RefCell<Vec<(StatementHandle, CancelKind)>>,
+            cleanup_ready: Cell<bool>,
+            cleanup_finished: Cell<bool>,
+            cleanup_waker: RefCell<Option<Waker>>,
+            dropped_handles: Cell<usize>,
+            dropped_submits: Cell<usize>,
+        }
+
+        impl CancellationTransport {
+            fn acknowledge_cancel(&self) {
+                self.cleanup_ready.set(true);
+                if let Some(waker) = self.cleanup_waker.borrow_mut().take() {
+                    waker.wake();
+                }
+            }
+        }
+
+        impl StatementTransport for CancellationTransport {
+            async fn submit_statement(
+                &self,
+                _cx: &Cx,
+                _request: SubmitHttpRequest,
+            ) -> TransportOutcome<SubmitHttpResponse> {
+                self.submits.set(self.submits.get() + 1);
+                if self.yield_submit {
+                    let mut yielded = false;
+                    std::future::poll_fn(|task| {
+                        if yielded {
+                            Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                let (status, body): (StatusClass, &[u8]) = if self.running {
+                    (
+                        StatusClass::Running,
+                        include_bytes!(
+                            "../../franken-snowflake-testkit/fixtures/sqlapi/resp_202_running.json"
+                        ),
+                    )
+                } else {
+                    (
+                        StatusClass::Completed,
+                        include_bytes!(
+                            "../../franken-snowflake-testkit/fixtures/sqlapi/resp_200_resultset_single_partition.json"
+                        ),
+                    )
+                };
+                TransportOutcome::ok(SubmitHttpResponse {
+                    status,
+                    body: body.to_vec(),
+                })
+            }
+
+            async fn poll_statement(
+                &self,
+                _cx: &Cx,
+                _request: PollHttpRequest,
+            ) -> TransportOutcome<PollHttpResponse> {
+                panic!("a cancelled statement must not issue a status poll")
+            }
+
+            async fn fetch_partition(
+                &self,
+                _cx: &Cx,
+                _request: PartitionHttpRequest,
+            ) -> TransportOutcome<PartitionBody> {
+                panic!("these statements have no later result partitions")
+            }
+
+            async fn cancel_after_local_cancel(
+                &self,
+                _cx: &Cx,
+                _auth: AuthorizationDescriptor,
+                handle: StatementHandle,
+                reason: CancelReason,
+            ) -> TransportOutcome<CancelHttpResponse> {
+                self.cancels.borrow_mut().push((handle, reason.kind));
+                let mut polled = false;
+                std::future::poll_fn(|task| {
+                    // Fail promptly if the cancellation timer spins instead of
+                    // yielding to the runtime while the acknowledgement waits.
+                    assert!(
+                        !polled || self.cleanup_ready.get(),
+                        "remote cleanup was re-polled before its acknowledgement"
+                    );
+                    polled = true;
+                    if self.cleanup_ready.get() {
+                        Poll::Ready(())
+                    } else {
+                        *self.cleanup_waker.borrow_mut() = Some(task.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                self.cleanup_finished.set(true);
+                TransportOutcome::ok(CancelHttpResponse {
+                    status: StatusClass::Completed,
+                    body: b"{}".to_vec(),
+                })
+            }
+
+            async fn cancel_orphaned_statement(
+                &self,
+                _cx: &Cx,
+                _auth: AuthorizationDescriptor,
+                _handle: StatementHandle,
+            ) -> TransportOutcome<CancelHttpResponse> {
+                panic!("cooperative cancellation must finish its own cleanup")
+            }
+
+            fn cancel_on_drop(&self, _auth: AuthorizationDescriptor, _handle: StatementHandle) {
+                self.dropped_handles.set(self.dropped_handles.get() + 1);
+            }
+
+            fn cancel_pending_submit_on_drop(&self, _request: SubmitHttpRequest) {
+                self.dropped_submits.set(self.dropped_submits.get() + 1);
+            }
+        }
+
+        fn statement<'a>(
+            cx: &'a Cx,
+            transport: &'a CancellationTransport,
+            sql: &'a str,
+        ) -> impl Future<Output = StatementOutcome> + 'a {
+            run_statement(
+                cx,
+                transport,
+                AuthorizationDescriptor::bearer(
+                    SnowflakeAuthTokenType::ProgrammaticAccessToken,
+                    "cancellation-test-token",
+                    "cancellation-test-credential",
+                ),
+                SubmitStatementRequest::new(sql),
+                SubmitQueryParams {
+                    request_id: Some("11111111-1111-1111-1111-111111111111".to_owned()),
+                    retry: true,
+                    ..SubmitQueryParams::default()
+                },
+                PollPlan::default(),
+            )
+        }
+
+        fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+            future.poll(&mut Context::from_waker(Waker::noop()))
+        }
+
+        #[test]
+        fn pending_cancellation_prevents_the_first_submit() {
+            for (interrupt, terminate, external, expected) in [
+                (true, false, false, Some(CancelKind::User)),
+                (false, true, false, Some(CancelKind::Shutdown)),
+                (false, false, true, Some(CancelKind::User)),
+                (true, true, true, Some(CancelKind::User)),
+                (false, false, false, None),
+            ] {
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                runtime.block_on(async move {
+                    let cx = Cx::current().unwrap();
+                    let transport = CancellationTransport::default();
+                    let interrupt = AtomicBool::new(interrupt);
+                    let terminate = AtomicBool::new(terminate);
+                    let external = Arc::new(move || external) as CancelProbe;
+                    let mut running = std::pin::pin!(cancel_on_flags(
+                        &cx,
+                        statement(&cx, &transport, "SELECT 1"),
+                        &interrupt,
+                        &terminate,
+                        Some(external),
+                    ));
+                    let Poll::Ready(outcome) = poll_once(running.as_mut()) else {
+                        panic!("the initial checkpoint or inline result must finish at once")
+                    };
+                    match expected {
+                        Some(kind) => {
+                            assert!(
+                                matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == kind)
+                            );
+                            assert_eq!(transport.submits.get(), 0);
+                        }
+                        None => {
+                            assert!(matches!(outcome, SnowflakeOutcome::Ok(_)));
+                            assert_eq!(transport.submits.get(), 1);
+                        }
+                    }
+                    assert!(transport.cancels.borrow().is_empty());
+                    assert_eq!(transport.dropped_handles.get(), 0);
+                    assert_eq!(transport.dropped_submits.get(), 0);
+                });
+            }
+        }
+
+        #[test]
+        fn cancellation_on_the_next_wake_prevents_ready_rows() {
+            // Reads and masked writes both inspect a ready terminal answer,
+            // but neither may publish it after the caller has cancelled.
+            for sql in ["SELECT 1", "INSERT INTO t VALUES (1)"] {
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                runtime.block_on(async move {
+                    let cx = Cx::current().unwrap();
+                    let transport = CancellationTransport {
+                        yield_submit: true,
+                        ..CancellationTransport::default()
+                    };
+                    let interrupt = AtomicBool::new(false);
+                    let terminate = AtomicBool::new(false);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let probe = Arc::clone(&cancelled);
+                    let external =
+                        Arc::new(move || probe.load(Ordering::SeqCst)) as CancelProbe;
+                    let mut running = std::pin::pin!(cancel_on_flags(
+                        &cx,
+                        statement(&cx, &transport, sql),
+                        &interrupt,
+                        &terminate,
+                        Some(external),
+                    ));
+                    assert!(poll_once(running.as_mut()).is_pending());
+                    assert_eq!(transport.submits.get(), 1);
+                    cancelled.store(true, Ordering::SeqCst);
+                    assert!(
+                        matches!(
+                            poll_once(running.as_mut()),
+                            Poll::Ready(SnowflakeOutcome::Cancelled(reason))
+                                if reason.kind == CancelKind::User
+                        ),
+                        "{sql}"
+                    );
+                    assert_eq!(transport.submits.get(), 1, "no duplicate execution");
+                    assert!(
+                        transport.cancels.borrow().is_empty(),
+                        "the server already completed the statement"
+                    );
+                    assert_eq!(transport.dropped_handles.get(), 0);
+                    assert_eq!(transport.dropped_submits.get(), 0);
+                });
+            }
+        }
+
+        #[test]
+        fn in_flight_cancellation_yields_until_remote_cleanup_finishes() {
             let runtime = RuntimeBuilder::current_thread().build().unwrap();
-            let interrupt = AtomicBool::new(interrupt);
-            let terminate = AtomicBool::new(terminate);
-            // An MCP request's cancel probe (reality-check bead E2).
-            let external = external.then(|| Arc::new(|| true) as CancelProbe);
             runtime.block_on(async move {
                 let cx = Cx::current().unwrap();
-                // Stands in for the driver's poll wait: runs until its context
-                // is cancelled, or finishes on its own after ~0.5 s.
-                let work = async {
-                    for _ in 0..50 {
-                        if cx.checkpoint().is_err() {
-                            return cx.cancel_reason().map(|reason| reason.kind);
-                        }
-                        asupersync::time::sleep(
-                            cx.now_for_observability(),
-                            Duration::from_millis(10),
-                        )
-                        .await;
-                    }
-                    None
+                let transport = CancellationTransport {
+                    yield_submit: true,
+                    running: true,
+                    ..CancellationTransport::default()
                 };
-                cancel_on_flags(&cx, work, &interrupt, &terminate, external).await
-            })
-        };
-        assert_eq!(run(true, false, false), Some(CancelKind::User));
-        assert_eq!(run(false, true, false), Some(CancelKind::Shutdown));
-        assert_eq!(run(false, false, true), Some(CancelKind::User));
-        assert_eq!(
-            run(false, false, false),
-            None,
-            "nothing pending: the work is not cancelled"
-        );
+                let interrupt = AtomicBool::new(false);
+                let terminate = AtomicBool::new(false);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let probes = Arc::new(AtomicUsize::new(0));
+                let flag = Arc::clone(&cancelled);
+                let count = Arc::clone(&probes);
+                let external = Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    flag.load(Ordering::SeqCst)
+                }) as CancelProbe;
+                let mut running = std::pin::pin!(cancel_on_flags(
+                    &cx,
+                    statement(&cx, &transport, "SELECT 1"),
+                    &interrupt,
+                    &terminate,
+                    Some(external),
+                ));
+                assert!(poll_once(running.as_mut()).is_pending());
+                assert_eq!(transport.submits.get(), 1);
+                cancelled.store(true, Ordering::SeqCst);
+
+                // The ready submit supplies a running handle. Cancellation
+                // starts exactly one remote cleanup and yields for its answer.
+                assert!(poll_once(running.as_mut()).is_pending());
+                assert_eq!(
+                    *transport.cancels.borrow(),
+                    [(
+                        StatementHandle::new("01b2c3d4-0000-0000-0000-000000000002"),
+                        CancelKind::User,
+                    )]
+                );
+                assert!(!transport.cleanup_finished.get());
+                assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+                // Once raised, the original cancellation remains sticky and
+                // cleanup is not interrupted by subsequent probe/flag changes.
+                cancelled.store(false, Ordering::SeqCst);
+                terminate.store(true, Ordering::SeqCst);
+                transport.acknowledge_cancel();
+                assert!(
+                    matches!(
+                        poll_once(running.as_mut()),
+                        Poll::Ready(SnowflakeOutcome::Cancelled(reason))
+                            if reason.kind == CancelKind::User
+                    )
+                );
+                assert!(transport.cleanup_finished.get());
+                assert_eq!(transport.cancels.borrow().len(), 1);
+                assert_eq!(transport.submits.get(), 1);
+                assert_eq!(probes.load(Ordering::SeqCst), 2);
+                assert_eq!(transport.dropped_handles.get(), 0);
+                assert_eq!(transport.dropped_submits.get(), 0);
+            });
+        }
     }
 
     /// Reality-check bead C5: `profile doctor --online` on the PAT lane lists
