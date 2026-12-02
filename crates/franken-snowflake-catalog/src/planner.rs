@@ -1515,6 +1515,118 @@ mod tests {
     }
 
     #[test]
+    fn exact_number_predicates_match_string_bindings() -> Result<(), String> {
+        // Parse source JSON, never an f64 or json!(f64): once the caller has
+        // rounded a literal, the planner cannot recover its original digits.
+        // Run these tests in the catalog crate alone so FastMCP's serde_json
+        // features cannot accidentally hide a missing precision guarantee.
+        for (literal, scale, binding_type) in [
+            ("18446744073709551617", 0, "FIXED"),
+            ("-18446744073709551617", 0, "FIXED"),
+            ("99999999999999999999999999999999999999", 0, "FIXED"),
+            ("-99999999999999999999999999999999999999", 0, "FIXED"),
+            ("9007199254740993.01", 2, "TEXT"),
+            ("123456789012345678901234567890123456.78", 2, "TEXT"),
+            ("-123456789012345678901234567890123456.78", 2, "TEXT"),
+            ("999999999999999999999999999999999999.00", 2, "TEXT"),
+        ] {
+            let raw = format!(r#"{{"column":"VALUE","op":"eq","value":{literal}}}"#);
+            let plan = number_predicate_plan(&raw, scale)?;
+            let quoted = json!({"column": "VALUE", "op": "eq", "value": literal}).to_string();
+            let quoted_plan = number_predicate_plan(&quoted, scale)?;
+
+            assert_eq!(
+                plan.bindings
+                    .get("1")
+                    .map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
+                Some((binding_type, literal)),
+                "NUMBER(38,{scale}) predicate {raw}"
+            );
+            assert!(plan.sql.ends_with(" WHERE \"VALUE\" = ? LIMIT ?"));
+            assert!(!plan.sql.contains(literal), "values must remain bound");
+            assert_eq!(plan.sql, quoted_plan.sql);
+            assert_eq!(plan.bindings, quoted_plan.bindings);
+            assert_eq!(plan.plan_id, quoted_plan.plan_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_number_predicates_keep_nested_ranges_and_lists() -> Result<(), String> {
+        let raw = r#"{
+            "and": [
+                {"column":"VALUE","op":"between","value":[
+                    123456789012345678901234567890123456.01,
+                    123456789012345678901234567890123456.02
+                ]},
+                {"or": [
+                    {"column":"VALUE","op":"in","value":[
+                        9007199254740993.01,
+                        9007199254740993.02
+                    ]},
+                    {"not":{"column":"VALUE","op":"eq","value":[
+                        -999999999999999999999999999999999999.99
+                    ]}}
+                ]}
+            ]
+        }"#;
+        let plan = number_predicate_plan(raw, 2)?;
+        assert!(plan.sql.ends_with(
+            " WHERE (\"VALUE\" BETWEEN ? AND ? AND (\"VALUE\" IN (?, ?) OR NOT (\"VALUE\" = ?))) LIMIT ?"
+        ));
+        assert_eq!(
+            plan.bindings
+                .values()
+                .map(|binding| (binding.binding_type.as_str(), binding.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("TEXT", "123456789012345678901234567890123456.01"),
+                ("TEXT", "123456789012345678901234567890123456.02"),
+                ("TEXT", "9007199254740993.01"),
+                ("TEXT", "9007199254740993.02"),
+                ("TEXT", "-999999999999999999999999999999999999.99"),
+                ("FIXED", "100"),
+            ]
+        );
+        assert_eq!(plan.pushdown.predicate_filters, 3);
+        assert!(plan.pushdown.all_predicates_pushed_down);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_number_predicates_have_distinct_plan_ids() -> Result<(), String> {
+        // Each pair collapsed to the same f64 before binding, so an equality
+        // query could execute against the wrong value with the same plan id.
+        for (scale, left, right) in [
+            (0, "18446744073709551617", "18446744073709551618"),
+            (
+                0,
+                "99999999999999999999999999999999999998",
+                "99999999999999999999999999999999999999",
+            ),
+            (2, "9007199254740993.01", "9007199254740993.02"),
+            (
+                2,
+                "123456789012345678901234567890123456.01",
+                "123456789012345678901234567890123456.02",
+            ),
+        ] {
+            let plan = |literal| {
+                number_predicate_plan(
+                    &format!(r#"{{"column":"VALUE","op":"eq","value":{literal}}}"#),
+                    scale,
+                )
+            };
+            let left = plan(left)?;
+            let right = plan(right)?;
+            assert_eq!(left.sql, right.sql);
+            assert_ne!(left.bindings, right.bindings);
+            assert_ne!(left.plan_id, right.plan_id);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn invalid_json_dataset_filters_cannot_become_unfiltered_plans() -> Result<(), serde_json::Error>
     {
         for (raw, expected_code) in [
@@ -2382,6 +2494,25 @@ role = "time_index"
             assert!(line.contains("\"plan_id\""));
         }
         Ok(())
+    }
+
+    fn number_predicate_plan(raw: &str, scale: u32) -> Result<QueryPlan, String> {
+        let mut request = base_dataset_request(Some(100));
+        request.filter = Some(serde_json::from_str(raw).map_err(|error| error.to_string())?);
+        let mut columns = fixture_columns("events_daily");
+        for column in &mut columns {
+            if column.column == "VALUE" {
+                column.precision = Some(38);
+                column.scale = Some(scale);
+            }
+        }
+        plan_dataset_query(
+            &fixture_manifest("events_daily"),
+            &columns,
+            &built_in_operator_catalog(),
+            &request,
+        )
+        .map_err(|refusals| format!("exact numeric predicate {raw} was refused: {refusals:?}"))
     }
 
     fn base_dataset_request(limit: Option<u64>) -> DatasetQueryRequest {
