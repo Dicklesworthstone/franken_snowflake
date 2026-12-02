@@ -175,11 +175,30 @@ pub fn launch_outcome(
             Vec::new(),
         );
     }
+    let result_byte_cap = match crate::query_options::result_byte_cap(&profile, false) {
+        Ok(cap) => cap,
+        Err(error) => {
+            return typed_error(
+                format,
+                COMMAND_ID,
+                CONTRACT_ID,
+                request_id,
+                Some(profile),
+                error.code,
+                error.message,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
     let dataset_count = snapshot.datasets.len();
     let column_count = snapshot.columns.len();
     let mut app = SnowflakeTuiApp::from_catalog_snapshot(&snapshot);
     app.query.profile_id = Some(profile.clone());
     app.query.profile_fingerprint = snapshot.provenance.profile_fingerprint.clone();
+    app.query.result_byte_cap = result_byte_cap;
     let omitted_warning = (omitted_datasets > 0).then(|| {
         format!(
             "{omitted_datasets} catalog datasets whose account, user and role cannot be matched to the newest scan were omitted; rescan their scopes for this profile"
@@ -199,6 +218,7 @@ pub fn launch_outcome(
             let executor = build_query_executor(
                 profile.clone(),
                 snapshot.provenance.profile_fingerprint.clone(),
+                result_byte_cap,
             );
             run_terminal_with_executor(app, Some(executor))
         }
@@ -283,6 +303,7 @@ pub fn launch_outcome(
 fn planned_query_options(
     profile_fingerprint: &str,
     bindings: &BTreeMap<String, TypedBinding>,
+    result_byte_cap: u64,
 ) -> Result<crate::QueryRunOptions, serde_json::Error> {
     let bindings_json = (!bindings.is_empty())
         .then(|| serde_json::to_string(bindings))
@@ -290,6 +311,7 @@ fn planned_query_options(
     Ok(crate::QueryRunOptions {
         catalog_profile_fingerprint: Some(profile_fingerprint.to_owned()),
         bindings_json,
+        result_byte_cap: Some(result_byte_cap),
         ..crate::QueryRunOptions::default()
     })
 }
@@ -304,6 +326,7 @@ fn planned_query_options(
 fn build_query_executor(
     profile: String,
     profile_fingerprint: String,
+    result_byte_cap: u64,
 ) -> franken_snowflake_tui::QueryExecutor {
     std::sync::Arc::new(
         move |sql: &str,
@@ -319,15 +342,16 @@ fn build_query_executor(
                     .to_owned(),
             }];
             }
-            let options = match planned_query_options(&profile_fingerprint, bindings) {
-                Ok(options) => options,
-                Err(_) => {
-                    return vec![ExecutorLine {
-                        outcome: "error".to_owned(),
-                        message: "could not encode the planned query bindings".to_owned(),
-                    }];
-                }
-            };
+            let options =
+                match planned_query_options(&profile_fingerprint, bindings, result_byte_cap) {
+                    Ok(options) => options,
+                    Err(_) => {
+                        return vec![ExecutorLine {
+                            outcome: "error".to_owned(),
+                            message: "could not encode the planned query bindings".to_owned(),
+                        }];
+                    }
+                };
             let cancel = hooks.cancel;
             let progress = std::sync::Mutex::new(hooks.progress);
             let polls_used = std::sync::atomic::AtomicU32::new(0);
@@ -734,8 +758,12 @@ mod tests {
                 panic!("finite query must produce a TUI plan");
             };
             assert!(plan.bindings.is_empty());
-            let options = planned_query_options("catalog-target-v1:current", &plan.bindings)
-                .expect("encode the plan");
+            let options = planned_query_options(
+                "catalog-target-v1:current",
+                &plan.bindings,
+                plan.guardrails.result_byte_cap,
+            )
+            .expect("encode the plan");
             assert!(options.bindings_json.is_none());
             assert_eq!(
                 options.catalog_profile_fingerprint.as_deref(),
@@ -763,8 +791,12 @@ mod tests {
             panic!("the default query must produce a bounded TUI plan");
         };
         assert_eq!(plan.bindings.len(), 1);
-        let options = planned_query_options("catalog-target-v1:current", &plan.bindings)
-            .expect("encode the plan");
+        let options = planned_query_options(
+            "catalog-target-v1:current",
+            &plan.bindings,
+            plan.guardrails.result_byte_cap,
+        )
+        .expect("encode the plan");
         let bindings = crate::query_options::resolve_bindings(
             options.bindings_env.as_deref(),
             options.bindings_json.as_deref(),
@@ -777,6 +809,43 @@ mod tests {
         assert_eq!(bound.value_type, planned.binding_type);
         assert_eq!(bound.value, planned.value);
         assert_eq!(bindings.len(), plan.bindings.len());
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn tui_byte_budget_stays_pinned_through_shared_live_options() {
+        use franken_snowflake_tui::{TuiAction, TuiEvent};
+
+        for cap in [4096, 1_073_741_824] {
+            let mut app = SnowflakeTuiApp::default();
+            app.query.result_byte_cap = cap;
+            let TuiAction::PlanQuery(plan) = app.apply_event(TuiEvent::QuerySubmit) else {
+                panic!("configured query must produce a bounded TUI plan");
+            };
+            let options = planned_query_options(
+                "catalog-target-v1:current",
+                &plan.bindings,
+                plan.guardrails.result_byte_cap,
+            )
+            .expect("encode the plan");
+            assert_eq!(options.result_byte_cap, Some(cap));
+            for profile_cap in [cap / 2, cap, cap * 2] {
+                let resolved = crate::query_options::raw_execution_plan(
+                    "tui-byte-budget",
+                    &plan.sql,
+                    &options,
+                    &|key| {
+                        (key == "FRANKEN_SNOWFLAKE_TUI_BYTE_BUDGET_MAX_RESULT_BYTES")
+                            .then(|| profile_cap.to_string())
+                    },
+                )
+                .expect("shared live validation accepts the byte bound");
+                assert_eq!(
+                    resolved["guardrails"]["result_byte_cap"],
+                    cap.min(profile_cap)
+                );
+            }
+        }
     }
 
     /// Bead w0i.11 + 2yqv: driver events become progress-pane ticks with

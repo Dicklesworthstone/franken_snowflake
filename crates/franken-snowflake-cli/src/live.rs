@@ -120,6 +120,8 @@ struct QueryRequestOptions {
     /// Stop fetching partitions once this many rows are assembled (the
     /// envelope's emit cap); `None` downloads every partition.
     row_cap: Option<usize>,
+    /// Aggregate decompressed result responses, including metadata and wrappers.
+    result_byte_cap: Option<u64>,
 }
 
 impl QueryRequestOptions {
@@ -137,6 +139,7 @@ impl QueryRequestOptions {
         Self {
             bindings: (!bindings.is_empty()).then_some(bindings),
             query_tag: Some(plan.guardrails.query_tag.clone()),
+            result_byte_cap: Some(plan.guardrails.result_byte_cap),
             ..Self::default()
         }
     }
@@ -255,6 +258,13 @@ pub fn run_query_outcome(
             .with_progress(options.progress),
         Err(error) => return fail(&error, profile),
     };
+    request_options.result_byte_cap = match crate::query_options::planned_result_byte_cap(
+        conn.result_byte_cap,
+        options.result_byte_cap,
+    ) {
+        Ok(cap) => Some(cap),
+        Err(error) => return fail(&error, profile),
+    };
     if let Some(expected) = &options.catalog_profile_fingerprint
         && let Err(error) = conn.require_catalog_target(expected)
     {
@@ -349,6 +359,13 @@ pub fn run_batch_query_outcome(
             .with_progress(options.progress),
         Err(error) => return fail(&error, profile),
     };
+    request_options.result_byte_cap = match crate::query_options::planned_result_byte_cap(
+        conn.result_byte_cap,
+        options.result_byte_cap,
+    ) {
+        Ok(cap) => Some(cap),
+        Err(error) => return fail(&error, profile),
+    };
     match execute_batch(&conn, sql, statements.len(), request_options) {
         Ok((parent, results)) => {
             if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
@@ -417,6 +434,7 @@ fn execute_batch(
     options: QueryRequestOptions,
 ) -> Result<(LiveRows, Vec<LiveRows>), SnowflakeError> {
     let row_cap = options.row_cap;
+    let result_byte_cap = options.result_byte_cap.unwrap_or(conn.result_byte_cap);
     let mut request = build_request(conn, sql, options);
     // The one place the pinned single-statement count is lifted: the guard
     // counted the batch with the shared lexer, and Snowflake refuses the
@@ -449,29 +467,37 @@ fn execute_batch(
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
         .with_partition_concurrency(conn.partition_concurrency)
         .with_row_cap(row_cap)
+        .with_result_byte_cap(Some(result_byte_cap))
         .with_execution_timeout(conn.execution_timeout_for(count))
         .with_cost_quota(statement_cost_quota(conn)?);
     let progress = conn.progress;
     let observer_request_id = sql_api_request_id.clone();
     let observer_identity = identity.clone();
-    let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
-        Box::pin(async move {
-            let mut observer = RunObserver::for_request(progress, observer_request_id)
-                .with_request_identity(observer_identity);
-            let (outcome, stats) = run_multi_statement_hooked(
-                cx,
-                client,
-                auth,
-                request,
-                params,
-                poll_plan,
-                Some(&mut observer),
-            )
-            .await;
-            Ok((outcome, stats, observer.facts))
-        })
-    })?;
-    LAST_RUN.with(|slot| *slot.borrow_mut() = facts);
+    let (outcome, stats, facts) =
+        with_runtime(conn, Some(result_byte_cap), move |cx, client, auth| {
+            Box::pin(async move {
+                let mut observer = RunObserver::for_request(progress, observer_request_id)
+                    .with_request_identity(observer_identity);
+                let (outcome, stats) = run_multi_statement_hooked(
+                    cx,
+                    client,
+                    auth,
+                    request,
+                    params,
+                    poll_plan,
+                    Some(&mut observer),
+                )
+                .await;
+                Ok((outcome, stats, observer.facts))
+            })
+        })?;
+    LAST_RUN.with(|slot| {
+        *slot.borrow_mut() = RunFacts {
+            result_bytes: stats.result_bytes,
+            result_byte_cap: stats.result_byte_cap,
+            ..facts
+        };
+    });
     let result = outcome_into_result(outcome, "the statements", true)?;
     let statements: Vec<LiveRows> = result
         .statements
@@ -1759,7 +1785,7 @@ pub fn run_query_cancel_outcome(
         Err(error) => return fail(&error),
     };
     let handle = StatementHandle::new(statement_handle.clone());
-    let response = match with_runtime(&conn, |cx, client, auth| {
+    let response = match with_runtime(&conn, None, |cx, client, auth| {
         Box::pin(async move {
             let auth = auth.descriptor()?;
             let outcome = client
@@ -2171,6 +2197,14 @@ pub fn export_run_outcome(
         .map_or_else(QueryRequestOptions::default, |planned| {
             QueryRequestOptions::for_dataset(&planned.plan)
         });
+    if request_options.result_byte_cap.is_none() {
+        request_options.result_byte_cap = Some(
+            match crate::query_options::result_byte_cap(&profile, true) {
+                Ok(cap) => cap,
+                Err(error) => return fail(&error),
+            },
+        );
+    }
     let created_at_ms = local_store::now_unix_ms();
     let target_label = redact(&out_path).into_owned();
     let text_format = match export_format {
@@ -2875,6 +2909,7 @@ fn execute_streaming<S: RowSink + 'static>(
     options: QueryRequestOptions,
     sink: S,
 ) -> Result<(LiveRows, S), SnowflakeError> {
+    let result_byte_cap = options.result_byte_cap.unwrap_or(conn.result_byte_cap);
     let fixed_request_id = options.sql_api_request_id.clone();
     let request = build_request(conn, sql, options);
     let identity = request_identity(conn, &request);
@@ -2889,6 +2924,7 @@ fn execute_streaming<S: RowSink + 'static>(
     if let Some(script) = &conn.script {
         let mut sink = sink;
         let plan = PollPlan::with_max_polls(conn.max_polls)
+            .with_result_byte_cap(Some(result_byte_cap))
             .with_execution_timeout(conn.execution_timeout())
             .with_cost_quota(statement_cost_quota(conn)?);
         let outcome = script.execute(request, plan, &sql_api_request_id);
@@ -2915,35 +2951,43 @@ fn execute_streaming<S: RowSink + 'static>(
     };
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
         .with_partition_concurrency(conn.partition_concurrency)
+        .with_result_byte_cap(Some(result_byte_cap))
         .with_execution_timeout(conn.execution_timeout())
         .with_cost_quota(statement_cost_quota(conn)?);
     let progress = conn.progress;
     let observer_request_id = sql_api_request_id.clone();
     let observer_identity = identity.clone();
-    let (outcome, stats, sink, facts) = with_runtime(conn, move |cx, client, auth| {
-        Box::pin(async move {
-            let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
-            let mut sink = sink;
-            let mut observer = RunObserver::for_request(progress, observer_request_id)
-                .with_request_identity(observer_identity);
-            let hooks = StatementHooks {
-                sink: Some(&mut sink),
-                observer: Some(&mut observer),
-            };
-            let (outcome, stats) = run_read_statement_with_transport_cx(
-                &transport_cx,
-                client,
-                auth,
-                request,
-                params,
-                poll_plan,
-                hooks,
-            )
-            .await;
-            Ok((outcome, stats, sink, observer.facts))
-        })
-    })?;
-    LAST_RUN.with(|slot| *slot.borrow_mut() = facts);
+    let (outcome, stats, sink, facts) =
+        with_runtime(conn, Some(result_byte_cap), move |cx, client, auth| {
+            Box::pin(async move {
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
+                let mut sink = sink;
+                let mut observer = RunObserver::for_request(progress, observer_request_id)
+                    .with_request_identity(observer_identity);
+                let hooks = StatementHooks {
+                    sink: Some(&mut sink),
+                    observer: Some(&mut observer),
+                };
+                let (outcome, stats) = run_read_statement_with_transport_cx(
+                    &transport_cx,
+                    client,
+                    auth,
+                    request,
+                    params,
+                    poll_plan,
+                    hooks,
+                )
+                .await;
+                Ok((outcome, stats, sink, observer.facts))
+            })
+        })?;
+    LAST_RUN.with(|slot| {
+        *slot.borrow_mut() = RunFacts {
+            result_bytes: stats.result_bytes,
+            result_byte_cap: stats.result_byte_cap,
+            ..facts
+        };
+    });
     let done = outcome_into_result(outcome, "the statement", true)?;
     let mut live = into_rows(done, stats, sql_api_request_id);
     live.query_tag = query_tag;
@@ -3507,6 +3551,8 @@ struct LiveConn {
     tls_roots: TlsRootPolicy,
     auth_profile: AuthProfile,
     max_polls: u32,
+    /// Aggregate result transfer bound (<PREFIX>_MAX_RESULT_BYTES).
+    result_byte_cap: u64,
     /// Partition fetch window (`<PREFIX>_PARTITION_CONCURRENCY`, default 4).
     partition_concurrency: usize,
     /// `<PREFIX>_QUERY_TAG`: generated per invocation (unset), fixed, or off.
@@ -3741,6 +3787,7 @@ impl LiveConn {
             tls_roots,
             auth_profile,
             max_polls: env_u32(&name(&prefix, "MAX_POLLS")).unwrap_or(DEFAULT_MAX_POLLS),
+            result_byte_cap: crate::query_options::result_byte_cap(profile, false)?,
             partition_concurrency: env_u32(&name(&prefix, "PARTITION_CONCURRENCY"))
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(DEFAULT_PARTITION_CONCURRENCY)
@@ -3801,7 +3848,11 @@ impl AuthProvider for MechanismAuth {
 }
 
 /// Run `body` inside a fresh Asupersync runtime with the resolved client + auth.
-fn with_runtime<T, F>(conn: &LiveConn, body: F) -> Result<T, SnowflakeError>
+fn with_runtime<T, F>(
+    conn: &LiveConn,
+    result_byte_cap: Option<u64>,
+    body: F,
+) -> Result<T, SnowflakeError>
 where
     F: for<'a> FnOnce(
         &'a Cx,
@@ -3826,6 +3877,10 @@ where
         })?;
         let mut config = TransportConfig::new(conn.endpoint.clone());
         config.tls_roots = conn.tls_roots.clone();
+        if let Some(cap) = result_byte_cap {
+            config.limits.max_partition_uncompressed_bytes =
+                config.limits.max_partition_uncompressed_bytes.min(cap);
+        }
         let client = SnowflakeHttpClient::for_runtime(config).map_err(|error| {
             SnowflakeError::new(
                 SnowflakeErrorCode::ProfileInvalid,
@@ -4127,6 +4182,8 @@ struct RunFacts {
     request_identity: Option<RequestIdentity>,
     statement_handle: Option<String>,
     remote_cancel: Option<(bool, String)>,
+    result_bytes: u64,
+    result_byte_cap: Option<u64>,
 }
 
 thread_local! {
@@ -4260,8 +4317,31 @@ fn execute_request(
     row_cap: Option<usize>,
     fixed_request_id: Option<String>,
 ) -> Result<ExecutedRequest, SnowflakeError> {
+    execute_request_with_byte_cap(
+        conn,
+        request,
+        row_cap,
+        conn.result_byte_cap,
+        fixed_request_id,
+    )
+}
+
+fn execute_request_with_byte_cap(
+    conn: &LiveConn,
+    request: SubmitStatementRequest,
+    row_cap: Option<usize>,
+    result_byte_cap: u64,
+    fixed_request_id: Option<String>,
+) -> Result<ExecutedRequest, SnowflakeError> {
     let cost_quota = statement_cost_quota(conn)?;
-    drive_request(conn, request, row_cap, fixed_request_id, cost_quota)
+    drive_request(
+        conn,
+        request,
+        row_cap,
+        result_byte_cap,
+        fixed_request_id,
+        cost_quota,
+    )
 }
 
 /// Resolving a credit cap can itself execute `SHOW WAREHOUSES`. Its handle and
@@ -4280,6 +4360,7 @@ fn drive_request(
     conn: &LiveConn,
     request: SubmitStatementRequest,
     row_cap: Option<usize>,
+    result_byte_cap: u64,
     fixed_request_id: Option<String>,
     cost_quota: Option<CostQuota>,
 ) -> Result<ExecutedRequest, SnowflakeError> {
@@ -4289,6 +4370,7 @@ fn drive_request(
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
         .with_partition_concurrency(conn.partition_concurrency)
         .with_row_cap(row_cap)
+        .with_result_byte_cap(Some(result_byte_cap))
         .with_execution_timeout(conn.execution_timeout())
         .with_cost_quota(cost_quota);
     #[cfg(test)]
@@ -4311,29 +4393,36 @@ fn drive_request(
     let progress = conn.progress;
     let observer_request_id = sql_api_request_id.clone();
     let observer_identity = identity.clone();
-    let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
-        Box::pin(async move {
-            let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
-            let mut observer = RunObserver::for_request(progress, observer_request_id)
-                .with_request_identity(observer_identity);
-            let hooks = StatementHooks {
-                sink: None,
-                observer: Some(&mut observer),
-            };
-            let (outcome, stats) = run_read_statement_with_transport_cx(
-                &transport_cx,
-                client,
-                auth,
-                request,
-                params,
-                poll_plan,
-                hooks,
-            )
-            .await;
-            Ok((outcome, stats, observer.facts))
-        })
-    })?;
-    LAST_RUN.with(|slot| *slot.borrow_mut() = facts);
+    let (outcome, stats, facts) =
+        with_runtime(conn, Some(result_byte_cap), move |cx, client, auth| {
+            Box::pin(async move {
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
+                let mut observer = RunObserver::for_request(progress, observer_request_id)
+                    .with_request_identity(observer_identity);
+                let hooks = StatementHooks {
+                    sink: None,
+                    observer: Some(&mut observer),
+                };
+                let (outcome, stats) = run_read_statement_with_transport_cx(
+                    &transport_cx,
+                    client,
+                    auth,
+                    request,
+                    params,
+                    poll_plan,
+                    hooks,
+                )
+                .await;
+                Ok((outcome, stats, observer.facts))
+            })
+        })?;
+    LAST_RUN.with(|slot| {
+        *slot.borrow_mut() = RunFacts {
+            result_bytes: stats.result_bytes,
+            result_byte_cap: stats.result_byte_cap,
+            ..facts
+        };
+    });
     outcome_into_result(outcome, "the statement", true).map(|completed| ExecutedRequest {
         completed,
         stats,
@@ -4384,6 +4473,7 @@ fn execute(
     options: QueryRequestOptions,
 ) -> Result<LiveRows, SnowflakeError> {
     let row_cap = options.row_cap;
+    let result_byte_cap = options.result_byte_cap.unwrap_or(conn.result_byte_cap);
     let fixed_request_id = options.sql_api_request_id.clone();
     let request = build_request(conn, sql, options);
     let query_tag = request
@@ -4391,7 +4481,13 @@ fn execute(
         .as_ref()
         .and_then(|parameters| parameters.get("QUERY_TAG"))
         .cloned();
-    let mut rows = into_request_rows(execute_request(conn, request, row_cap, fixed_request_id)?);
+    let mut rows = into_request_rows(execute_request_with_byte_cap(
+        conn,
+        request,
+        row_cap,
+        result_byte_cap,
+        fixed_request_id,
+    )?);
     rows.query_tag = query_tag;
     Ok(rows)
 }
@@ -4405,6 +4501,7 @@ fn execute_authorized_write(
     options: QueryRequestOptions,
 ) -> Result<LiveRows, SnowflakeError> {
     let row_cap = options.row_cap;
+    let result_byte_cap = options.result_byte_cap.unwrap_or(conn.result_byte_cap);
     let fixed_request_id = options.sql_api_request_id.clone();
     let request = build_request(conn, sql, options);
     let identity = request_identity(conn, &request);
@@ -4419,6 +4516,7 @@ fn execute_authorized_write(
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
         .with_partition_concurrency(conn.partition_concurrency)
         .with_row_cap(row_cap)
+        .with_result_byte_cap(Some(result_byte_cap))
         .with_execution_timeout(conn.execution_timeout())
         .with_cost_quota(cost_quota);
     #[cfg(test)]
@@ -4441,30 +4539,37 @@ fn execute_authorized_write(
     let grant_clone = grant.clone();
     let observer_request_id = sql_api_request_id.clone();
     let observer_identity = identity.clone();
-    let (outcome, stats, facts) = with_runtime(conn, move |cx, client, auth| {
-        Box::pin(async move {
-            let write_cx = grant_clone.enter_write_cx(cx);
-            let mut observer = RunObserver::for_request(progress, observer_request_id)
-                .with_request_identity(observer_identity);
-            let hooks = StatementHooks {
-                sink: None,
-                observer: Some(&mut observer),
-            };
-            let (outcome, stats) = run_write_statement_with_write_cx(
-                &write_cx,
-                &grant_clone,
-                client,
-                auth,
-                request,
-                params,
-                poll_plan,
-                hooks,
-            )
-            .await;
-            Ok((outcome, stats, observer.facts))
-        })
-    })?;
-    LAST_RUN.with(|slot| *slot.borrow_mut() = facts);
+    let (outcome, stats, facts) =
+        with_runtime(conn, Some(result_byte_cap), move |cx, client, auth| {
+            Box::pin(async move {
+                let write_cx = grant_clone.enter_write_cx(cx);
+                let mut observer = RunObserver::for_request(progress, observer_request_id)
+                    .with_request_identity(observer_identity);
+                let hooks = StatementHooks {
+                    sink: None,
+                    observer: Some(&mut observer),
+                };
+                let (outcome, stats) = run_write_statement_with_write_cx(
+                    &write_cx,
+                    &grant_clone,
+                    client,
+                    auth,
+                    request,
+                    params,
+                    poll_plan,
+                    hooks,
+                )
+                .await;
+                Ok((outcome, stats, observer.facts))
+            })
+        })?;
+    LAST_RUN.with(|slot| {
+        *slot.borrow_mut() = RunFacts {
+            result_bytes: stats.result_bytes,
+            result_byte_cap: stats.result_byte_cap,
+            ..facts
+        };
+    });
     let done = outcome_into_result(outcome, "the statement", true)?;
     let mut rows = into_rows(done, stats, sql_api_request_id);
     rows.query_tag = query_tag;
@@ -4541,6 +4646,17 @@ fn record_receipt_with_result(
     };
     let preview = crate::compact_sql(&redact(sql));
     let columns = rows.column_pairs();
+    let mut extra = extra;
+    if let Some(fields) = extra.as_object_mut() {
+        fields.insert(
+            "result_bytes".to_owned(),
+            serde_json::json!(rows.stats.result_bytes),
+        );
+        fields.insert(
+            "result_byte_cap".to_owned(),
+            serde_json::json!(rows.stats.result_byte_cap),
+        );
+    }
     let facts = ExecutionFacts {
         command_id,
         profile: &conn.profile,
@@ -4682,6 +4798,8 @@ fn terminal_run_json(run: &RunFacts) -> serde_json::Value {
     let mut extra = serde_json::json!({
         "accepted_by_snowflake": accepted,
         "submission_status": status,
+        "result_bytes": run.result_bytes,
+        "result_byte_cap": run.result_byte_cap,
         "sql_api_request_id": run.sql_api_request_id,
     });
     if let (Some((acknowledged, detail)), Some(body)) = (&run.remote_cancel, extra.as_object_mut())
@@ -4720,6 +4838,15 @@ fn budget_consumed(polls: u32, bounds: &DriverStats, rows: i64) -> Json {
     let mut fields = vec![
         ("polls", Json::Number(i64::from(polls))),
         ("poll_quota", Json::Number(i64::from(bounds.poll_quota))),
+        ("result_bytes", micro(bounds.result_bytes)),
+        (
+            "result_byte_cap",
+            bounds.result_byte_cap.map_or(Json::Null, micro),
+        ),
+        (
+            "result_byte_unit",
+            json_string("decompressed_sql_api_response_bytes"),
+        ),
     ];
     if let Some(timeout) = bounds.execution_timeout {
         fields.push(("execution_timeout_ms", millis(timeout)));
@@ -4790,7 +4917,14 @@ fn warehouse_rate(conn: &LiveConn) -> Result<(u64, bool), SnowflakeError> {
     let wanted = quoted.map_or_else(|| conn.warehouse.clone(), |name| name.replace("\"\"", "\""));
     let sql = format!("SHOW WAREHOUSES LIKE '{}'", wanted.replace('\'', "''"));
     let request = build_request(conn, &sql, QueryRequestOptions::default());
-    let listed = into_request_rows(drive_request(conn, request, None, None, None)?);
+    let listed = into_request_rows(drive_request(
+        conn,
+        request,
+        None,
+        conn.result_byte_cap,
+        None,
+        None,
+    )?);
     let column = |name: &str| {
         listed
             .columns
@@ -5110,6 +5244,7 @@ fn query_request_options(
     let query_tag = query_tag.map(validate_query_tag).transpose()?;
     Ok(QueryRequestOptions {
         row_cap: None,
+        result_byte_cap: None,
         bindings,
         query_tag,
         sql_api_request_id: None,
@@ -5580,6 +5715,8 @@ mod test_support {
                         execution_timeout: poll_plan.execution_timeout,
                         cost_quota: poll_plan.cost_quota,
                         execution: None,
+                        result_bytes: 0,
+                        result_byte_cap: poll_plan.result_byte_cap,
                     },
                     sql_api_request_id.to_owned(),
                 )),
@@ -5689,6 +5826,7 @@ mod test_support {
                 tls_roots: TlsRootPolicy::NativeRoots,
                 auth_profile: build_auth_profile("FSNOW_SCRIPTED", "pat").ok()?,
                 max_polls: 10,
+                result_byte_cap: franken_snowflake_core::guardrails::DEFAULT_MAX_RESULT_BYTES,
                 partition_concurrency: DEFAULT_PARTITION_CONCURRENCY,
                 query_tag_policy: QueryTagPolicy::Generated,
                 query_tag: None,
@@ -5785,6 +5923,7 @@ mod tests {
             &mut request,
             QueryRequestOptions {
                 row_cap: None,
+                result_byte_cap: None,
                 bindings: Some(bindings.clone()),
                 query_tag: Some("acme.trace.123".to_owned()),
                 sql_api_request_id: None,
@@ -8850,8 +8989,7 @@ mod tests {
                     let terminate = AtomicBool::new(false);
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let probe = Arc::clone(&cancelled);
-                    let external =
-                        Arc::new(move || probe.load(Ordering::SeqCst)) as CancelProbe;
+                    let external = Arc::new(move || probe.load(Ordering::SeqCst)) as CancelProbe;
                     let mut running = std::pin::pin!(cancel_on_flags(
                         &cx,
                         statement(&cx, &transport, sql),
@@ -8930,13 +9068,11 @@ mod tests {
                 cancelled.store(false, Ordering::SeqCst);
                 terminate.store(true, Ordering::SeqCst);
                 transport.acknowledge_cancel();
-                assert!(
-                    matches!(
-                        poll_once(running.as_mut()),
-                        Poll::Ready(SnowflakeOutcome::Cancelled(reason))
-                            if reason.kind == CancelKind::User
-                    )
-                );
+                assert!(matches!(
+                    poll_once(running.as_mut()),
+                    Poll::Ready(SnowflakeOutcome::Cancelled(reason))
+                        if reason.kind == CancelKind::User
+                ));
                 assert!(transport.cleanup_finished.get());
                 assert_eq!(transport.cancels.borrow().len(), 1);
                 assert_eq!(transport.submits.get(), 1);
@@ -9480,6 +9616,7 @@ mod tests {
                 statement_handle: Some("probe-handle".to_owned()),
                 remote_cancel: None,
                 request_identity: None,
+                ..RunFacts::default()
             };
         });
         assert!(statement_cost_quota(&conn).is_err());

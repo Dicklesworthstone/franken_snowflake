@@ -301,6 +301,12 @@ pub struct DriverStats {
     pub polls: u32,
     /// Number of non-inline partitions fetched.
     pub partitions_fetched: u32,
+    /// Cumulative decompressed bytes accepted for result decoding, including
+    /// inline metadata and partition envelopes. Running/error responses and a
+    /// rejected over-limit body do not count; streaming drains do not reset it.
+    pub result_bytes: u64,
+    /// The aggregate result-byte ceiling, shared by all batch children.
+    pub result_byte_cap: Option<u64>,
     /// The total poll quota it ran under ([`PollPlan::max_polls`]), shared by
     /// the parent and all children of a multi-statement request.
     pub poll_quota: u32,
@@ -637,8 +643,8 @@ pub struct MultiStatementResult {
 /// bead L1): the parent statement, then each statement fetched by the handle
 /// the parent lists (`GET /api/v2/statements/{handle}`), in statement order.
 /// Each statement assembles like a single one (polls, partitions, the plan's
-/// row cap), sharing one poll quota across the parent and every child,
-/// including authentication retries. A failing statement fails the request
+/// row cap), sharing poll and result-byte quotas across the parent and every
+/// child, including authentication retries. A failing statement fails the request
 /// with `422` before any result is fetched. The observer sees every step.
 pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
     cx: &Cx,
@@ -1290,6 +1296,8 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     stats.poll_quota = poll_plan.max_polls;
     stats.execution_timeout = poll_plan.execution_timeout;
     stats.cost_quota = poll_plan.cost_quota;
+    stats.result_byte_cap = poll_plan.result_byte_cap;
+    let prior_result_bytes = stats.result_bytes;
     let started = asupersync::time::wall_now();
     // Child handles belong to a successfully completed SQL batch. Fetching
     // their existing results is transfer time, like later partition GETs, not
@@ -1310,14 +1318,18 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     let raw_row_buffers = sink
         .as_ref()
         .is_some_and(|sink| sink.prefers_raw_partitions());
-    let mut machine = StatementMachine::new(poll_plan).with_raw_row_buffers(raw_row_buffers);
+    let mut machine = StatementMachine::new(poll_plan)
+        .with_raw_row_buffers(raw_row_buffers)
+        .with_prior_result_bytes(prior_result_bytes);
     // A statement resumed by its handle has already run: poll it at once.
     let mut poll_now = false;
     let mut submit_interruption = None;
     let mut progress = match start {
         Start::Handle(handle) => {
             machine = match StatementMachine::from_handle(poll_plan, handle.clone()) {
-                Ok(machine) => machine.with_raw_row_buffers(raw_row_buffers),
+                Ok(machine) => machine
+                    .with_raw_row_buffers(raw_row_buffers)
+                    .with_prior_result_bytes(prior_result_bytes),
                 Err(error) => return SnowflakeOutcome::err(error.into_snowflake_error()),
             };
             poll_now = true;
@@ -1348,6 +1360,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
             )
             .await;
             stats.execution = Some(elapsed_since(started));
+            stats.result_bytes = machine.result_bytes();
             let (progress, body_bytes, interrupted) = match submitted {
                 SnowflakeOutcome::Ok(progress) => progress,
                 SnowflakeOutcome::Err(error) => return SnowflakeOutcome::err(error),
@@ -1448,6 +1461,16 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 if let Some(reason) = bounds.passed() {
                     return cancel_locally(cx, client, &auth, &handle, reason).await;
                 }
+                if let Err(error) = machine.require_result_capacity() {
+                    return abandon_with_error(
+                        cx,
+                        client,
+                        &auth,
+                        &handle,
+                        error.into_snowflake_error(),
+                    )
+                    .await;
+                }
                 // Spend the quota before issuing another GET, not after a
                 // still-running response. `stats` belongs to the whole logical
                 // request, so reauthentication and multi-statement children
@@ -1542,7 +1565,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 }
                 reauth_left = 1;
-                progress = match machine.on_poll(response_class(response.status), &response.body) {
+                let polled = machine.on_poll(response_class(response.status), &response.body);
+                stats.result_bytes = machine.result_bytes();
+                progress = match polled {
                     Ok(progress) => progress,
                     Err(error) => {
                         if let Some(reason) = response_bound {
@@ -1639,6 +1664,16 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             .await
                         }
                     };
+                }
+                if let Err(error) = machine.require_result_capacity() {
+                    return abandon_with_error(
+                        cx,
+                        client,
+                        &auth,
+                        &handle,
+                        error.into_snowflake_error(),
+                    )
+                    .await;
                 }
                 auth = match provider.descriptor() {
                     Ok(fresh) => fresh,
@@ -1755,13 +1790,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         .map_or(0, |info| u64::try_from(info.row_count).unwrap_or(0));
                     let partition_bytes = u64::try_from(response.body.len()).unwrap_or(u64::MAX);
                     // `response.body` is already gzip-decoded by the transport.
-                    let partition_progress = match machine.on_partition(
+                    let partition_progress = machine.on_partition(
                         response_class(response.status),
                         index,
                         &response.body,
-                    ) {
+                    );
+                    stats.result_bytes = machine.result_bytes();
+                    let partition_progress = match partition_progress {
                         Ok(progress) => progress,
                         Err(error) => {
+                            if cx.checkpoint().is_err() {
+                                return cancel_locally(
+                                    cx,
+                                    client,
+                                    &auth,
+                                    &handle,
+                                    local_cancel_reason(cx),
+                                )
+                                .await;
+                            }
                             return abandon_with_error(
                                 cx,
                                 client,
@@ -4714,6 +4761,365 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn result_byte_limit_rejects_inline_data_before_either_sink_sees_rows() {
+        asupersync::test_utils::run_test(|| async {
+            for polled in [false, true] {
+                for raw in [false, true] {
+                    let body = response_for_handle(RESP_200_SINGLE, &fixture_handle());
+                    let cap = body.len() as u64 - 1;
+                    let transport = if polled {
+                        let transport = FakeTransport::new(Scripted::Ok(
+                            StatusClass::Running,
+                            RESP_202.to_vec(),
+                        ));
+                        transport
+                            .polls
+                            .borrow_mut()
+                            .push(Scripted::Ok(StatusClass::Completed, body));
+                        transport
+                    } else {
+                        FakeTransport::new(Scripted::Ok(StatusClass::Completed, body))
+                    };
+                    transport.yield_once.set(true);
+                    let mut sink = IntegritySink {
+                        batches: Vec::new(),
+                        raw,
+                    };
+                    let mut observer = CollectingObserver::default();
+                    let (outcome, stats) = run_statement_hooked(
+                        &Cx::for_testing(),
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5).with_result_byte_cap(Some(cap)),
+                        StatementHooks {
+                            sink: Some(&mut sink),
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Err(error)
+                        if error.code == SnowflakeErrorCode::SafetyLimitExceeded),
+                        "polled={polled}, raw={raw}: {outcome:?}"
+                    );
+                    assert_eq!(stats.result_bytes, 0);
+                    assert_eq!(stats.result_byte_cap, Some(cap));
+                    assert!(sink.batches.is_empty());
+                    assert!(transport.events().is_empty());
+                    assert!(observer.0.iter().all(|event| !matches!(
+                        event,
+                        DriverEvent::PartitionFetched { .. } | DriverEvent::Completed { .. }
+                    )));
+                    if polled {
+                        assert_eq!(
+                            transport.orphan_cancels.borrow().as_slice(),
+                            [fixture_handle()]
+                        );
+                        assert!(
+                            transport.orphan_cleanup_finished.get(),
+                            "cleanup was awaited"
+                        );
+                    } else {
+                        assert!(transport.orphan_cancels.borrow().is_empty());
+                    }
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn result_byte_limit_is_cumulative_across_streaming_windows() {
+        asupersync::test_utils::run_test(|| async {
+            for raw in [false, true] {
+                for concurrency in [1, 3] {
+                    let inline_bytes = multi_partition_body(1, &[1, 1, 1]).len() as u64;
+                    let Scripted::Ok(_, partition) = partition_body(1, 1) else {
+                        unreachable!("fixture is a completed partition")
+                    };
+                    let partition_bytes = partition.len() as u64;
+                    let cap = inline_bytes + 2 * partition_bytes - 1;
+                    let transport = windowed_transport(1, &[1, 1, 1]);
+                    transport.yield_once.set(true);
+                    let mut sink = IntegritySink {
+                        batches: Vec::new(),
+                        raw,
+                    };
+                    let mut observer = CollectingObserver::default();
+                    let (outcome, stats) = run_statement_hooked(
+                        &Cx::for_testing(),
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select p from large_table"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5)
+                            .with_partition_concurrency(concurrency)
+                            .with_result_byte_cap(Some(cap)),
+                        StatementHooks {
+                            sink: Some(&mut sink),
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Err(error)
+                        if error.code == SnowflakeErrorCode::SafetyLimitExceeded),
+                        "concurrency={concurrency}, raw={raw}: {outcome:?}"
+                    );
+                    assert_eq!(stats.result_bytes, inline_bytes + partition_bytes);
+                    assert_eq!(stats.result_byte_cap, Some(cap));
+                    if concurrency == 1 {
+                        assert_eq!(
+                            sink.batches,
+                            [1, 1],
+                            "earlier windows are already delivered"
+                        );
+                        assert_eq!(transport.events(), ["start1", "done1", "start2", "done2"]);
+                    } else {
+                        assert_eq!(sink.batches, [1], "an over-limit window must not escape");
+                        assert_eq!(stats.partitions_fetched, 3);
+                    }
+                    assert_eq!(
+                        transport.orphan_cancels.borrow().as_slice(),
+                        [fixture_handle()]
+                    );
+                    assert!(
+                        transport.orphan_cleanup_finished.get(),
+                        "cleanup was awaited"
+                    );
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                    assert!(observer.0.iter().all(|event| !matches!(
+                        event,
+                        DriverEvent::PartitionFetched { index: 2 | 3, .. }
+                            | DriverEvent::Completed { .. }
+                    )));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn result_byte_limit_accepts_exact_totals_with_raw_and_decoded_fallback_sinks() {
+        asupersync::test_utils::run_test(|| async {
+            let inline_bytes = multi_partition_body(1, &[1, 1]).len() as u64;
+            let Scripted::Ok(_, partition) = partition_body(1, 1) else {
+                unreachable!("fixture is a completed partition")
+            };
+            let total = inline_bytes + 2 * partition.len() as u64;
+            for cap in [Some(total), None] {
+                for decline_raw in [false, true] {
+                    let transport = windowed_transport(1, &[1, 1]);
+                    let mut sink = RawCollectingSink {
+                        decline_raw,
+                        ..Default::default()
+                    };
+                    let (outcome, stats) = run_statement_streaming(
+                        &Cx::for_testing(),
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select p from small_table"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5)
+                            .with_partition_concurrency(1)
+                            .with_result_byte_cap(cap),
+                        &mut sink,
+                    )
+                    .await;
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("cap={cap:?}, decline_raw={decline_raw}: {outcome:?}");
+                    };
+                    assert!(!done.is_partial());
+                    assert_eq!(stats.result_bytes, total);
+                    assert_eq!(stats.result_byte_cap, cap);
+                    assert_eq!(
+                        sink.rows,
+                        [
+                            vec![Some("p0".to_owned())],
+                            vec![Some("p1".to_owned())],
+                            vec![Some("p2".to_owned())],
+                        ]
+                    );
+                    assert_eq!(sink.raw_counts, [1, 1, 1]);
+                    assert_eq!(sink.decoded_counts.is_empty(), !decline_raw);
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_exhausted_result_byte_limit_prevents_the_next_window_but_preserves_row_caps() {
+        asupersync::test_utils::run_test(|| async {
+            for row_cap in [None, Some(1)] {
+                let cap = multi_partition_body(1, &[1]).len() as u64;
+                let transport = windowed_transport(1, &[1]);
+                let (outcome, stats) = run_statement_with_stats(
+                    &Cx::for_testing(),
+                    &transport,
+                    fake_auth(),
+                    SubmitStatementRequest::new("select p from large_table"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(5)
+                        .with_row_cap(row_cap)
+                        .with_result_byte_cap(Some(cap)),
+                )
+                .await;
+                assert_eq!(stats.result_bytes, cap);
+                assert_eq!(stats.partitions_fetched, 0);
+                assert!(transport.events().is_empty());
+                if row_cap.is_some() {
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("row cap already satisfied: {outcome:?}");
+                    };
+                    assert!(done.is_partial());
+                    assert_eq!(column_values(&done), ["p0"]);
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                } else {
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Err(error)
+                        if error.code == SnowflakeErrorCode::SafetyLimitExceeded),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(
+                        transport.orphan_cancels.borrow().as_slice(),
+                        [fixture_handle()]
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn result_byte_accounting_excludes_running_and_unauthorized_responses() {
+        asupersync::test_utils::run_test(|| async {
+            let body = response_for_handle(RESP_200_SINGLE, &fixture_handle());
+            let cap = body.len() as u64;
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            *transport.polls.borrow_mut() = vec![
+                unauthorized(),
+                Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+                Scripted::Ok(StatusClass::Completed, body),
+            ];
+            let mut auth = FakeAuth::resigning();
+            let (outcome, stats) = run_statement_with_auth(
+                &Cx::for_testing(),
+                &transport,
+                &mut auth,
+                SubmitStatementRequest::new("select 1"),
+                SubmitQueryParams::default(),
+                fast_poll_plan(3).with_result_byte_cap(Some(cap)),
+            )
+            .await;
+            assert!(matches!(&outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+            assert_eq!(stats.result_bytes, cap);
+            assert_eq!(stats.polls, 3);
+            assert_eq!(auth.resigns, 1);
+            assert!(transport.orphan_cancels.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn multi_statement_parent_and_children_share_one_result_byte_limit() {
+        const FIRST: &str = "01b2c3d4-0000-0000-0000-0000000000a1";
+        const SECOND: &str = "01b2c3d4-0000-0000-0000-0000000000a2";
+        asupersync::test_utils::run_test(|| async {
+            let parent = multi_parent(&[FIRST, SECOND]);
+            let first = one_value_result(FIRST, "first");
+            let second = one_value_result(SECOND, "second");
+            let Scripted::Ok(_, ref first_body) = first else {
+                unreachable!("fixture is completed")
+            };
+            let Scripted::Ok(_, ref second_body) = second else {
+                unreachable!("fixture is completed")
+            };
+            let accepted = (parent.len() + first_body.len()) as u64;
+            let total = accepted + second_body.len() as u64;
+            for cap in [accepted, total - 1, total] {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Completed, parent.clone()));
+                *transport.polls.borrow_mut() = vec![first.clone(), second.clone()];
+                transport.yield_once.set(true);
+                let (outcome, stats) = run_multi_statement_hooked(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut fake_auth(),
+                    SubmitStatementRequest::new("select 'first'; select 'second'"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(5).with_result_byte_cap(Some(cap)),
+                    None,
+                )
+                .await;
+                assert_eq!(stats.result_byte_cap, Some(cap));
+                if cap == total {
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("exact aggregate allowance must complete: {outcome:?}");
+                    };
+                    let values: Vec<_> = done.statements.iter().map(column_values).collect();
+                    assert_eq!(values, [["first"], ["second"]]);
+                    assert_eq!(stats.result_bytes, total);
+                    assert_eq!(stats.polls, 2);
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                } else {
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Err(error)
+                        if error.code == SnowflakeErrorCode::SafetyLimitExceeded),
+                        "cap={cap}: {outcome:?}"
+                    );
+                    assert_eq!(stats.result_bytes, accepted);
+                    assert_eq!(stats.polls, if cap == accepted { 1 } else { 2 });
+                    assert_eq!(
+                        transport.orphan_cancels.borrow().as_slice(),
+                        [StatementHandle::new(SECOND)]
+                    );
+                    assert!(
+                        transport.orphan_cleanup_finished.get(),
+                        "child cleanup was awaited"
+                    );
+                }
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn caller_cancellation_wins_over_an_oversized_partition_response() {
+        asupersync::test_utils::run_test(|| async {
+            let transport = windowed_transport(1, &[1]);
+            let inline_bytes = multi_partition_body(1, &[1]).len() as u64;
+            transport.cancel_with_partition_response.set(Some(1));
+            let mut sink = IntegritySink {
+                batches: Vec::new(),
+                raw: true,
+            };
+            let (outcome, stats) = run_statement_streaming(
+                &Cx::for_testing(),
+                &transport,
+                &mut fake_auth(),
+                SubmitStatementRequest::new("select p from large_table"),
+                SubmitQueryParams::default(),
+                fast_poll_plan(5).with_result_byte_cap(Some(inline_bytes + 1)),
+                &mut sink,
+            )
+            .await;
+            assert!(
+                matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                if reason.kind == CancelKind::User),
+                "{outcome:?}"
+            );
+            assert_eq!(stats.result_bytes, inline_bytes);
+            assert_eq!(sink.batches, [1]);
+            assert_eq!(
+                transport.cancels_after_local.borrow().as_slice(),
+                [(fixture_handle(), CancelKind::User)]
+            );
+            assert!(transport.orphan_cancels.borrow().is_empty());
+        });
     }
 
     #[test]

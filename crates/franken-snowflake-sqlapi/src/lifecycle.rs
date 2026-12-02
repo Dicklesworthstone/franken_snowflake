@@ -110,6 +110,14 @@ pub struct PollPlan {
     /// assembled. The statement then completes early and reports itself
     /// partial (`CompletedStatement::is_partial`).
     pub row_cap: Option<usize>,
+    /// Maximum cumulative decompressed JSON result bytes, including inline
+    /// metadata and partition envelopes. The driver shares this allowance
+    /// across a batch's parent and children; streaming drains do not reset it.
+    /// Running/error responses do not count. Checked before decoding cells or
+    /// retaining raw partitions. `None` leaves aggregate size unlimited (the
+    /// transport still applies its per-response limits). The current response
+    /// window is already fetched when checked; this is not a heap-size limit.
+    pub result_byte_cap: Option<u64>,
     /// Client-side bound on execution, from submission to a terminal status:
     /// past it the driver cancels the statement with
     /// `CancelKind::Deadline`, remote cancel included. A backstop for the
@@ -138,6 +146,7 @@ impl Default for PollPlan {
             poll_interval: Duration::from_millis(1_000),
             partition_concurrency: DEFAULT_PARTITION_CONCURRENCY,
             row_cap: None,
+            result_byte_cap: None,
             execution_timeout: None,
             cost_quota: None,
         }
@@ -182,6 +191,14 @@ impl PollPlan {
     #[must_use]
     pub fn with_row_cap(mut self, row_cap: Option<usize>) -> Self {
         self.row_cap = row_cap;
+        self
+    }
+
+    /// Set the aggregate decompressed result-byte ceiling. `Some(0)` permits
+    /// no result bodies; `None` explicitly opts out of the aggregate ceiling.
+    #[must_use]
+    pub fn with_result_byte_cap(mut self, result_byte_cap: Option<u64>) -> Self {
+        self.result_byte_cap = result_byte_cap;
         self
     }
 
@@ -325,6 +342,9 @@ pub enum LifecycleErrorCode {
     /// Snowflake marked the result set too large (code `391908`): the
     /// response does not include all of it.
     ResultTooLarge,
+    /// Accepting another decompressed result body would exceed the caller's
+    /// aggregate result-byte allowance.
+    ResultByteLimitExceeded,
 }
 
 impl LifecycleError {
@@ -344,6 +364,7 @@ impl LifecycleError {
             | LifecycleErrorCode::PartitionRowMismatch
             | LifecycleErrorCode::ResultTooLarge => SnowflakeErrorCode::UpstreamError,
             LifecycleErrorCode::PollQuotaExhausted => SnowflakeErrorCode::RetryBudgetExhausted,
+            LifecycleErrorCode::ResultByteLimitExceeded => SnowflakeErrorCode::SafetyLimitExceeded,
         };
         SnowflakeError::new(code, self.message)
     }
@@ -401,6 +422,9 @@ pub struct StatementMachine {
     /// intermediate owned String for every cell. The public machine defaults
     /// to decoded rows; the async driver opts in for such a sink only.
     raw_row_buffers: bool,
+    /// Decompressed bytes charged for completed result responses, including
+    /// metadata and envelopes. Retaining/delivering rows never resets it.
+    result_bytes: u64,
 }
 
 impl StatementMachine {
@@ -415,12 +439,68 @@ impl StatementMachine {
             drained_rows: 0,
             buffered_row_count: 0,
             raw_row_buffers: false,
+            result_bytes: 0,
         }
     }
 
     pub(crate) fn with_raw_row_buffers(mut self, enabled: bool) -> Self {
         self.raw_row_buffers = enabled;
         self
+    }
+
+    /// A batch uses one allowance: each child starts where its parent and
+    /// preceding children left off.
+    pub(crate) fn with_prior_result_bytes(mut self, result_bytes: u64) -> Self {
+        self.result_bytes = result_bytes;
+        self
+    }
+
+    /// Decompressed result bytes accepted against the aggregate allowance.
+    /// An oversized body is rejected without increasing this counter.
+    #[must_use]
+    pub const fn result_bytes(&self) -> u64 {
+        self.result_bytes
+    }
+
+    /// Avoid issuing another result request after the allowance is spent.
+    pub(crate) fn require_result_capacity(&mut self) -> Result<(), LifecycleError> {
+        if let Some(cap) = self.poll_plan.result_byte_cap
+            && self.result_bytes >= cap
+        {
+            self.phase = Phase::Done;
+            self.buffered_row_count = 0;
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::ResultByteLimitExceeded,
+                format!(
+                    "result byte cap {cap} is exhausted after {} decompressed JSON bytes; narrow the result or raise the byte limit",
+                    self.result_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Charge before serde/scanner decoding and before any raw-array copy.
+    /// Byte accounting uses the actual decompressed body, never an upstream
+    /// advertised size. Overflow cannot wrap a bounded result back under cap.
+    fn accept_result_bytes(&mut self, body_len: usize) -> Result<(), LifecycleError> {
+        let bytes = u64::try_from(body_len).unwrap_or(u64::MAX);
+        let total = self.result_bytes.checked_add(bytes);
+        if let Some(cap) = self.poll_plan.result_byte_cap
+            && total.is_none_or(|total| total > cap)
+        {
+            self.phase = Phase::Done;
+            self.buffered_row_count = 0;
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::ResultByteLimitExceeded,
+                format!(
+                    "result would exceed the {cap}-byte limit: {} decompressed JSON bytes already accepted and the next response contains {bytes} bytes; narrow the result or raise the byte limit",
+                    self.result_bytes
+                ),
+            ));
+        }
+        self.result_bytes = total.unwrap_or(u64::MAX);
+        Ok(())
     }
 
     /// Number of validated rows in the retained window, including when the
@@ -541,8 +621,8 @@ impl StatementMachine {
     /// Feed the response to `POST /api/v2/statements`.
     ///
     /// # Errors
-    /// [`LifecycleError`] if the body fails to decode or the status is one a
-    /// submit can never legitimately return.
+    /// [`LifecycleError`] if the body exceeds the result-byte allowance, fails
+    /// to decode, or the status is one a submit can never legitimately return.
     pub fn on_submit(
         &mut self,
         class: ResponseClass,
@@ -578,8 +658,8 @@ impl StatementMachine {
     /// Feed the response to a poll `GET /api/v2/statements/{handle}`.
     ///
     /// # Errors
-    /// [`LifecycleError`] on decode failure, an unexpected status, or an
-    /// exhausted poll quota.
+    /// [`LifecycleError`] on an exhausted result-byte allowance, decode failure,
+    /// an unexpected status, or an exhausted poll quota.
     pub fn on_poll(
         &mut self,
         class: ResponseClass,
@@ -629,10 +709,11 @@ impl StatementMachine {
     /// **decoded** (post-gzip) partition payload: a bare JSON array of rows.
     ///
     /// # Errors
-    /// [`LifecycleError`] on decode failure, a non-`200` status, an out-of-order
-    /// partition, a row width that disagrees with `rowType`, a per-partition
-    /// row count that disagrees with `partitionInfo[*].rowCount`, or a final
-    /// row count that disagrees with `numRows`.
+    /// [`LifecycleError`] on an exhausted result-byte allowance, decode failure,
+    /// a non-`200` status, an out-of-order partition, a row width that disagrees
+    /// with `rowType`, a per-partition row count that disagrees with
+    /// `partitionInfo[*].rowCount`, or a final row count that disagrees with
+    /// `numRows`.
     pub fn on_partition(
         &mut self,
         class: ResponseClass,
@@ -675,6 +756,7 @@ impl StatementMachine {
             ));
         }
 
+        self.accept_result_bytes(body.len())?;
         let raw_slice = franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body)
             .map_err(|error| {
                 LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string())
@@ -782,7 +864,8 @@ impl StatementMachine {
     /// empty array at that exact field lets the ordinary ResultSet deserializer
     /// remain the single schema authority. No JSON Value tree or second copy of
     /// the response is needed, and every other field is still checked normally.
-    fn parse_result(&self, body: &[u8]) -> Result<(ResultSet, Vec<u8>), LifecycleError> {
+    fn parse_result(&mut self, body: &[u8]) -> Result<(ResultSet, Vec<u8>), LifecycleError> {
+        self.accept_result_bytes(body.len())?;
         let raw = franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body).map_err(
             |error| LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string()),
         )?;
@@ -1165,6 +1248,151 @@ mod tests {
             }
             other => Err(format!("expected Complete, got {other:?}")),
         }
+    }
+
+    #[test]
+    fn result_byte_cap_rejects_inline_bodies_before_decoding_and_accepts_exact_limits() {
+        let body = br#"{"resultSetMetaData":{"numRows":1,"format":"jsonv2",
+            "rowType":[{"name":"A","type":"TEXT","nullable":false}]},
+            "data":[["private-cell"]],"code":"090001","statementHandle":"h"}"#;
+        let length = u64::try_from(body.len()).expect("small fixture");
+        for raw in [false, true] {
+            for cap in [0, length - 1] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default().with_result_byte_cap(Some(cap)))
+                        .with_raw_row_buffers(raw);
+                let error = machine
+                    .on_submit(ResponseClass::Completed, body)
+                    .expect_err("the full inline result exceeds its byte allowance");
+                assert_eq!(error.code, LifecycleErrorCode::ResultByteLimitExceeded);
+                assert!(!error.message.contains("private-cell"));
+                assert_eq!(
+                    error.into_snowflake_error().code,
+                    SnowflakeErrorCode::SafetyLimitExceeded
+                );
+                assert_eq!(machine.result_bytes(), 0);
+                assert!(machine.result_set().is_none());
+                assert!(machine.drain_rows().is_empty());
+            }
+            for cap in [Some(length), None] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default().with_result_byte_cap(cap))
+                        .with_raw_row_buffers(raw);
+                assert!(matches!(
+                    machine.on_submit(ResponseClass::Completed, body),
+                    Ok(Progress::Complete(_))
+                ));
+                assert_eq!(machine.result_bytes(), length);
+            }
+
+            // A malformed oversized body must fail the byte check before any
+            // JSON parser/scanner can inspect or materialize its cells.
+            let mut machine =
+                StatementMachine::new(PollPlan::default().with_result_byte_cap(Some(1)))
+                    .with_raw_row_buffers(raw);
+            assert_eq!(
+                machine
+                    .on_submit(ResponseClass::Completed, b"not JSON and never decoded")
+                    .expect_err("size precedes decoding")
+                    .code,
+                LifecycleErrorCode::ResultByteLimitExceeded
+            );
+        }
+    }
+
+    #[test]
+    fn result_byte_cap_accumulates_actual_partition_bodies_across_drains() {
+        let inline = br#"{"resultSetMetaData":{"numRows":3,"format":"jsonv2",
+            "rowType":[{"name":"A","type":"TEXT","nullable":false}],
+            "partitionInfo":[{"rowCount":1,"uncompressedSize":1},
+                {"rowCount":1,"uncompressedSize":1},{"rowCount":1,"uncompressedSize":1}]},
+            "data":[["inline"]],"code":"090001","statementHandle":"h"}"#;
+        let first = br#"{"data":[["first"]]}"#;
+        let final_body = br#"[["private-final-cell"]]"#;
+        let accepted = u64::try_from(inline.len() + first.len()).expect("small fixtures");
+        let cap = accepted + u64::try_from(final_body.len()).expect("small fixture") - 1;
+        for raw in [false, true] {
+            for drain in [false, true] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default().with_result_byte_cap(Some(cap)))
+                        .with_raw_row_buffers(raw);
+                assert!(matches!(
+                    machine.on_submit(ResponseClass::Completed, inline),
+                    Ok(Progress::FetchPartition { partition: 1, .. })
+                ));
+                if drain {
+                    assert_eq!(machine.drain_raw_partitions().len(), 1);
+                    let _ = machine.drain_rows();
+                }
+                assert!(matches!(
+                    machine.on_partition(ResponseClass::Completed, 1, first),
+                    Ok(Progress::FetchPartition { partition: 2, .. })
+                ));
+                if drain {
+                    assert_eq!(machine.drain_raw_partitions().len(), 1);
+                    let _ = machine.drain_rows();
+                }
+                assert_eq!(machine.result_bytes(), accepted);
+                let error = machine
+                    .on_partition(ResponseClass::Completed, 2, final_body)
+                    .expect_err("draining rows must not replenish the result allowance");
+                assert_eq!(error.code, LifecycleErrorCode::ResultByteLimitExceeded);
+                assert!(!error.message.contains("private-final-cell"));
+                assert_eq!(machine.result_bytes(), accepted);
+                assert!(machine.result_set().is_none());
+                assert!(machine.drain_raw_partitions().is_empty());
+                assert!(machine.drain_rows().is_empty());
+                assert_eq!(machine.buffered_row_count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn result_byte_accounting_ignores_running_and_failed_status_bodies() {
+        let running = br#"{"code":"333334","statementHandle":"h","message":"Still running"}"#;
+        let failure = br#"{"code":"001003","statementHandle":"h","message":"Statement failed"}"#;
+        for terminal in [
+            ResponseClass::StatementFailed,
+            ResponseClass::StatementTimeout,
+        ] {
+            let mut machine =
+                StatementMachine::new(PollPlan::default().with_result_byte_cap(Some(0)));
+            assert!(matches!(
+                machine.on_submit(ResponseClass::Running, running),
+                Ok(Progress::PollAgain(_))
+            ));
+            assert!(matches!(
+                machine.on_poll(ResponseClass::Running, running),
+                Ok(Progress::PollAgain(_))
+            ));
+            assert!(machine.on_poll(terminal, failure).is_ok());
+            assert_eq!(machine.result_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn result_byte_accounting_cannot_wrap_under_a_limit() {
+        let body = br#"{"resultSetMetaData":{"numRows":0,"format":"jsonv2","rowType":[]},
+            "data":[],"code":"090001","statementHandle":"h"}"#;
+        let mut bounded =
+            StatementMachine::new(PollPlan::default().with_result_byte_cap(Some(u64::MAX)))
+                .with_prior_result_bytes(u64::MAX - 1);
+        assert_eq!(
+            bounded
+                .on_submit(ResponseClass::Completed, body)
+                .expect_err("overflow must fail a bounded allowance")
+                .code,
+            LifecycleErrorCode::ResultByteLimitExceeded
+        );
+        assert_eq!(bounded.result_bytes(), u64::MAX - 1);
+
+        let mut unlimited =
+            StatementMachine::new(PollPlan::default()).with_prior_result_bytes(u64::MAX - 1);
+        assert!(matches!(
+            unlimited.on_submit(ResponseClass::Completed, body),
+            Ok(Progress::Complete(_))
+        ));
+        assert_eq!(unlimited.result_bytes(), u64::MAX);
     }
 
     #[test]

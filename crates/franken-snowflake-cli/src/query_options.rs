@@ -17,6 +17,59 @@ pub(crate) const MAX_STATEMENT_TIMEOUT_SECONDS: u32 = 86_400;
 pub(crate) const ROW_EMIT_CAP: usize = 1_000;
 pub(crate) const MAX_ROW_EMIT_CAP: usize = 100_000;
 pub(crate) const DEFAULT_EXPORT_MAX_ROWS: usize = 1_000_000;
+
+/// Aggregate decompressed SQL API result bytes, including JSON metadata.
+/// Export bounds may be raised independently without widening interactive reads.
+pub(crate) fn result_byte_cap(profile: &str, export: bool) -> Result<u64, SnowflakeError> {
+    result_byte_cap_with(profile, export, &|name| std::env::var(name).ok())
+}
+
+/// An accepted embedded plan cannot widen the profile's query allowance.
+pub(crate) fn planned_result_byte_cap(
+    configured: u64,
+    planned: Option<u64>,
+) -> Result<u64, SnowflakeError> {
+    match planned {
+        Some(0) => Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "the planned result byte cap must be positive",
+        )),
+        Some(cap) => Ok(configured.min(cap)),
+        None => Ok(configured),
+    }
+}
+
+fn result_byte_cap_with(
+    profile: &str,
+    export: bool,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<u64, SnowflakeError> {
+    let prefix = crate::profile_env_prefix(profile);
+    let export_key = format!("{prefix}_EXPORT_MAX_BYTES");
+    let query_key = format!("{prefix}_MAX_RESULT_BYTES");
+    let setting = |key: &str| {
+        lookup(key)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let (key, raw) = match export.then(|| setting(&export_key)).flatten() {
+        Some(value) => (export_key, Some(value)),
+        None => (query_key.clone(), setting(&query_key)),
+    };
+    match raw {
+        None => Ok(franken_snowflake_core::guardrails::DEFAULT_MAX_RESULT_BYTES),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                SnowflakeError::new(
+                    SnowflakeErrorCode::ProfileInvalid,
+                    format!("{key} must be a positive integer byte count"),
+                )
+            }),
+    }
+}
 const MAX_BINDINGS_JSON_BYTES: usize = 1_048_576;
 const MAX_BINDING_COUNT: usize = 1_000;
 const MAX_QUERY_TAG_BYTES: usize = 2_000;
@@ -342,6 +395,10 @@ pub(crate) fn raw_execution_plan(
         .map(validate_query_tag)
         .transpose()?;
     let row_cap = parse_limit(options.limit.as_deref())?;
+    let byte_cap = planned_result_byte_cap(
+        result_byte_cap_with(profile, false, lookup)?,
+        options.result_byte_cap,
+    )?;
     let overrides = session_overrides(options, None, None)?;
     let prefix = crate::profile_env_prefix(profile);
     let setting = |key: &str| {
@@ -379,6 +436,8 @@ pub(crate) fn raw_execution_plan(
         "statement_timeout_source": if overrides.statement_timeout.is_some() { "flag" } else if timeout_raw.as_deref().is_some_and(|value| value.parse::<u32>().is_ok()) { "profile" } else { "default" },
         "multi_statement_count": 1,
         "row_emit_cap": row_cap,
+        "result_byte_cap": byte_cap,
+        "result_byte_unit": "decompressed_sql_api_response_bytes",
         "partition_fetch_target_rows": row_cap,
         "partition_fetch_may_exceed_target": true,
         "row_limit_pushed_down": false,
@@ -394,6 +453,7 @@ pub(crate) fn raw_execution_plan(
         "session": &session,
         "statement_timeout_seconds": timeout,
         "row_emit_cap": row_cap,
+        "result_byte_cap": byte_cap,
         "query_tag": &query_tag,
     });
     let plan_id = format!(
@@ -430,6 +490,60 @@ pub(crate) fn raw_execution_plan(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn result_byte_limits_are_explicit_validated_and_part_of_raw_plan_identity()
+    -> Result<(), String> {
+        let settings = |key: &str| match key {
+            "FRANKEN_SNOWFLAKE_DEMO_MAX_RESULT_BYTES" => Some("4096".to_owned()),
+            "FRANKEN_SNOWFLAKE_DEMO_EXPORT_MAX_BYTES" => Some("1048576000".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            result_byte_cap_with("demo", false, &settings).map_err(|e| e.message)?,
+            4096
+        );
+        assert_eq!(
+            result_byte_cap_with("demo", true, &settings).map_err(|e| e.message)?,
+            1_048_576_000
+        );
+        assert_eq!(
+            result_byte_cap_with("demo", true, &|key| {
+                (key == "FRANKEN_SNOWFLAKE_DEMO_MAX_RESULT_BYTES").then(|| "8192".to_owned())
+            })
+            .map_err(|e| e.message)?,
+            8192
+        );
+        for invalid in ["0", "-1", "1.5", "unbounded", "18446744073709551616"] {
+            let error = result_byte_cap_with("demo", false, &|_| Some(invalid.to_owned()))
+                .expect_err("invalid byte budget");
+            assert_eq!(error.code, SnowflakeErrorCode::ProfileInvalid);
+            assert!(
+                !error.message.contains(invalid),
+                "do not echo configured values"
+            );
+        }
+        let bounded =
+            raw_execution_plan("demo", "SELECT 1", &QueryRunOptions::default(), &settings)
+                .map_err(|e| e.message)?;
+        let default =
+            raw_execution_plan("demo", "SELECT 1", &QueryRunOptions::default(), &|_| None)
+                .map_err(|e| e.message)?;
+        assert_eq!(bounded["guardrails"]["result_byte_cap"], 4096);
+        assert_ne!(bounded["plan_id"], default["plan_id"]);
+        for (planned, expected) in [(2048, 2048), (8192, 4096)] {
+            let options = QueryRunOptions {
+                result_byte_cap: Some(planned),
+                ..Default::default()
+            };
+            let plan = raw_execution_plan("demo", "SELECT 1", &options, &settings)
+                .map_err(|e| e.message)?;
+            assert_eq!(plan["guardrails"]["result_byte_cap"], expected);
+            assert_eq!(plan["plan_id"] == bounded["plan_id"], expected == 4096);
+        }
+        assert!(planned_result_byte_cap(4096, Some(0)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn raw_plan_resolves_options_without_reading_credentials_or_disclosing_binds()

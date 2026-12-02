@@ -9,7 +9,7 @@
 //! plan for the envelope; the live module executes it with the same bindings.
 
 use franken_snowflake_catalog::planner::{
-    DatasetQueryRequest, PlanRefusal, QueryPlan, plan_dataset_query_with_cx,
+    DatasetQueryRequest, PlanRefusal, QueryPlan, plan_dataset_query_with_byte_cap,
 };
 use franken_snowflake_catalog::predicate::PredicateAst;
 use franken_snowflake_core::error::SnowflakeErrorCode;
@@ -296,13 +296,17 @@ fn plan_dataset_for(
         .into_iter()
         .cloned()
         .collect();
+    let result_byte_cap =
+        crate::query_options::result_byte_cap(&profile, export_max_rows.is_some())
+            .map_err(|error| usage(error.message))?;
     let planner_cx = franken_snowflake_core::capabilities::current_planner_cx();
-    let plan = plan_dataset_query_with_cx(
+    let plan = plan_dataset_query_with_byte_cap(
         &planner_cx,
         &dataset.manifest,
         &columns,
         &dataset.snapshot.operators,
         &request,
+        result_byte_cap,
     )
     .map_err(|refusals| {
         refusals_outcome(

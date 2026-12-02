@@ -1881,13 +1881,25 @@ fn decode_partition_response(
         }
     };
     if let Err(error) = decode_result {
+        let message = error.to_string();
         let code = match encoding {
             ContentEncoding::Identity => TransportErrorCode::BodyLimitExceeded,
+            // Pinned asupersync 0.5.0 exposes quota exhaustion and corrupt
+            // gzip as the same io::ErrorKind::InvalidData. Its private
+            // limit_error/update_decompressed_total use this exact literal;
+            // match both rather than misclassifying every invalid gzip body
+            // as a safety refusal. Recheck this adapter on dependency updates.
+            ContentEncoding::Gzip
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && message == "decompressed size exceeds limit" =>
+            {
+                TransportErrorCode::BodyLimitExceeded
+            }
             ContentEncoding::Gzip => TransportErrorCode::GzipDecodeFailed,
         };
         return Err(TransportError::new(
             code,
-            format!("partition {partition} decode failed: {error}"),
+            format!("partition {partition} decode failed: {message}"),
         ));
     }
     let uncompressed_bytes = decoded.len() as u64;
@@ -2671,6 +2683,7 @@ impl TransportError {
         use franken_snowflake_core::error::{SnowflakeError, SnowflakeErrorCode};
         let code = match self.code {
             TransportErrorCode::RetryBudgetExhausted => SnowflakeErrorCode::RetryBudgetExhausted,
+            TransportErrorCode::BodyLimitExceeded => SnowflakeErrorCode::SafetyLimitExceeded,
             TransportErrorCode::HttpStatusUnexpected | TransportErrorCode::ResponseDecodeFailed => {
                 SnowflakeErrorCode::UpstreamError
             }
@@ -2679,8 +2692,7 @@ impl TransportError {
             | TransportErrorCode::InvalidSnowflakeHost
             | TransportErrorCode::CancelledDuringConnect
             | TransportErrorCode::CancelAfterSubmitFailed => SnowflakeErrorCode::NetworkError,
-            TransportErrorCode::BodyLimitExceeded
-            | TransportErrorCode::HeaderRejected
+            TransportErrorCode::HeaderRejected
             | TransportErrorCode::GzipDecodeFailed
             | TransportErrorCode::UnsupportedContentEncoding
             | TransportErrorCode::NonIdempotentSubmitRetryRefused
@@ -3063,6 +3075,35 @@ mod tests {
         assert!(limits.enforce_partition_sizes(10, 20).is_ok());
         assert!(limits.enforce_partition_sizes(11, 20).is_err());
         assert!(limits.enforce_partition_sizes(10, 21).is_err());
+    }
+
+    #[test]
+    fn configured_body_limits_map_to_safety_refusals() {
+        use franken_snowflake_core::error::SnowflakeErrorCode;
+
+        let limits = BodyLimits {
+            max_submit_request_bytes: 2,
+            max_submit_response_bytes: 3,
+            max_poll_response_bytes: 4,
+            max_partition_compressed_bytes: 5,
+            max_partition_uncompressed_bytes: 6,
+        };
+        for refused in [
+            limits.enforce(TransportRouteKind::Submit, 3),
+            limits.enforce_response_size(TransportRouteKind::Submit, 4),
+            limits.enforce_response_size(TransportRouteKind::Poll, 5),
+            limits.enforce_response_size(TransportRouteKind::Cancel, 5),
+            limits.enforce_response_size(TransportRouteKind::Partition, 6),
+            limits.enforce_partition_sizes(6, 0),
+            limits.enforce_partition_sizes(5, 7),
+        ] {
+            let error = refused.expect_err("the configured byte ceiling was exceeded");
+            assert_eq!(error.code, TransportErrorCode::BodyLimitExceeded);
+            assert_eq!(
+                error.into_snowflake_error().code,
+                SnowflakeErrorCode::SafetyLimitExceeded
+            );
+        }
     }
 
     #[test]
@@ -3464,6 +3505,86 @@ mod tests {
             br#"{"data":[["one"]]}"#.len() as u64
         );
         Ok(())
+    }
+
+    #[test]
+    fn decoded_partition_limits_preserve_exact_bounds_for_identity_and_gzip() {
+        use asupersync::http::compress::{Compressor, GzipCompressor};
+        use franken_snowflake_core::error::SnowflakeErrorCode;
+
+        let input = br#"{"data":[["a private result value"]]}"#;
+        let mut compressed = Vec::new();
+        let mut compressor = GzipCompressor::new();
+        compressor
+            .compress(input, &mut compressed)
+            .expect("compress fixture");
+        compressor.finish(&mut compressed).expect("finish fixture");
+        let length = input.len() as u64;
+        for gzip in [false, true] {
+            for cap in [0, length - 1, length, length + 1] {
+                let response = if gzip {
+                    Response::new(200, "OK", compressed.clone())
+                        .with_header("content-encoding", "gzip")
+                } else {
+                    Response::new(200, "OK", input.to_vec())
+                };
+                let limits = BodyLimits {
+                    max_partition_uncompressed_bytes: cap,
+                    ..BodyLimits::default()
+                };
+                let decoded = PartitionBody::from_response(response, limits, Some(1));
+                if cap >= length {
+                    let body = decoded.expect("an exact allowance accepts the whole body");
+                    assert_eq!(body.body, input);
+                    assert_eq!(body.compression.uncompressed_bytes, length);
+                } else {
+                    let error = decoded.expect_err("decompression must stop at its allowance");
+                    assert_eq!(
+                        error.code,
+                        TransportErrorCode::BodyLimitExceeded,
+                        "gzip={gzip}, cap={cap}: {error:?}"
+                    );
+                    assert!(!error.message.contains("private result value"));
+                    assert_eq!(
+                        error.into_snowflake_error().code,
+                        SnowflakeErrorCode::SafetyLimitExceeded
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_or_truncated_gzip_remains_a_decode_failure() {
+        use asupersync::http::compress::{Compressor, GzipCompressor};
+        use franken_snowflake_core::error::SnowflakeErrorCode;
+
+        let input = br#"{"data":[["one"]]}"#;
+        let mut compressed = Vec::new();
+        let mut compressor = GzipCompressor::new();
+        compressor
+            .compress(input, &mut compressed)
+            .expect("compress fixture");
+        compressor.finish(&mut compressed).expect("finish fixture");
+        let mut corrupt_crc = compressed.clone();
+        let crc_offset = corrupt_crc.len() - 8;
+        corrupt_crc[crc_offset] ^= 0xff;
+        let truncated = compressed[..compressed.len() - 4].to_vec();
+        for body in [b"not a gzip stream".to_vec(), corrupt_crc, truncated] {
+            let response = Response::new(200, "OK", body).with_header("content-encoding", "gzip");
+            let limits = BodyLimits {
+                max_partition_uncompressed_bytes: 1024,
+                ..BodyLimits::default()
+            };
+            let error = PartitionBody::from_response(response, limits, Some(1))
+                .expect_err("invalid gzip cannot be accepted");
+            assert_eq!(error.code, TransportErrorCode::GzipDecodeFailed);
+            assert_eq!(
+                error.into_snowflake_error().code,
+                SnowflakeErrorCode::UsageError,
+                "corruption retains its existing error mapping, not a budget refusal"
+            );
+        }
     }
 
     #[test]

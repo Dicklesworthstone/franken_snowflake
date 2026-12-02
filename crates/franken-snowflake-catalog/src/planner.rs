@@ -272,6 +272,43 @@ pub fn plan_dataset_query(
     operators: &[OperatorCatalogEntry],
     request: &DatasetQueryRequest,
 ) -> Result<QueryPlan, Vec<PlanRefusal>> {
+    plan_dataset_query_bounded(
+        manifest,
+        columns,
+        operators,
+        request,
+        DEFAULT_MAX_RESULT_BYTES,
+    )
+}
+
+/// Plan with an explicit aggregate result-byte ceiling. The bound participates
+/// in plan identity and must also be passed to the statement driver. This lets
+/// exports use a larger configured transfer budget than interactive queries.
+pub fn plan_dataset_query_with_byte_cap(
+    _cx: &franken_snowflake_core::capabilities::PlannerCx,
+    manifest: &DatasetManifest,
+    columns: &[ColumnCatalogEntry],
+    operators: &[OperatorCatalogEntry],
+    request: &DatasetQueryRequest,
+    result_byte_cap: u64,
+) -> Result<QueryPlan, Vec<PlanRefusal>> {
+    plan_dataset_query_bounded(manifest, columns, operators, request, result_byte_cap)
+}
+
+fn plan_dataset_query_bounded(
+    manifest: &DatasetManifest,
+    columns: &[ColumnCatalogEntry],
+    operators: &[OperatorCatalogEntry],
+    request: &DatasetQueryRequest,
+    result_byte_cap: u64,
+) -> Result<QueryPlan, Vec<PlanRefusal>> {
+    if result_byte_cap == 0 {
+        return Err(vec![PlanRefusal {
+            code: "FSNOW_QUERY_GUARDRAIL".to_owned(),
+            message: "the result byte cap must be positive".to_owned(),
+            did_you_mean: Vec::new(),
+        }]);
+    }
     let mut refusals = Vec::new();
 
     if manifest.id != request.dataset_id {
@@ -374,6 +411,7 @@ pub fn plan_dataset_query(
     let (guardrails, mut warnings) = planner_guardrails(
         &sql,
         effective_limit,
+        result_byte_cap,
         request.export_mode,
         request.warehouse.clone(),
         query_tag(request),
@@ -410,6 +448,22 @@ pub fn plan_raw_sql_dry_run_with_cx(
 /// and never executes it; callers submit the returned plan through the same
 /// receipt/guardrail path as dataset plans.
 pub fn plan_raw_sql_dry_run(request: &RawSqlPlanRequest) -> Result<QueryPlan, Vec<PlanRefusal>> {
+    plan_raw_sql_dry_run_with_byte_cap(request, DEFAULT_MAX_RESULT_BYTES)
+}
+
+/// Plan raw SQL with the same explicit byte allowance the executor will use.
+/// The bound is part of the plan identity, including in export mode.
+pub fn plan_raw_sql_dry_run_with_byte_cap(
+    request: &RawSqlPlanRequest,
+    result_byte_cap: u64,
+) -> Result<QueryPlan, Vec<PlanRefusal>> {
+    if result_byte_cap == 0 {
+        return Err(vec![PlanRefusal {
+            code: "FSNOW_QUERY_GUARDRAIL".to_owned(),
+            message: "the result byte cap must be positive".to_owned(),
+            did_you_mean: Vec::new(),
+        }]);
+    }
     let mut warnings = Vec::new();
     let mut sql = match normalize_raw_select(&request.sql) {
         Ok(sql) => sql,
@@ -464,6 +518,7 @@ pub fn plan_raw_sql_dry_run(request: &RawSqlPlanRequest) -> Result<QueryPlan, Ve
     let (guardrails, mut guardrail_warnings) = planner_guardrails(
         &sql,
         result_row_cap,
+        result_byte_cap,
         request.export_mode,
         request.warehouse.clone(),
         raw_query_tag(request),
@@ -519,12 +574,14 @@ fn enforce_interactive_row_policy(
 fn planner_guardrails(
     sql: &str,
     result_row_cap: u64,
+    result_byte_cap: u64,
     export_mode: bool,
     warehouse: Option<String>,
     query_tag: String,
 ) -> Result<(PlanGuardrails, Vec<PlanWarning>), PlanRefusal> {
     let limits = QuerySafetyLimits {
         max_result_rows: result_row_cap,
+        max_result_bytes: result_byte_cap,
         statement_timeout_seconds: DATASET_STATEMENT_TIMEOUT_SECONDS,
         require_warehouse: false,
         ..QuerySafetyLimits::default()
@@ -532,7 +589,7 @@ fn planner_guardrails(
     let mut guard = QueryPlanGuard::new(sql.to_owned());
     guard.statement_timeout_seconds = Some(DATASET_STATEMENT_TIMEOUT_SECONDS);
     guard.result_row_cap = Some(result_row_cap);
-    guard.result_byte_cap = Some(DEFAULT_MAX_RESULT_BYTES);
+    guard.result_byte_cap = Some(result_byte_cap);
     guard.warehouse = warehouse;
     guard.export_mode = export_mode;
 
@@ -1548,6 +1605,29 @@ mod tests {
             assert_eq!(plan.bindings, quoted_plan.bindings);
             assert_eq!(plan.plan_id, quoted_plan.plan_id);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_byte_bounds_change_plan_identity_and_allow_explicit_export_budgets()
+    -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let operators = built_in_operator_catalog();
+        let mut request = base_dataset_request(Some(100));
+        let normal = plan_dataset_query(&manifest, &columns, &operators, &request)
+            .map_err(|e| format!("{e:?}"))?;
+        let small = plan_dataset_query_bounded(&manifest, &columns, &operators, &request, 4096)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(normal.sql, small.sql);
+        assert_eq!(small.guardrails.result_byte_cap, 4096);
+        assert_ne!(normal.plan_id, small.plan_id);
+        request.export_mode = true;
+        let large =
+            plan_dataset_query_bounded(&manifest, &columns, &operators, &request, 1_048_576_000)
+                .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(large.guardrails.result_byte_cap, 1_048_576_000);
+        assert!(plan_dataset_query_bounded(&manifest, &columns, &operators, &request, 0).is_err());
         Ok(())
     }
 

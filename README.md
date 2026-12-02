@@ -867,6 +867,8 @@ normalized to `_`, then prefixed with `FRANKEN_SNOWFLAKE_`. The profile
 | `<PREFIX>_SCHEMA` | Optional default schema (overridden by `--schema`) |
 | `<PREFIX>_ROLE` | Optional role |
 | `<PREFIX>_MAX_POLLS` | Optional poll budget (default 120) |
+| `<PREFIX>_MAX_RESULT_BYTES` | Aggregate decompressed SQL API result-byte ceiling for a request or batch (default 104857600 / 100 MiB); positive integer, including result JSON metadata and wrappers |
+| `<PREFIX>_EXPORT_MAX_BYTES` | Optional independent byte ceiling for local exports; falls back to MAX_RESULT_BYTES, then 100 MiB. Raise explicitly for larger streamed exports |
 | `<PREFIX>_STATEMENT_TIMEOUT_SECONDS` | Optional SQL API statement timeout in seconds (default 60; `--statement-timeout` overrides per run). The client also cancels a statement still running 5 s past it (outcome `timeout`, remote cancel sent) |
 | `<PREFIX>_MAX_CREDITS` | Optional advisory credit cap per request, e.g. `0.05`. A statement whose estimate reaches it is cancelled (outcome `cancelled`, cancel kind `CostBudget`, remote cancel sent), and a query is refused before it is submitted when resuming a suspended warehouse (billed 60 s at least) would already exceed it. The estimate is the warehouse's rate times execution time; Snowflake's bill (other queries, extra clusters) can differ, and the statement timeout stays the enforceable guard |
 | `<PREFIX>_WAREHOUSE_CREDITS_PER_HOUR` | Optional warehouse rate for `MAX_CREDITS`. Without it the rate comes from `SHOW WAREHOUSES` (published Gen1 standard rates: X-Small 1 credit/hour, doubling per size); Gen2 and Snowpark-optimized warehouses have no published per-size rate, so they need this set |
@@ -882,6 +884,15 @@ normalized to `_`, then prefixed with `FRANKEN_SNOWFLAKE_`. The profile
 | `<PREFIX>_WRITE_ALLOW_EXTERNAL` | Set to `true` to allow `COPY INTO '<scheme>://...'` unloads outside Snowflake |
 | `<PREFIX>_WRITE_ALLOWED_KINDS` | Optional comma-separated statement kinds this profile may write (`insert,merge,update,delete,copy_into_table,...`); an unknown kind is a profile error |
 | `<PREFIX>_WRITE_TOKEN_TTL_SECONDS` | Lifetime of a dry-run confirmation token (default 900) |
+
+The result-byte allowance counts decompressed successful SQL API response
+bodies, including metadata and JSON wrappers, across every partition and every
+statement in a batch. Exceeding it returns `FSNOW-3005` before the offending
+response reaches a row consumer; failed local exports leave no new artifact.
+Receipts report the configured allowance and accepted bytes (the rejected body
+is excluded). This is an aggregate result-volume limit, not an exact heap limit:
+the current bounded partition window may already have been downloaded. Larger
+exports can set `EXPORT_MAX_BYTES` without increasing interactive query limits.
 
 ### Global environment variables
 

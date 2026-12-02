@@ -599,6 +599,15 @@ fn query_run_polls_and_streams_gzip_partitions_over_tls() {
     assert_eq!(env["data"]["partition_count"], 3, "{}", run.context());
     assert_eq!(env["data"]["partitions_fetched"], 3, "{}", run.context());
     assert_eq!(
+        env["budget_consumed"]["result_bytes"],
+        completed_multi(HANDLE).body.len()
+            + scenarios::PARTITION_1_PLAIN.len()
+            + br#"{"data":[["5","epsilon"]]}"#.len(),
+        "gzip bytes are charged after decompression: {}",
+        run.context()
+    );
+    assert_eq!(env["budget_consumed"]["result_byte_cap"], 104_857_600);
+    assert_eq!(
         env["data"]["rows"],
         serde_json::json!([
             ["2020-01-01", "ENTITY123"],
@@ -676,6 +685,99 @@ fn query_run_polls_and_streams_gzip_partitions_over_tls() {
         !seen.iter().any(|s| s.path().ends_with("/cancel")),
         "a completed statement is never cancelled: {seen:?}"
     );
+}
+
+/// A byte allowance is shared across partitions, including streaming exports.
+/// The query and export settings are independent, and an exact budget succeeds.
+#[test]
+fn aggregate_result_byte_limits_bound_queries_and_exports_over_tls() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f145";
+    const LAST: &[u8] = br#"{"data":[["5","epsilon"]]}"#;
+    let inline_bytes = completed_multi(HANDLE).body.len();
+    let accepted = inline_bytes + scenarios::PARTITION_1_PLAIN.len();
+    let total = accepted + LAST.len();
+    for format in [None, Some("csv"), Some("jsonl")] {
+        for fits in [false, true] {
+            let cap = if fits { total } else { total - 1 };
+            let cert = TestCert::mint();
+            let server = MockServer::start(&cert, |request, _| {
+                if request.is_submit() {
+                    return completed_multi(HANDLE);
+                }
+                if request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
+                    return scenarios::cancel();
+                }
+                if request.path() == format!("{SUBMIT_PATH}/{HANDLE}") {
+                    return match request.query("partition") {
+                        Some("1") => scenarios::gzip_partition(),
+                        Some("2") => MockHttpResponse::json(200, LAST.to_vec()),
+                        _ => not_found(),
+                    };
+                }
+                not_found()
+            });
+            let h = Harness::new("result-byte-budget", &cert);
+            let out = h.dir.join(format!("result.{}", format.unwrap_or("unused")));
+            let out_arg = out.to_string_lossy().into_owned();
+            let mut args = vec![
+                if format.is_some() { "export" } else { "query" },
+                "run",
+                "--profile",
+                "sock",
+                "--sql",
+                "select event_date, entity_id from events",
+                "--json",
+            ];
+            if let Some(format) = format {
+                args.extend_from_slice(&["--format", format, "--out", &out_arg]);
+            }
+            let mut command = h.command(server.port, &args);
+            command.env("FRANKEN_SNOWFLAKE_SOCK_PARTITION_CONCURRENCY", "1");
+            if format.is_some() {
+                // The independent export budget must be allowed to exceed a
+                // much smaller interactive query budget.
+                command.env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "1");
+                command.env("FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES", cap.to_string());
+            } else {
+                command.env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", cap.to_string());
+            }
+            let run = h.finish(&args, command.output().expect("spawn"));
+            if fits {
+                assert_eq!(run.exit, 0, "{}", run.context());
+                assert_eq!(run.envelope["budget_consumed"]["result_bytes"], total);
+                assert_eq!(run.envelope["budget_consumed"]["result_byte_cap"], cap);
+                if format.is_some() {
+                    assert!(out.exists(), "complete export is published");
+                }
+            } else {
+                assert_eq!(run.exit, 2, "{}", run.context());
+                assert_eq!(run.envelope["error"]["code"], "FSNOW-3005");
+                assert_eq!(run.envelope["data"]["submission"]["result_bytes"], accepted);
+                assert_eq!(run.envelope["data"]["submission"]["result_byte_cap"], cap);
+                assert!(
+                    run.envelope["receipt_hash"].is_string(),
+                    "{}",
+                    run.context()
+                );
+                assert!(!out.exists(), "failed export publishes no partial artifact");
+            }
+            let seen = server.seen();
+            assert_eq!(seen.iter().filter(|request| request.is_submit()).count(), 1);
+            assert_eq!(
+                seen.iter()
+                    .filter(|request| request.query("partition").is_some())
+                    .count(),
+                2,
+                "each response fits individually; only the aggregate can fail: {seen:?}"
+            );
+            assert_eq!(
+                seen.iter()
+                    .any(|request| request.path().ends_with("/cancel")),
+                !fits,
+                "budget failures run remote cleanup: {seen:?}"
+            );
+        }
+    }
 }
 
 /// Bead oj0.21: with FRANKEN_SNOWFLAKE_CAPTURE_DIR set, a real run over TLS

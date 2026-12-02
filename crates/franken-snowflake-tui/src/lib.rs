@@ -8,8 +8,9 @@
 
 use std::collections::BTreeMap;
 
+use franken_snowflake_catalog::planner::plan_raw_sql_dry_run_with_byte_cap;
 use franken_snowflake_catalog::prelude::{
-    CatalogSnapshot, PlanRefusal, QueryPlan, RawSqlPlanRequest, plan_raw_sql_dry_run,
+    CatalogSnapshot, PlanRefusal, QueryPlan, RawSqlPlanRequest,
 };
 use franken_snowflake_core::prelude::Budget;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,10 @@ pub const TUI_SURFACE_STATUS: &str = "feature-gated: enable the `tui` feature";
 const DEFAULT_QUERY_LIMIT: u64 = 1_000;
 const DEFAULT_COMMAND_ID: &str = "tui.query.plan";
 const DEFAULT_TRACE_ID: &str = "fsnow-tui-trace";
+
+const fn default_result_byte_cap() -> u64 {
+    franken_snowflake_core::guardrails::DEFAULT_MAX_RESULT_BYTES
+}
 
 /// Browser tree derived from catalog discovery output.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +317,9 @@ pub struct QueryDraft {
     pub sql: String,
     /// Optional row limit pushed down by the planner.
     pub limit: Option<u64>,
+    /// Aggregate result bytes allowed by the host profile, pinned in each plan.
+    #[serde(default = "default_result_byte_cap")]
+    pub result_byte_cap: u64,
     /// Optional warehouse chosen by profile resolution.
     pub warehouse: Option<String>,
 }
@@ -323,6 +331,7 @@ impl Default for QueryDraft {
             profile_fingerprint: "profile:unset".to_owned(),
             sql: "SELECT 1".to_owned(),
             limit: Some(DEFAULT_QUERY_LIMIT),
+            result_byte_cap: default_result_byte_cap(),
             warehouse: None,
         }
     }
@@ -636,7 +645,7 @@ impl SnowflakeTuiApp {
 
     fn plan_query(&mut self) -> TuiAction {
         let request = self.query.to_raw_request();
-        match plan_raw_sql_dry_run(&request) {
+        match plan_raw_sql_dry_run_with_byte_cap(&request, self.query.result_byte_cap) {
             Ok(plan) => {
                 self.progress = StatementProgress::default();
                 self.progress.phase = StatementPhase::Planned;
@@ -1261,6 +1270,45 @@ mod tests {
         );
         assert_eq!(app.progress.phase, StatementPhase::Planned);
         assert!(app.last_refusals.is_empty());
+    }
+
+    #[test]
+    fn query_runner_pins_the_configured_byte_budget_in_plan_identity() {
+        let mut app = SnowflakeTuiApp::default();
+        let TuiAction::PlanQuery(default_plan) = app.apply_event(TuiEvent::QuerySubmit) else {
+            panic!("default query must produce a plan");
+        };
+        assert_eq!(
+            default_plan.guardrails.result_byte_cap,
+            default_result_byte_cap()
+        );
+        let mut plan_ids = std::collections::BTreeSet::from([default_plan.plan_id.clone()]);
+        for cap in [4096, 1_073_741_824] {
+            app.query.result_byte_cap = cap;
+            let TuiAction::PlanQuery(plan) = app.apply_event(TuiEvent::QuerySubmit) else {
+                panic!("positive configured byte budget must produce a plan");
+            };
+            assert_eq!(plan.guardrails.result_byte_cap, cap);
+            assert_eq!(plan.sql, default_plan.sql);
+            assert_eq!(plan.bindings, default_plan.bindings);
+            assert!(
+                plan_ids.insert(plan.plan_id.clone()),
+                "byte budget changes plan identity"
+            );
+            assert_eq!(app.last_plan.as_ref(), Some(&plan));
+        }
+    }
+
+    #[test]
+    fn query_runner_refuses_a_zero_byte_budget() {
+        let mut app = SnowflakeTuiApp::default();
+        app.query.result_byte_cap = 0;
+        let TuiAction::Refused(refusals) = app.apply_event(TuiEvent::QuerySubmit) else {
+            panic!("a zero byte budget must refuse before execution");
+        };
+        assert_eq!(refusals[0].code, "FSNOW_QUERY_GUARDRAIL");
+        assert_eq!(app.progress.phase, StatementPhase::Refused);
+        assert!(app.last_plan.is_none());
     }
 
     #[test]
