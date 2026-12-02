@@ -14,6 +14,7 @@
 //! decompressed by the transport, so the machine always receives **decoded**
 //! partition bytes.
 
+use std::io::Read;
 use std::time::Duration;
 
 use franken_snowflake_core::error::{SnowflakeError, SnowflakeErrorCode};
@@ -392,6 +393,14 @@ pub struct StatementMachine {
     /// Rows handed out by [`StatementMachine::drain_rows`] (streaming); they
     /// still count toward the row cap and the final `numRows` check.
     drained_rows: usize,
+    /// Validated rows retained in the current window, independently of whether
+    /// their cells were materialized. This also describes the final window
+    /// after it has moved into `Progress::Complete`.
+    buffered_row_count: usize,
+    /// A raw-consuming streaming sink needs validation and wire bytes, not an
+    /// intermediate owned String for every cell. The public machine defaults
+    /// to decoded rows; the async driver opts in for such a sink only.
+    raw_row_buffers: bool,
 }
 
 impl StatementMachine {
@@ -404,7 +413,20 @@ impl StatementMachine {
             phase: Phase::Pending,
             expected_handle: None,
             drained_rows: 0,
+            buffered_row_count: 0,
+            raw_row_buffers: false,
         }
+    }
+
+    pub(crate) fn with_raw_row_buffers(mut self, enabled: bool) -> Self {
+        self.raw_row_buffers = enabled;
+        self
+    }
+
+    /// Number of validated rows in the retained window, including when the
+    /// raw streaming mode intentionally leaves its decoded row vector empty.
+    pub(crate) const fn buffered_row_count(&self) -> usize {
+        self.buffered_row_count
     }
 
     /// Resume a statement whose handle was obtained earlier (for example, a
@@ -436,7 +458,8 @@ impl StatementMachine {
             } => {
                 raw_partitions.clear();
                 let drained = std::mem::take(rows);
-                self.drained_rows = self.drained_rows.saturating_add(drained.len());
+                self.drained_rows = self.drained_rows.saturating_add(self.buffered_row_count);
+                self.buffered_row_count = 0;
                 drained
             }
             Phase::Pending | Phase::Done => Vec::new(),
@@ -480,7 +503,7 @@ impl StatementMachine {
     #[must_use]
     pub fn rows_assembled(&self) -> usize {
         match &self.phase {
-            Phase::Assembling { rows, .. } => self.drained_rows.saturating_add(rows.len()),
+            Phase::Assembling { .. } => self.drained_rows.saturating_add(self.buffered_row_count),
             Phase::Pending | Phase::Done => 0,
         }
     }
@@ -528,12 +551,8 @@ impl StatementMachine {
         self.ensure_not_terminal()?;
         match class {
             ResponseClass::Completed => {
-                let result_set = parse_result_set(body)?;
+                let (result_set, inline_raw) = self.parse_result(body)?;
                 self.observe_handle(&result_set.statement_handle)?;
-                let inline_raw =
-                    franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body)
-                        .map(<[u8]>::to_vec)
-                        .unwrap_or_default();
                 self.enter_terminal_result(result_set, inline_raw)
             }
             ResponseClass::Running => {
@@ -580,12 +599,8 @@ impl StatementMachine {
         self.polls_done = self.polls_done.saturating_add(1);
         match class {
             ResponseClass::Completed => {
-                let result_set = parse_result_set(body)?;
+                let (result_set, inline_raw) = self.parse_result(body)?;
                 self.observe_handle(&result_set.statement_handle)?;
-                let inline_raw =
-                    franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body)
-                        .map(<[u8]>::to_vec)
-                        .unwrap_or_default();
                 self.enter_terminal_result(result_set, inline_raw)
             }
             ResponseClass::StatementTimeout => {
@@ -664,15 +679,22 @@ impl StatementMachine {
             .map_err(|error| {
                 LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string())
             })?;
-        let mut partition_rows = parse_partition_rows(raw_slice)?;
-        validate_partition_row_count(&result_set, partition, partition_rows.len())?;
-        validate_row_widths(&result_set, partition, &partition_rows)?;
+        let received_rows = if self.raw_row_buffers {
+            validate_raw_rows(&result_set, partition, raw_slice)?
+        } else {
+            let mut partition_rows = parse_partition_rows(raw_slice)?;
+            validate_row_widths(&result_set, partition, &partition_rows)?;
+            let received_rows = partition_rows.len();
+            rows.append(&mut partition_rows);
+            received_rows
+        };
+        validate_partition_row_count(&result_set, partition, received_rows)?;
+        self.buffered_row_count = self.buffered_row_count.saturating_add(received_rows);
         raw_partitions.push(raw_slice.to_vec());
-        rows.append(&mut partition_rows);
         let upcoming = next.saturating_add(1);
         if upcoming >= total {
             validate_total_row_count(
-                self.drained_rows.saturating_add(rows.len()),
+                self.drained_rows.saturating_add(self.buffered_row_count),
                 result_set.result_set_meta_data.num_rows,
             )?;
             Ok(Progress::Complete(CompletedStatement {
@@ -755,6 +777,32 @@ impl StatementMachine {
         Ok(failure)
     }
 
+    /// Parse metadata without constructing inline cell Strings for a raw sink.
+    /// The raw array is borrowed from the fully validated envelope; feeding an
+    /// empty array at that exact field lets the ordinary ResultSet deserializer
+    /// remain the single schema authority. No JSON Value tree or second copy of
+    /// the response is needed, and every other field is still checked normally.
+    fn parse_result(&self, body: &[u8]) -> Result<(ResultSet, Vec<u8>), LifecycleError> {
+        let raw = franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body).map_err(
+            |error| LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string()),
+        )?;
+        let result_set = if self.raw_row_buffers {
+            // `extract_jsonv2_data_array` returns a subslice of `body`, so both
+            // boundaries are within that same allocation (no pointer deref or
+            // unsafe operation is involved).
+            let start = raw.as_ptr().addr() - body.as_ptr().addr();
+            let metadata = (&body[..start])
+                .chain(b"[]".as_slice())
+                .chain(&body[start + raw.len()..]);
+            serde_json::from_reader(metadata).map_err(|error| {
+                LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string())
+            })?
+        } else {
+            parse_result_set(body)?
+        };
+        Ok((result_set, raw.to_vec()))
+    }
+
     fn enter_terminal_timeout(
         &mut self,
         failure: QueryFailureStatus,
@@ -774,12 +822,13 @@ impl StatementMachine {
     /// Enter partition assembly (or finish immediately for a single partition).
     fn enter_terminal_result(
         &mut self,
-        result_set: ResultSet,
+        mut result_set: ResultSet,
         inline_raw_partition: Vec<u8>,
     ) -> Result<Progress, LifecycleError> {
         // This response has ended execution. An invalid result must close the
         // machine too, without leaving any previously assembled rows available.
         self.phase = Phase::Done;
+        self.buffered_row_count = 0;
         // "If the `code` field in the response is set to `391908`, the result
         // set is too large, and the response does not include the entire
         // result set" (SQL API reference, POST /api/v2/statements, 200;
@@ -794,36 +843,45 @@ impl StatementMachine {
             ));
         }
         let handle = result_set.statement_handle.clone();
-        let raw_partitions = if inline_raw_partition.is_empty() {
-            Vec::new()
-        } else {
-            vec![inline_raw_partition]
-        };
         // A multi-statement parent's rows are only a status message ("Multiple
         // statements executed successfully."); the results are its children's,
         // fetched by the handles it lists. Nothing to assemble or reconcile.
         if result_set.is_multi_statement() {
+            // Batch status rows have their own metadata/count semantics and
+            // are never the large row-transfer path. Preserve their existing
+            // representation even if a library caller streams a batch parent.
+            if self.raw_row_buffers {
+                result_set.data = parse_partition_rows(&inline_raw_partition)?;
+            }
             self.phase = Phase::Done;
             let rows = result_set.data.clone();
+            self.buffered_row_count = rows.len();
             return Ok(Progress::Complete(CompletedStatement {
                 statement_handle: handle,
                 result_set,
                 rows,
-                raw_partitions,
+                raw_partitions: vec![inline_raw_partition],
                 fetched_partitions: 1,
                 total_partitions: 1,
             }));
         }
         validate_result_metadata(&result_set)?;
-        validate_partition_row_count(&result_set, 0, result_set.data.len())?;
-        validate_row_widths(&result_set, 0, &result_set.data)?;
+        let inline_rows = if self.raw_row_buffers {
+            validate_raw_rows(&result_set, 0, &inline_raw_partition)?
+        } else {
+            validate_row_widths(&result_set, 0, &result_set.data)?;
+            result_set.data.len()
+        };
+        validate_partition_row_count(&result_set, 0, inline_rows)?;
+        self.buffered_row_count = inline_rows;
+        let raw_partitions = vec![inline_raw_partition];
         let total = partition_total(&result_set);
         let rows = result_set.data.clone();
         if total <= 1 {
             self.phase = Phase::Done;
             // Apply the same aggregate integrity check as the multi-partition path:
             // for a single inline partition, `data` must hold exactly `numRows`.
-            validate_total_row_count(rows.len(), result_set.result_set_meta_data.num_rows)?;
+            validate_total_row_count(inline_rows, result_set.result_set_meta_data.num_rows)?;
             Ok(Progress::Complete(CompletedStatement {
                 statement_handle: handle,
                 result_set,
@@ -954,6 +1012,23 @@ fn validate_row_widths(
         }
     }
     Ok(())
+}
+
+/// Validate JSON strings, nulls, complete row structure and every row's width
+/// without retaining decoded cells. The scanner reuses one scratch buffer for
+/// escaped strings; the row count is independent of any materialized vectors.
+fn validate_raw_rows(
+    result_set: &ResultSet,
+    partition: u32,
+    raw: &[u8],
+) -> Result<usize, LifecycleError> {
+    franken_snowflake_core::jsonv2_scanner::ZeroCopyJsonv2Scanner::new().scan_rows_with(
+        raw,
+        partition,
+        result_set.result_set_meta_data.row_type.len(),
+        |error| LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string()),
+        |_, _, _| Ok(()),
+    )
 }
 
 fn validate_partition_row_count(
@@ -1089,6 +1164,151 @@ mod tests {
                 Ok(())
             }
             other => Err(format!("expected Complete, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn raw_buffers_keep_metadata_and_counts_without_materializing_cells() {
+        // Escaped field names and a nested data key must not confuse the
+        // metadata-only reader about which bytes belong to the inline rows.
+        let inline = br#"{
+            "stats":{"data":["metadata only"]},
+            "da\u0074a":[["quoted\"value",null],["\uD834\uDD1E","line\nfeed"]],
+            "resultSetMetaData":{"numRows":5,"format":"jsonv2",
+                "rowType":[{"name":"A","type":"TEXT","nullable":false},
+                    {"name":"B","type":"TEXT","nullable":true}],
+                "partitionInfo":[{"rowCount":2},{"rowCount":2},{"rowCount":1}]},
+            "code":"090001","statementHandle":"raw-window","createdOn":1234
+        }"#;
+        let expected = parse_result_set(inline).expect("the ordinary schema accepts the result");
+        let mut machine = StatementMachine::new(PollPlan::default()).with_raw_row_buffers(true);
+        assert!(matches!(
+            machine.on_submit(ResponseClass::Completed, inline),
+            Ok(Progress::FetchPartition { partition: 1, .. })
+        ));
+        let mut retained = machine.result_set().expect("retained metadata").clone();
+        assert!(
+            retained.data.is_empty(),
+            "no inline cell allocation is retained"
+        );
+        retained.data = expected.data.clone();
+        assert_eq!(retained, expected);
+        assert_eq!(machine.buffered_row_count(), 2);
+        let raw = machine.drain_raw_partitions();
+        assert_eq!(raw.len(), 1);
+        assert_eq!(
+            parse_partition_rows(&raw[0]).expect("wire rows"),
+            expected.data
+        );
+        assert!(machine.drain_rows().is_empty());
+        assert_eq!(machine.rows_assembled(), 2, "drained raw rows still count");
+        assert_eq!(machine.buffered_row_count(), 0);
+
+        let partition = br#"{"data":[["next","value"],[null,"last"]]}"#;
+        assert!(matches!(
+            machine.on_partition(ResponseClass::Completed, 1, partition),
+            Ok(Progress::FetchPartition { partition: 2, .. })
+        ));
+        assert_eq!(machine.buffered_row_count(), 2);
+        assert_eq!(machine.rows_assembled(), 4);
+        assert_eq!(machine.drain_raw_partitions().len(), 1);
+        assert!(
+            machine.drain_rows().is_empty(),
+            "later cells were not materialized"
+        );
+        assert_eq!(machine.rows_assembled(), 4);
+        let progress = machine
+            .on_partition(ResponseClass::Completed, 2, br#"[["final",null]]"#)
+            .expect("the final aggregate count agrees");
+        let Progress::Complete(done) = progress else {
+            panic!("the complete raw result must be terminal");
+        };
+        assert_eq!(machine.buffered_row_count(), 1);
+        assert!(done.rows.is_empty());
+        assert!(done.result_set.data.is_empty());
+        assert_eq!(done.raw_partitions, vec![br#"[["final",null]]"#.to_vec()]);
+        assert!(!done.is_partial());
+        assert_eq!(done.fetched_partitions, 3);
+    }
+
+    #[test]
+    fn raw_buffering_preserves_batch_parent_status_rows() {
+        // A batch parent's data is a status message, exempt from the child
+        // result's row-width/numRows contract in both buffering modes.
+        let body = br#"{"resultSetMetaData":{"numRows":0,"format":"jsonv2","rowType":[]},
+            "data":[["Multiple statements executed successfully."]],"code":"090001",
+            "statementHandle":"batch","statementHandles":["child-one","child-two"]}"#;
+        let decoded = StatementMachine::new(PollPlan::default())
+            .on_submit(ResponseClass::Completed, body)
+            .expect("batch status result");
+        let raw = StatementMachine::new(PollPlan::default())
+            .with_raw_row_buffers(true)
+            .on_submit(ResponseClass::Completed, body)
+            .expect("raw batch status result");
+        assert_eq!(raw, decoded);
+    }
+
+    #[test]
+    fn raw_buffering_refuses_invalid_inline_cells_and_envelopes() {
+        let valid = br#"{"resultSetMetaData":{"numRows":1,"format":"jsonv2",
+            "rowType":[{"name":"A","type":"TEXT","nullable":true}]},
+            "data":[["ok"]],"code":"090001","statementHandle":"raw-validate"}"#;
+        for bad_rows in [
+            "[[true]]",
+            "[[1]]",
+            "[[{}]]",
+            "[[\"\\uD800\"]]",
+            "[[\"\\q\"]]",
+            "[[\"private-cell\",null]]",
+            "[[]]",
+            "[[\"ok\"]] false",
+        ] {
+            let text = std::str::from_utf8(valid)
+                .expect("fixture UTF-8")
+                .replace("[[\"ok\"]]", bad_rows);
+            for raw in [false, true] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default()).with_raw_row_buffers(raw);
+                let error = machine
+                    .on_submit(ResponseClass::Completed, text.as_bytes())
+                    .expect_err("the entire inline array must validate");
+                assert!(!error.message.contains("private-cell"));
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
+            }
+        }
+        for broken in [
+            std::str::from_utf8(valid)
+                .expect("fixture UTF-8")
+                .replace("\"data\":[[\"ok\"]],", ""),
+            std::str::from_utf8(valid)
+                .expect("fixture UTF-8")
+                .replace("\"data\":[[\"ok\"]]", "\"data\":null"),
+            std::str::from_utf8(valid)
+                .expect("fixture UTF-8")
+                .replace("\"numRows\":1", "\"numRows\":2"),
+            std::str::from_utf8(valid)
+                .expect("fixture UTF-8")
+                .replace("\"code\":\"090001\"", "\"code\":false"),
+            std::str::from_utf8(valid)
+                .expect("fixture UTF-8")
+                .replace("\"data\":", "\"data\":[],\"data\":"),
+            format!(
+                "{} trailing",
+                std::str::from_utf8(valid).expect("fixture UTF-8")
+            ),
+        ] {
+            for raw in [false, true] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default()).with_raw_row_buffers(raw);
+                assert!(
+                    machine
+                        .on_submit(ResponseClass::Completed, broken.as_bytes())
+                        .is_err()
+                );
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
+            }
         }
     }
 

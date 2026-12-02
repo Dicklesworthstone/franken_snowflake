@@ -375,6 +375,16 @@ pub async fn run_statement_with_auth<T: StatementTransport, A: AuthProvider>(
 /// (reality-check bead E5). `Send`, like every hook, so a statement can be
 /// driven from a spawned task.
 pub trait RowSink: Send {
+    /// Opt into raw-only row buffering. The driver still validates complete
+    /// JSON, column widths and row counts before delivery, but does not create
+    /// per-cell Strings that this sink would immediately discard. In this mode
+    /// `result_set.data` may be empty: the rows are in the delivered partitions.
+    /// Returning `None` from [`Self::accept_raw_partitions`] remains supported
+    /// and materializes only that delivery window for [`Self::accept`].
+    fn prefers_raw_partitions(&self) -> bool {
+        false
+    }
+
     /// Take the next rows: the inline rows, then each fetched partition. An
     /// error stops the fetch and cancels the statement server-side.
     ///
@@ -399,6 +409,38 @@ pub trait RowSink: Send {
     ) -> Option<Result<(), SnowflakeError>> {
         None
     }
+}
+
+/// Deliver validated rows, decoding only when a raw-only sink declines its
+/// fast path for this particular window. Legacy sinks keep their existing
+/// decoded buffers and the optional raw callback without any contract change.
+fn deliver_rows(
+    sink: &mut dyn RowSink,
+    result_set: &ResultSet,
+    raw_partitions: Vec<Vec<u8>>,
+    mut rows: Vec<Vec<Option<String>>>,
+    row_count: usize,
+    raw_row_buffers: bool,
+) -> Result<(), SnowflakeError> {
+    if !raw_partitions.is_empty()
+        && let Some(delivered) = sink.accept_raw_partitions(result_set, &raw_partitions, row_count)
+    {
+        return delivered;
+    }
+    if raw_row_buffers && rows.is_empty() && row_count > 0 {
+        for partition in &raw_partitions {
+            let mut decoded = crate::lifecycle::parse_partition_rows(partition)
+                .map_err(|error| error.into_snowflake_error())?;
+            rows.append(&mut decoded);
+        }
+        if rows.len() != row_count {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::Internal,
+                "raw streaming fallback did not retain every validated row",
+            ));
+        }
+    }
+    sink.accept(result_set, rows)
 }
 
 /// What happened during a statement run, for progress reporting
@@ -747,12 +789,12 @@ fn notify_inline_partition(
         Progress::FetchPartition { .. } => machine.result_set(),
         Progress::PollAgain(_) | Progress::TimedOut(_) | Progress::Failed(_) => None,
     };
-    if let Some(result_set) = result_set {
+    if result_set.is_some() {
         notify(
             observer,
             DriverEvent::PartitionFetched {
                 index: 0,
-                rows: u64::try_from(result_set.data.len()).unwrap_or(u64::MAX),
+                rows: u64::try_from(machine.buffered_row_count()).unwrap_or(u64::MAX),
                 bytes: u64::try_from(body_bytes).unwrap_or(u64::MAX),
             },
         );
@@ -1265,14 +1307,17 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     };
     let mut bounds = ExecutionBounds::new(started, &execution_plan);
     let cost_quota = poll_plan.cost_quota;
-    let mut machine = StatementMachine::new(poll_plan);
+    let raw_row_buffers = sink
+        .as_ref()
+        .is_some_and(|sink| sink.prefers_raw_partitions());
+    let mut machine = StatementMachine::new(poll_plan).with_raw_row_buffers(raw_row_buffers);
     // A statement resumed by its handle has already run: poll it at once.
     let mut poll_now = false;
     let mut submit_interruption = None;
     let mut progress = match start {
         Start::Handle(handle) => {
             machine = match StatementMachine::from_handle(poll_plan, handle.clone()) {
-                Ok(machine) => machine,
+                Ok(machine) => machine.with_raw_row_buffers(raw_row_buffers),
                 Err(error) => return SnowflakeOutcome::err(error.into_snowflake_error()),
             };
             poll_now = true;
@@ -1368,18 +1413,14 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 if let Some(sink) = sink.as_mut() {
                     let raw_partitions = std::mem::take(&mut completed.raw_partitions);
                     let rows = std::mem::take(&mut completed.rows);
-                    let delivered = if !raw_partitions.is_empty() {
-                        sink.accept_raw_partitions(
-                            &completed.result_set,
-                            &raw_partitions,
-                            rows.len(),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Err(error) =
-                        delivered.unwrap_or_else(|| sink.accept(&completed.result_set, rows))
-                    {
+                    if let Err(error) = deliver_rows(
+                        &mut **sink,
+                        &completed.result_set,
+                        raw_partitions,
+                        rows,
+                        machine.buffered_row_count(),
+                        raw_row_buffers,
+                    ) {
                         return SnowflakeOutcome::err(error);
                     }
                 }
@@ -1535,19 +1576,20 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 // Streaming: hand over what is assembled (the inline rows, then
                 // the previous window) before fetching more.
                 if let Some(sink) = sink.as_mut() {
+                    let row_count = machine.buffered_row_count();
                     let raw_partitions = machine.drain_raw_partitions();
                     let rows = machine.drain_rows();
-                    if !rows.is_empty()
+                    if row_count > 0
                         && let Some(result_set) = machine.result_set()
                     {
-                        let delivered = if !raw_partitions.is_empty() {
-                            sink.accept_raw_partitions(result_set, &raw_partitions, rows.len())
-                        } else {
-                            None
-                        };
-                        if let Err(error) =
-                            delivered.unwrap_or_else(|| sink.accept(result_set, rows))
-                        {
+                        if let Err(error) = deliver_rows(
+                            &mut **sink,
+                            result_set,
+                            raw_partitions,
+                            rows,
+                            row_count,
+                            raw_row_buffers,
+                        ) {
                             return abandon_with_error(cx, client, &auth, &handle, error).await;
                         }
                     }
@@ -1573,18 +1615,14 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             if let Some(sink) = sink.as_mut() {
                                 let raw_partitions = std::mem::take(&mut done.raw_partitions);
                                 let rows = std::mem::take(&mut done.rows);
-                                let delivered = if !raw_partitions.is_empty() {
-                                    sink.accept_raw_partitions(
-                                        &done.result_set,
-                                        &raw_partitions,
-                                        rows.len(),
-                                    )
-                                } else {
-                                    None
-                                };
-                                if let Err(error) =
-                                    delivered.unwrap_or_else(|| sink.accept(&done.result_set, rows))
-                                {
+                                if let Err(error) = deliver_rows(
+                                    &mut **sink,
+                                    &done.result_set,
+                                    raw_partitions,
+                                    rows,
+                                    machine.buffered_row_count(),
+                                    raw_row_buffers,
+                                ) {
                                     return SnowflakeOutcome::err(error);
                                 }
                             }
@@ -3926,6 +3964,243 @@ mod tests {
         });
     }
 
+    /// A raw consumer that uses serde as an independent row oracle, and can
+    /// decline a window to exercise the lazy decoded fallback.
+    #[derive(Default)]
+    struct RawCollectingSink {
+        rows: Vec<Vec<Option<String>>>,
+        raw_counts: Vec<usize>,
+        decoded_counts: Vec<usize>,
+        decline_raw: bool,
+        refuse: bool,
+    }
+
+    impl RowSink for RawCollectingSink {
+        fn prefers_raw_partitions(&self) -> bool {
+            true
+        }
+
+        fn accept(
+            &mut self,
+            result_set: &ResultSet,
+            mut rows: Vec<Vec<Option<String>>>,
+        ) -> Result<(), SnowflakeError> {
+            assert!(result_set.data.is_empty(), "inline cells must stay raw");
+            self.decoded_counts.push(rows.len());
+            self.rows.append(&mut rows);
+            Ok(())
+        }
+
+        fn accept_raw_partitions(
+            &mut self,
+            result_set: &ResultSet,
+            raw_partitions: &[Vec<u8>],
+            row_count: usize,
+        ) -> Option<Result<(), SnowflakeError>> {
+            assert!(result_set.data.is_empty(), "inline cells must stay raw");
+            self.raw_counts.push(row_count);
+            if self.decline_raw {
+                return None;
+            }
+            if self.refuse {
+                return Some(Err(SnowflakeError::new(
+                    SnowflakeErrorCode::UsageError,
+                    "the raw sink refused the rows",
+                )));
+            }
+            let before = self.rows.len();
+            for raw in raw_partitions {
+                let mut rows: Vec<Vec<Option<String>>> =
+                    serde_json::from_slice(raw).expect("a validated raw row array");
+                self.rows.append(&mut rows);
+            }
+            assert_eq!(self.rows.len() - before, row_count);
+            Some(Ok(()))
+        }
+    }
+
+    #[test]
+    fn raw_streaming_preserves_rows_and_lazily_decodes_only_declined_windows() {
+        for concurrency in [1, 3] {
+            for decline_raw in [false, true] {
+                asupersync::test_utils::run_test(move || async move {
+                    let mut inline: serde_json::Value =
+                        serde_json::from_slice(RESP_200_MULTI).expect("fixture");
+                    inline["data"] = serde_json::json!([["18262", "雪"], ["18263", null]]);
+                    let transport = FakeTransport::new(Scripted::Ok(
+                        StatusClass::Completed,
+                        serde_json::to_vec(&inline).expect("inline result"),
+                    ));
+                    transport.script_partition(
+                        1,
+                        Scripted::Ok(
+                            StatusClass::Completed,
+                            br#"{"data":[["18264","a\"b"],["18265","line\nfeed"]]}"#.to_vec(),
+                        ),
+                    );
+                    transport.script_partition(
+                        2,
+                        Scripted::Ok(
+                            StatusClass::Completed,
+                            br#"[["18266","\uD834\uDD1E"]]"#.to_vec(),
+                        ),
+                    );
+                    let mut sink = RawCollectingSink {
+                        decline_raw,
+                        ..RawCollectingSink::default()
+                    };
+                    let mut observer = CollectingObserver::default();
+                    let (outcome, stats) = run_statement_hooked(
+                        &Cx::for_testing(),
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5).with_partition_concurrency(concurrency),
+                        StatementHooks {
+                            sink: Some(&mut sink),
+                            observer: Some(&mut observer),
+                        },
+                    )
+                    .await;
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("raw streaming failed: {outcome:?}");
+                    };
+                    let expected = serde_json::json!([
+                        ["18262", "雪"],
+                        ["18263", null],
+                        ["18264", "a\"b"],
+                        ["18265", "line\nfeed"],
+                        ["18266", "𝄞"],
+                    ]);
+                    assert_eq!(serde_json::to_value(&sink.rows).expect("rows"), expected);
+                    assert_eq!(sink.raw_counts.iter().sum::<usize>(), 5);
+                    assert_eq!(
+                        sink.decoded_counts.iter().sum::<usize>(),
+                        if decline_raw { 5 } else { 0 }
+                    );
+                    assert!(done.rows.is_empty());
+                    assert!(done.result_set.data.is_empty());
+                    assert!(done.raw_partitions.is_empty());
+                    assert!(!done.is_partial());
+                    assert_eq!(done.fetched_partitions, 3);
+                    assert_eq!(stats.partitions_fetched, 2);
+                    assert!(observer.0.iter().any(|event| matches!(
+                        event,
+                        DriverEvent::PartitionFetched {
+                            index: 0,
+                            rows: 2,
+                            ..
+                        }
+                    )));
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn raw_streaming_row_caps_use_received_counts_and_refusals_stop_fetching() {
+        for refuse in [false, true] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport = streaming_transport();
+                let mut sink = RawCollectingSink {
+                    refuse,
+                    ..RawCollectingSink::default()
+                };
+                let (outcome, stats) = run_statement_streaming(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut fake_auth(),
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(5).with_row_cap(Some(2)),
+                    &mut sink,
+                )
+                .await;
+                assert_eq!(stats.partitions_fetched, 0);
+                assert!(transport.events().is_empty());
+                assert_eq!(sink.raw_counts, [2]);
+                if refuse {
+                    assert!(matches!(outcome, SnowflakeOutcome::Err(_)));
+                    assert!(sink.rows.is_empty());
+                    assert_eq!(transport.orphan_cancels.borrow().len(), 1);
+                } else {
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("raw row cap did not complete: {outcome:?}");
+                    };
+                    assert!(done.is_partial());
+                    assert_eq!(done.fetched_partitions, 1);
+                    assert_eq!(done.total_partitions, 3);
+                    assert_eq!(sink.rows.len(), 2);
+                    assert!(done.rows.is_empty());
+                    assert!(done.result_set.data.is_empty());
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn raw_streaming_delivers_empty_results_and_zero_column_rows() {
+        for rows in [serde_json::json!([]), serde_json::json!([[], []])] {
+            for partitioned in [false, true] {
+                let row_count = rows.as_array().expect("rows").len();
+                let rows = rows.clone();
+                asupersync::test_utils::run_test(move || async move {
+                    let mut body = serde_json::json!({
+                        "resultSetMetaData": {
+                            "numRows": row_count,
+                            "format": "jsonv2",
+                            "rowType": [],
+                            "partitionInfo": [{ "rowCount": row_count }],
+                        },
+                        "data": rows,
+                        "code": "090001",
+                        "statementHandle": "empty-columns",
+                    });
+                    if partitioned {
+                        body["resultSetMetaData"]["partitionInfo"] =
+                            serde_json::json!([{ "rowCount": row_count }, { "rowCount": 0 }]);
+                    }
+                    let transport = FakeTransport::new(Scripted::Ok(
+                        StatusClass::Completed,
+                        serde_json::to_vec(&body).expect("inline result"),
+                    ));
+                    if partitioned {
+                        transport.script_partition(
+                            1,
+                            Scripted::Ok(StatusClass::Completed, b"[]".to_vec()),
+                        );
+                    }
+                    let mut sink = RawCollectingSink::default();
+                    let (outcome, _) = run_statement_streaming(
+                        &Cx::for_testing(),
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5),
+                        &mut sink,
+                    )
+                    .await;
+                    let SnowflakeOutcome::Ok(done) = outcome else {
+                        panic!("empty/raw result failed: {outcome:?}");
+                    };
+                    assert!(!done.is_partial());
+                    assert_eq!(sink.rows.len(), row_count);
+                    assert_eq!(sink.raw_counts.iter().sum::<usize>(), row_count);
+                    assert!(
+                        !sink.raw_counts.is_empty(),
+                        "an empty sink still needs metadata"
+                    );
+                    assert!(sink.decoded_counts.is_empty());
+                    assert!(done.result_set.data.is_empty());
+                });
+            }
+        }
+    }
+
     /// Collects progress events.
     #[derive(Default)]
     struct CollectingObserver(Vec<DriverEvent>);
@@ -4413,6 +4688,10 @@ mod tests {
     }
 
     impl RowSink for IntegritySink {
+        fn prefers_raw_partitions(&self) -> bool {
+            self.raw
+        }
+
         fn accept(
             &mut self,
             _result_set: &ResultSet,
