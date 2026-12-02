@@ -559,6 +559,555 @@ impl Run {
 // Scenarios
 // ---------------------------------------------------------------------------
 
+/// Existing-handle observations must not invent an original submission or
+/// session. Both successful and failed observations retain the requested handle.
+fn assert_passive_handle_contract(run: &Run, verb: &str, handle: &str) {
+    let envelope = &run.envelope;
+    assert_eq!(
+        envelope["command_id"],
+        format!("query.{verb}"),
+        "{}",
+        run.context()
+    );
+    assert_eq!(
+        envelope["output_contract_id"],
+        format!("fsnow.query.{verb}.v1"),
+        "{}",
+        run.context()
+    );
+    assert_eq!(envelope["statement_handle"], handle, "{}", run.context());
+    assert_eq!(envelope["data"]["statement_handle"], handle);
+    assert_eq!(envelope["data"]["passive"], true);
+    assert_eq!(envelope["data"]["statements_submitted"], 0);
+    assert_eq!(envelope["data"]["remote_cancel_attempted"], false);
+    assert_eq!(envelope["budget_consumed"]["statements_submitted"], 0);
+    for field in [
+        "sql_api_request_id",
+        "sql_preview_redacted",
+        "original_session",
+    ] {
+        assert!(
+            envelope["data"]
+                .get(field)
+                .is_some_and(serde_json::Value::is_null),
+            "{field} must remain unknown: {}",
+            run.context()
+        );
+    }
+}
+
+fn assert_passive_wire(seen: &[Seen]) {
+    for request in seen {
+        assert_eq!(request.method, "GET", "{seen:?}");
+        assert!(request.body.is_empty(), "{seen:?}");
+        assert!(request.query("requestId").is_none(), "{seen:?}");
+        assert!(!request.path().ends_with("/cancel"), "{seen:?}");
+    }
+}
+
+fn assert_observation_receipt(
+    harness: &Harness,
+    port: u16,
+    run: &Run,
+    handle: &str,
+    state: &str,
+    status: &str,
+) -> serde_json::Value {
+    let hash = run.envelope["receipt_hash"]
+        .as_str()
+        .expect("observation receipt");
+    let shown = harness.run(port, &["receipt", "show", hash, "--json"]);
+    assert_eq!(shown.exit, 0, "{}", shown.context());
+    assert_eq!(shown.envelope["data"]["receipt_state"], state);
+    let body = &shown.envelope["data"]["receipt"];
+    assert_eq!(body["receipt_state"], state);
+    assert_eq!(body["statement_status"], status);
+    assert_eq!(body["statement_handle"], handle);
+    assert_eq!(body["identity_basis"], "existing_statement.v1");
+    assert_eq!(body["passive"], true);
+    assert_eq!(body["statements_submitted"], 0);
+    assert_eq!(body["original_execution_time_known"], false);
+    for field in [
+        "normalized_sql_hash",
+        "sql_preview_redacted",
+        "request_fingerprint",
+        "sql_api_request_id",
+        "accepted_by_snowflake",
+    ] {
+        assert!(
+            body.get(field).is_some_and(serde_json::Value::is_null),
+            "{field} must remain unknown: {body}"
+        );
+    }
+    for field in [
+        "warehouse",
+        "database",
+        "schema",
+        "role",
+        "query_tag",
+        "statement_timeout_seconds",
+    ] {
+        assert!(
+            body["session"]
+                .get(field)
+                .is_some_and(serde_json::Value::is_null),
+            "session.{field} must remain unknown: {body}"
+        );
+    }
+    body.clone()
+}
+
+fn completed_handle_batch(parent: &str, children: &[&str]) -> MockHttpResponse {
+    json(
+        200,
+        &serde_json::json!({
+            "resultSetMetaData": {
+                "numRows": 1,
+                "format": "jsonv2",
+                "rowType": [{
+                    "name": "multiple statement execution",
+                    "type": "text",
+                    "nullable": false,
+                }]
+            },
+            "data": [["Multiple statements executed successfully."]],
+            "code": "090001",
+            "sqlState": "00000",
+            "message": "Statement executed successfully.",
+            "statementHandle": parent,
+            "statementStatusUrl": format!("{SUBMIT_PATH}/{parent}"),
+            "statementHandles": children,
+        }),
+    )
+}
+
+#[test]
+fn query_status_observes_running_or_completed_metadata_with_one_get() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f210";
+    for pending in [true, false] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_poll_of(HANDLE) {
+                if pending {
+                    running(HANDLE)
+                } else {
+                    completed_multi(HANDLE)
+                }
+            } else {
+                not_found()
+            }
+        });
+        let h = Harness::new("handle-status", &cert);
+        let run = h.run(
+            server.port,
+            &[
+                "query",
+                "status",
+                HANDLE,
+                "--profile",
+                "sock",
+                "--wait-timeout",
+                "5",
+                "--require-live",
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit, if pending { 6 } else { 0 }, "{}", run.context());
+        assert_eq!(run.envelope["ok"], true, "{}", run.context());
+        assert_eq!(
+            run.envelope["outcome_kind"],
+            if pending {
+                "partial_success"
+            } else {
+                "success"
+            }
+        );
+        assert_eq!(run.envelope["data_source"], "live");
+        assert_eq!(
+            run.envelope["data"]["status"],
+            if pending { "running" } else { "completed" }
+        );
+        assert_eq!(run.envelope["data"]["rows_included"], false);
+        assert!(run.envelope["data"].get("rows").is_none());
+        assert!(
+            run.stderr.is_empty(),
+            "pending is ordinary data: {}",
+            run.context()
+        );
+        assert_passive_handle_contract(&run, "status", HANDLE);
+        if !pending {
+            assert_eq!(run.envelope["data"]["result_metadata"]["numRows"], 5);
+            assert_eq!(
+                run.envelope["data"]["result_metadata"]["partitionInfo"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(3)
+            );
+        }
+        let receipt = assert_observation_receipt(
+            &h,
+            server.port,
+            &run,
+            HANDLE,
+            if pending {
+                "running"
+            } else {
+                "observed_completed"
+            },
+            if pending { "running" } else { "completed" },
+        );
+        assert!(
+            receipt["row_count"].is_null(),
+            "status does not retrieve rows"
+        );
+        // Observation time says nothing about the original RESULT_SCAN
+        // retention window, even after a completed status response.
+        let hash = run.envelope["receipt_hash"].as_str().expect("receipt");
+        let refetch = h.run(server.port, &["receipt", "refetch", hash, "--json"]);
+        assert_eq!(refetch.exit, 7, "{}", refetch.context());
+        assert_eq!(refetch.envelope["error"]["code"], "FSNOW-7002");
+        let seen = server.seen();
+        assert_eq!(
+            seen.len(),
+            1,
+            "status/refetch must never fetch rows: {seen:?}"
+        );
+        assert!(seen[0].is_poll_of(HANDLE));
+        assert_passive_wire(&seen);
+    }
+}
+
+#[test]
+fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f211";
+    const LAST: &[u8] = br#"{"data":[["5","epsilon"]]}"#;
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, before| {
+        if request.is_poll_of(HANDLE) {
+            return if before.iter().any(|seen| seen.is_poll_of(HANDLE)) {
+                completed_multi(HANDLE)
+            } else {
+                running(HANDLE)
+            };
+        }
+        if request.method == "GET" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}") {
+            return match request.query("partition") {
+                Some("1") => scenarios::gzip_partition(),
+                Some("2") => MockHttpResponse::json(200, LAST.to_vec()),
+                _ => not_found(),
+            };
+        }
+        not_found()
+    });
+    let h = Harness::new("handle-fetch", &cert);
+    let args = [
+        "query",
+        "fetch",
+        HANDLE,
+        "--profile",
+        "sock",
+        "--wait-timeout",
+        "5",
+        "--require-live",
+        "--progress",
+        "--json",
+    ];
+    let run = h.finish(
+        &args,
+        h.command(server.port, &args)
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "0.000001")
+            .env("FRANKEN_SNOWFLAKE_SOCK_DATABASE", "LOCAL_DATABASE")
+            .env("FRANKEN_SNOWFLAKE_SOCK_SCHEMA", "LOCAL_SCHEMA")
+            .env("FRANKEN_SNOWFLAKE_SOCK_ROLE", "LOCAL_ROLE")
+            .env("FRANKEN_SNOWFLAKE_SOCK_PARTITION_CONCURRENCY", "1")
+            .output()
+            .expect("fetch"),
+    );
+    assert_eq!(run.exit, 0, "{}", run.context());
+    assert_passive_handle_contract(&run, "fetch", HANDLE);
+    assert_eq!(run.envelope["data_source"], "live");
+    assert_eq!(run.envelope["data"]["status"], "completed");
+    assert_eq!(run.envelope["data"]["row_encoding"], "typed.v1");
+    assert_eq!(
+        run.envelope["data"]["rows"],
+        serde_json::json!([
+            ["2020-01-01", "ENTITY123"],
+            ["2020-01-02", "ENTITY124"],
+            ["1970-01-04", "gamma"],
+            ["1970-01-05", "delta"],
+            ["1970-01-06", "epsilon"],
+        ])
+    );
+    assert_eq!(run.envelope["data"]["partitions_fetched"], 3);
+    assert_eq!(
+        run.envelope["budget_consumed"]["result_bytes"],
+        completed_multi(HANDLE).body.len() + scenarios::PARTITION_1_PLAIN.len() + LAST.len()
+    );
+    assert!(
+        run.envelope["budget_consumed"]
+            .get("estimated_microcredits")
+            .is_none()
+    );
+    assert_observation_receipt(
+        &h,
+        server.port,
+        &run,
+        HANDLE,
+        "observed_completed",
+        "completed",
+    );
+    let hash = run.envelope["receipt_hash"].as_str().expect("receipt");
+    let refetch = h.run(server.port, &["receipt", "refetch", hash, "--json"]);
+    assert_eq!(
+        refetch.envelope["error"]["code"],
+        "FSNOW-7002",
+        "{}",
+        refetch.context()
+    );
+    let seen = server.seen();
+    assert_eq!(
+        seen.len(),
+        4,
+        "two status GETs and two partitions: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter().filter(|seen| seen.is_poll_of(HANDLE)).count(),
+        2
+    );
+    assert_eq!(
+        seen.iter()
+            .filter_map(|seen| seen.query("partition"))
+            .collect::<Vec<_>>(),
+        vec!["1", "2"]
+    );
+    assert_passive_wire(&seen);
+
+    // The same passive path honors the row limit and explicit wire encoding.
+    let raw = h.run(
+        server.port,
+        &[
+            "query",
+            "fetch",
+            HANDLE,
+            "--profile",
+            "sock",
+            "--limit",
+            "1",
+            "--raw-cells",
+            "--json",
+        ],
+    );
+    assert_eq!(raw.exit, 1, "{}", raw.context());
+    assert_passive_handle_contract(&raw, "fetch", HANDLE);
+    assert_eq!(raw.envelope["data"]["row_encoding"], "jsonv2.wire");
+    let original: serde_json::Value =
+        serde_json::from_slice(&completed_multi(HANDLE).body).expect("fixture");
+    assert_eq!(
+        raw.envelope["data"]["rows"],
+        serde_json::json!([original["data"][0].clone()])
+    );
+    assert_eq!(server.seen().len(), 5, "inline rows satisfy the limit");
+    assert_passive_wire(&server.seen());
+}
+
+#[test]
+fn query_fetch_batch_keeps_child_order_limits_and_shared_budgets() {
+    const PARENT: &str = "01b2c3d4-0000-0000-0000-00000000f212";
+    const FIRST: &str = "01b2c3d4-0000-0000-0000-00000000f213";
+    const SECOND: &str = "01b2c3d4-0000-0000-0000-00000000f214";
+    let first = || {
+        result_set(
+            FIRST,
+            &[("N", "FIXED", Some(9), Some(0))],
+            &[vec![Some("1")], vec![Some("2")]],
+        )
+    };
+    let second = || {
+        result_set(
+            SECOND,
+            &[("WORD", "TEXT", None, None)],
+            &[vec![Some("two")], vec![Some("deux")]],
+        )
+    };
+    let prefix = completed_handle_batch(PARENT, &[FIRST, SECOND]).body.len() + first().body.len();
+    let total = prefix + second().body.len();
+    for (label, cap, polls, exit) in [
+        ("complete", total, 3, 1),
+        ("bytes", total - 1, 3, 2),
+        ("polls", total, 2, 5),
+    ] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_poll_of(PARENT) {
+                completed_handle_batch(PARENT, &[FIRST, SECOND])
+            } else if request.is_poll_of(FIRST) {
+                first()
+            } else if request.is_poll_of(SECOND) {
+                second()
+            } else {
+                not_found()
+            }
+        });
+        let h = Harness::new(&format!("handle-batch-{label}"), &cert);
+        let args = [
+            "query",
+            "fetch",
+            PARENT,
+            "--profile",
+            "sock",
+            "--limit",
+            "1",
+            "--wait-timeout",
+            "5",
+            "--json",
+        ];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", cap.to_string())
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_POLLS", polls.to_string())
+                .output()
+                .expect("batch fetch"),
+        );
+        assert_eq!(run.exit, exit, "{}", run.context());
+        assert_passive_handle_contract(&run, "fetch", PARENT);
+        assert_eq!(run.envelope["budget_consumed"]["result_byte_cap"], cap);
+        if label == "complete" {
+            assert_eq!(run.envelope["outcome_kind"], "partial_success");
+            let data = &run.envelope["data"];
+            assert_eq!(data["statement_count"], 2);
+            assert_eq!(data["statements"][0]["statement_handle"], FIRST);
+            assert_eq!(data["statements"][1]["statement_handle"], SECOND);
+            assert_eq!(data["statements"][0]["rows"], serde_json::json!([[1]]));
+            assert_eq!(data["statements"][1]["rows"], serde_json::json!([["two"]]));
+            for statement in data["statements"].as_array().expect("children") {
+                assert_eq!(statement["row_count"], 2);
+                assert_eq!(statement["returned_rows"], 1);
+                assert_eq!(statement["truncated"], true);
+                assert!(
+                    statement
+                        .get("sql_preview_redacted")
+                        .is_some_and(serde_json::Value::is_null)
+                );
+            }
+            assert_eq!(run.envelope["budget_consumed"]["result_bytes"], total);
+            assert_observation_receipt(
+                &h,
+                server.port,
+                &run,
+                PARENT,
+                "observed_completed",
+                "completed",
+            );
+        } else {
+            assert_eq!(run.envelope["ok"], false);
+            assert_eq!(run.envelope["data"]["status"], "unknown");
+            assert_eq!(
+                run.envelope["error"]["code"],
+                if label == "bytes" {
+                    "FSNOW-3005"
+                } else {
+                    "FSNOW-5004"
+                }
+            );
+            assert_eq!(run.envelope["budget_consumed"]["result_bytes"], prefix);
+            assert_observation_receipt(
+                &h,
+                server.port,
+                &run,
+                PARENT,
+                "observation_failed",
+                "unknown",
+            );
+        }
+        let seen = server.seen();
+        assert_eq!(seen.len(), if label == "polls" { 2 } else { 3 }, "{seen:?}");
+        assert!(seen[0].is_poll_of(PARENT));
+        assert!(seen[1].is_poll_of(FIRST));
+        if label != "polls" {
+            assert!(seen[2].is_poll_of(SECOND));
+        }
+        assert_passive_wire(&seen);
+    }
+}
+
+#[test]
+fn handle_wait_timeout_bounds_initial_get_and_partition_download_without_cancel() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f215";
+    for (verb, partition) in [("status", false), ("fetch", false), ("fetch", true)] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_poll_of(HANDLE) {
+                return if partition {
+                    completed_multi(HANDLE)
+                } else {
+                    unanswered()
+                };
+            }
+            if request.method == "GET"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}")
+                && request.query("partition") == Some("1")
+            {
+                return unanswered();
+            }
+            not_found()
+        });
+        let h = Harness::new("handle-timeout", &cert);
+        let args = [
+            "query",
+            verb,
+            HANDLE,
+            "--profile",
+            "sock",
+            "--wait-timeout",
+            "1",
+            "--json",
+        ];
+        let start = Instant::now();
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_PARTITION_CONCURRENCY", "1")
+                .output()
+                .expect("bounded observation"),
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "the one-second observation bound must win over the HTTP read timeout"
+        );
+        assert_eq!(run.exit, 5, "{}", run.context());
+        assert_eq!(run.envelope["ok"], false);
+        assert_eq!(run.envelope["outcome_kind"], "timeout");
+        assert_eq!(run.envelope["error"]["code"], "FSNOW-5004");
+        assert_eq!(run.envelope["data"]["status"], "unknown");
+        assert_passive_handle_contract(&run, verb, HANDLE);
+        assert!(
+            run.envelope["safe_next_commands"]
+                .as_array()
+                .expect("next commands")
+                .iter()
+                .any(|command| {
+                    command
+                        .as_str()
+                        .is_some_and(|command| command.contains(&format!("query fetch {HANDLE}")))
+                })
+        );
+        assert_observation_receipt(
+            &h,
+            server.port,
+            &run,
+            HANDLE,
+            "observation_failed",
+            "unknown",
+        );
+        let seen = server.seen();
+        assert_eq!(seen.len(), if partition { 2 } else { 1 }, "{seen:?}");
+        assert!(seen[0].is_poll_of(HANDLE));
+        assert_passive_wire(&seen);
+    }
+}
+
 /// 202 -> poll -> 200 with two extra partitions (one gzip), all over TLS:
 /// the request contract on the wire, the assembled rows, the receipt.
 #[test]
@@ -1090,9 +1639,10 @@ fn sigint_cancels_the_statement_in_flight() {
     );
     // An interrupted command exits 130, as the shell expects.
     assert_eq!(run.exit, 130, "{}", run.context());
-    // The person at the terminal is told the cancel is under way.
+    // The person at the terminal is told the request and cleanup are stopping.
     assert!(
-        run.stderr.contains("SIGINT: cancelling the statement")
+        run.stderr
+            .contains("SIGINT: stopping the request and awaiting required cleanup")
             && run.stderr.contains("send it again to exit at once"),
         "{}",
         run.context()

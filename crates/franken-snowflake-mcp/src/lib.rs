@@ -20,8 +20,9 @@ pub struct CliContractOutput {
 
 /// Asks whether the MCP request behind a running CLI invocation was
 /// cancelled (a `notifications/cancelled` for it, or the client went away).
-/// The CLI polls it while a statement runs and cancels the statement when it
-/// turns true (reality-check bead E2).
+/// The CLI stops local work when it turns true. A statement submitted by that
+/// invocation also receives remote cleanup; passive `query status` / `query fetch`
+/// observers leave the existing statement running (reality-check bead E2).
 pub type CancelProbe = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Minimal contract this adapter needs from the CLI crate.
@@ -268,6 +269,8 @@ mod fastmcp_surface {
         DatasetDescribeOperator,
         QueryPlan,
         QueryRun,
+        QueryFetch,
+        QueryStatus,
         QueryCancel,
         ReceiptShow,
         ReceiptRefetch,
@@ -299,6 +302,8 @@ mod fastmcp_surface {
         ReadVerb::DatasetDescribeOperator,
         ReadVerb::QueryPlan,
         ReadVerb::QueryRun,
+        ReadVerb::QueryFetch,
+        ReadVerb::QueryStatus,
         ReadVerb::QueryCancel,
         ReadVerb::ReceiptShow,
         ReadVerb::ReceiptRefetch,
@@ -321,6 +326,11 @@ mod fastmcp_surface {
         String,
         Bool,
         Enum(&'static [&'static str]),
+        Integer {
+            minimum: u64,
+            maximum: u64,
+            default: u64,
+        },
     }
 
     #[derive(Clone)]
@@ -650,6 +660,22 @@ mod fastmcp_surface {
                     params: query_params(true),
                     tags: &["query", "snowflake"],
                 },
+                Self::QueryFetch => ToolSpec {
+                    name: "query_fetch",
+                    description: "Fetch an existing SQL API statement by handle using GET only, without submitting SQL or cancelling the statement. Wait within a bounded observation window and return typed rows, preserving temporal and binary cells as wire strings because original output formats are unknown (raw_cells keeps every cell as wire). Completed batch children appear in data.statements. Local cancellation or timeout stops observation only.",
+                    open_world_hint: true,
+                    read_only: true,
+                    params: query_handle_params(true),
+                    tags: &["query", "snowflake", "fetch"],
+                },
+                Self::QueryStatus => ToolSpec {
+                    name: "query_status",
+                    description: "Inspect an existing SQL API statement by handle using GET only. Return its running state or completed metadata without fetching later result partitions, submitting SQL, or cancelling the statement. A still-running answer is an ordinary result (CLI exit 6); local cancellation or timeout stops observation only.",
+                    open_world_hint: true,
+                    read_only: true,
+                    params: query_handle_params(false),
+                    tags: &["query", "snowflake", "status"],
+                },
                 Self::QueryCancel => ToolSpec {
                     name: "query_cancel",
                     description: "POST to the SQL API cancel endpoint for a statement handle with the profile's credentials.",
@@ -960,6 +986,8 @@ mod fastmcp_surface {
                 ]),
                 Self::QueryPlan => query_args("plan", arguments),
                 Self::QueryRun => query_args("run", arguments),
+                Self::QueryFetch => query_handle_args("fetch", arguments),
+                Self::QueryStatus => query_handle_args("status", arguments),
                 Self::QueryCancel => {
                     let mut args = vec![
                         "query".to_string(),
@@ -1040,6 +1068,86 @@ mod fastmcp_surface {
                 }
             }
         }
+    }
+
+    /// Existing-handle operations never accept SQL or session overrides. Their
+    /// bounds control local observation and transfer, not remote execution.
+    fn query_handle_params(fetch: bool) -> Vec<ParamSpec> {
+        let mut params = vec![
+            ParamSpec::string(
+                "statement_handle",
+                "Existing Snowflake SQL API statement handle to observe.",
+                true,
+            ),
+            ParamSpec::string(
+                "profile",
+                "Profile id whose credentials read the statement (defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE).",
+                false,
+            ),
+            ParamSpec::bounded_integer(
+                "wait_timeout",
+                "Client observation timeout in seconds (1..86400, default 60); reaching it leaves the remote statement unchanged.",
+                1,
+                86_400,
+                60,
+            ),
+            ParamSpec::boolean(
+                "require_live",
+                "Set true to enforce a hard refusal if live transport is unavailable.",
+                false,
+            ),
+        ];
+        if fetch {
+            params.extend([
+                ParamSpec::bounded_integer(
+                    "limit",
+                    "Rows to emit per statement (1..100000, default 1000); stop subsequent partition fetches once the target is reached.",
+                    1,
+                    100_000,
+                    1_000,
+                ),
+                ParamSpec::boolean(
+                    "raw_cells",
+                    "Set true for the SQL API jsonv2 wire strings instead of typed.v1 cells.",
+                    false,
+                ),
+                ParamSpec::boolean(
+                    "progress",
+                    "Emit bounded fetch progress through the shared CLI progress channel.",
+                    false,
+                ),
+            ]);
+        }
+        params
+    }
+
+    fn query_handle_args(verb: &str, arguments: &Value) -> McpResult<Vec<String>> {
+        let mut args = vec![
+            "query".to_owned(),
+            verb.to_owned(),
+            required_string(arguments, "statement_handle")?,
+        ];
+        if let Some(profile) = optional_string(arguments, "profile")? {
+            args.extend(["--profile".to_owned(), profile]);
+        }
+        if let Some(timeout) = optional_bounded_integer(arguments, "wait_timeout", 1, 86_400)? {
+            args.extend(["--wait-timeout".to_owned(), timeout.to_string()]);
+        }
+        if optional_bool(arguments, "require_live")?.unwrap_or(false) {
+            args.push("--require-live".to_owned());
+        }
+        if verb == "fetch" {
+            if let Some(limit) = optional_bounded_integer(arguments, "limit", 1, 100_000)? {
+                args.extend(["--limit".to_owned(), limit.to_string()]);
+            }
+            for (key, flag) in [("raw_cells", "--raw-cells"), ("progress", "--progress")] {
+                if optional_bool(arguments, key)?.unwrap_or(false) {
+                    args.push(flag.to_owned());
+                }
+            }
+        }
+        args.push("--json".to_owned());
+        Ok(args)
     }
 
     /// Parameters shared by `query_plan` and `query_run`: raw `sql` or dataset
@@ -1452,6 +1560,25 @@ mod fastmcp_surface {
             }
         }
 
+        const fn bounded_integer(
+            name: &'static str,
+            description: &'static str,
+            minimum: u64,
+            maximum: u64,
+            default: u64,
+        ) -> Self {
+            Self {
+                name,
+                description,
+                required: false,
+                kind: ParamKind::Integer {
+                    minimum,
+                    maximum,
+                    default,
+                },
+            }
+        }
+
         const fn string_enum(
             name: &'static str,
             description: &'static str,
@@ -1526,7 +1653,7 @@ mod fastmcp_surface {
             let output = self.runner.run_cli_contract(args, cancel);
             CANCELLATIONS.finish(request_id);
             ctx.checkpoint()?;
-            cli_output_to_mcp_result(output)
+            cli_output_to_mcp_result(self.verb, output)
         }
     }
 
@@ -1673,6 +1800,17 @@ mod fastmcp_surface {
                 "description": param.description,
                 "enum": values
             }),
+            ParamKind::Integer {
+                minimum,
+                maximum,
+                default,
+            } => json!({
+                "type": "integer",
+                "description": param.description,
+                "minimum": minimum,
+                "maximum": maximum,
+                "default": default
+            }),
         }
     }
 
@@ -1713,6 +1851,27 @@ mod fastmcp_surface {
                 None,
             )),
             None => Ok(None),
+        }
+    }
+
+    fn optional_bounded_integer(
+        arguments: &Value,
+        key: &str,
+        minimum: u64,
+        maximum: u64,
+    ) -> McpResult<Option<u64>> {
+        match arguments.get(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .filter(|value| (minimum..=maximum).contains(value))
+                .map(Some)
+                .ok_or_else(|| {
+                    invalid_params(
+                        format!("`{key}` must be an integer from {minimum} to {maximum}"),
+                        None,
+                    )
+                }),
         }
     }
 
@@ -1769,8 +1928,15 @@ mod fastmcp_surface {
         McpError::with_data(McpErrorCode::InvalidParams, message, Value::Object(payload))
     }
 
-    fn cli_output_to_mcp_result(output: CliContractOutput) -> McpResult<Vec<Content>> {
-        if output.exit_code <= 1 && output.stderr.is_none() {
+    fn cli_output_to_mcp_result(
+        verb: ReadVerb,
+        output: CliContractOutput,
+    ) -> McpResult<Vec<Content>> {
+        // A passive observation that reports an existing query still running
+        // is useful state, not a failed tool call. Other non-success CLI exits
+        // continue to carry their exact envelope in the MCP error payload.
+        let running = output.exit_code == 6 && verb == ReadVerb::QueryStatus;
+        if (output.exit_code <= 1 || running) && output.stderr.is_none() {
             return Ok(vec![Content::text(output.stdout)]);
         }
 
@@ -1915,6 +2081,239 @@ mod fastmcp_surface {
                     "--json".to_string()
                 ]
             );
+            Ok(())
+        }
+
+        #[test]
+        fn existing_handle_tools_forward_only_passive_observation_options() -> Result<(), String> {
+            let handle = "01b2c3d4-0000-0000-0000-000000000001";
+            for (tool, verb) in [
+                (ReadVerb::QueryFetch, "fetch"),
+                (ReadVerb::QueryStatus, "status"),
+            ] {
+                let args = tool
+                    .cli_args(&json!({"statement_handle": handle}))
+                    .map_err(|error| format!("{error:?}"))?;
+                assert_eq!(args, vec!["query", verb, handle, "--json"]);
+            }
+            let fetch = ReadVerb::QueryFetch
+                .cli_args(&json!({
+                    "statement_handle": handle,
+                    "profile": "demo",
+                    "wait_timeout": 86400,
+                    "require_live": true,
+                    "limit": 100000,
+                    "raw_cells": true,
+                    "progress": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                fetch,
+                vec![
+                    "query",
+                    "fetch",
+                    handle,
+                    "--profile",
+                    "demo",
+                    "--wait-timeout",
+                    "86400",
+                    "--require-live",
+                    "--limit",
+                    "100000",
+                    "--raw-cells",
+                    "--progress",
+                    "--json",
+                ]
+            );
+            let status = ReadVerb::QueryStatus
+                .cli_args(&json!({
+                    "statement_handle": handle,
+                    "profile": "demo",
+                    "wait_timeout": 1,
+                    "require_live": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                status,
+                vec![
+                    "query",
+                    "status",
+                    handle,
+                    "--profile",
+                    "demo",
+                    "--wait-timeout",
+                    "1",
+                    "--require-live",
+                    "--json",
+                ]
+            );
+            let minimal_fetch = ReadVerb::QueryFetch
+                .cli_args(&json!({
+                    "statement_handle": handle,
+                    "limit": 1,
+                    "wait_timeout": 1,
+                    "require_live": false,
+                    "raw_cells": false,
+                    "progress": false,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                minimal_fetch,
+                vec![
+                    "query",
+                    "fetch",
+                    handle,
+                    "--wait-timeout",
+                    "1",
+                    "--limit",
+                    "1",
+                    "--json",
+                ]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn existing_handle_tools_refuse_invalid_bounds_and_execution_arguments() {
+            for tool in [ReadVerb::QueryFetch, ReadVerb::QueryStatus] {
+                for arguments in [
+                    json!({}),
+                    json!({"statement_handle": ""}),
+                    json!({"statement_handle": " \t\n"}),
+                    json!({"statement_handle": 42}),
+                    json!({"statement_handle": null}),
+                    json!({"statement_handle": "h", "profile": ""}),
+                    json!({"statement_handle": "h", "require_live": "true"}),
+                ] {
+                    let error = tool
+                        .cli_args(&arguments)
+                        .expect_err("invalid handle options");
+                    assert_eq!(
+                        error.code,
+                        McpErrorCode::InvalidParams,
+                        "{tool:?} {arguments}"
+                    );
+                }
+                for value in [
+                    json!(0),
+                    json!(-1),
+                    json!(86401),
+                    json!(1.5),
+                    json!("60"),
+                    json!(true),
+                    Value::Null,
+                ] {
+                    let arguments = json!({"statement_handle": "h", "wait_timeout": value});
+                    let error = tool
+                        .cli_args(&arguments)
+                        .expect_err("invalid observation bound");
+                    assert_eq!(
+                        error.code,
+                        McpErrorCode::InvalidParams,
+                        "{tool:?} {arguments}"
+                    );
+                }
+                for key in [
+                    "sql",
+                    "dataset_id",
+                    "role",
+                    "warehouse",
+                    "statement_timeout",
+                    "bindings_env",
+                    "query_tag",
+                    "allow_multiple_statements",
+                    "cancel",
+                ] {
+                    let mut arguments = json!({"statement_handle": "h"});
+                    arguments[key] = json!("not accepted");
+                    let error = tool
+                        .cli_args(&arguments)
+                        .expect_err("execution options are refused");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{tool:?} {key}");
+                }
+            }
+            for value in [
+                json!(0),
+                json!(-1),
+                json!(100001),
+                json!(1.5),
+                json!("1000"),
+                json!(true),
+                Value::Null,
+            ] {
+                let error = ReadVerb::QueryFetch
+                    .cli_args(&json!({
+                        "statement_handle": "h", "limit": value,
+                    }))
+                    .expect_err("invalid result limit");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
+            for key in ["limit", "raw_cells", "progress"] {
+                let mut arguments = json!({"statement_handle": "h"});
+                arguments[key] = json!(true);
+                let error = ReadVerb::QueryStatus
+                    .cli_args(&arguments)
+                    .expect_err("status does not consume results or emit progress");
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{key}");
+            }
+            for key in ["raw_cells", "progress"] {
+                let mut arguments = json!({"statement_handle": "h"});
+                arguments[key] = json!("true");
+                let error = ReadVerb::QueryFetch
+                    .cli_args(&arguments)
+                    .expect_err("fetch switches must be booleans");
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{key}");
+            }
+        }
+
+        #[test]
+        fn existing_handle_schemas_are_bounded_and_exposed_by_read_only_http() -> Result<(), String>
+        {
+            let tools = build_mcp_server(fake_runner).tools();
+            let read_only_names = read_only_tool_names();
+            for name in ["query_fetch", "query_status"] {
+                let tool = tools
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .ok_or_else(|| format!("{name} was not registered"))?;
+                let annotations = serde_json::to_value(
+                    tool.annotations
+                        .as_ref()
+                        .ok_or("missing safety annotations")?,
+                )
+                .map_err(|error| error.to_string())?;
+                assert_eq!(annotations["readOnlyHint"], true);
+                assert_eq!(annotations["idempotentHint"], true);
+                assert_eq!(annotations["destructiveHint"], false);
+                assert!(read_only_names.contains(&name));
+                assert_eq!(tool.input_schema["additionalProperties"], false);
+                assert_eq!(tool.input_schema["required"], json!(["statement_handle"]));
+                let properties = &tool.input_schema["properties"];
+                assert_eq!(properties["statement_handle"]["type"], "string");
+                assert_eq!(properties["profile"]["type"], "string");
+                assert_eq!(properties["require_live"]["type"], "boolean");
+                assert_eq!(properties["wait_timeout"]["type"], "integer");
+                assert_eq!(properties["wait_timeout"]["minimum"], 1);
+                assert_eq!(properties["wait_timeout"]["maximum"], 86400);
+                assert_eq!(properties["wait_timeout"]["default"], 60);
+                assert!(properties.get("sql").is_none());
+                assert!(properties.get("bindings_env").is_none());
+                if name == "query_fetch" {
+                    assert_eq!(properties["limit"]["type"], "integer");
+                    assert_eq!(properties["limit"]["minimum"], 1);
+                    assert_eq!(properties["limit"]["maximum"], 100000);
+                    assert_eq!(properties["limit"]["default"], 1000);
+                    assert_eq!(properties["raw_cells"]["type"], "boolean");
+                    assert_eq!(properties["progress"]["type"], "boolean");
+                } else {
+                    for key in ["limit", "raw_cells", "progress"] {
+                        assert!(
+                            properties.get(key).is_none(),
+                            "status schema includes {key}"
+                        );
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -2354,11 +2753,14 @@ mod fastmcp_surface {
             let stdout = "{\"ok\":false,\"error\":{\"code\":\"FSNOW-3001\"}}".to_string();
             let stderr = "FSNOW-3001: mutation refused".to_string();
 
-            let err = match cli_output_to_mcp_result(CliContractOutput {
-                exit_code: 2,
-                stdout: stdout.clone(),
-                stderr: Some(stderr.clone()),
-            }) {
+            let err = match cli_output_to_mcp_result(
+                ReadVerb::QueryRun,
+                CliContractOutput {
+                    exit_code: 2,
+                    stdout: stdout.clone(),
+                    stderr: Some(stderr.clone()),
+                },
+            ) {
                 Err(err) => err,
                 Ok(_) => {
                     return Err(
@@ -2386,16 +2788,98 @@ mod fastmcp_surface {
 
         #[test]
         fn cli_findings_remain_successful_mcp_content() -> Result<(), String> {
-            let content = cli_output_to_mcp_result(CliContractOutput {
-                exit_code: 1,
-                stdout: "{\"ok\":true,\"outcome_kind\":\"partial_success\"}".to_string(),
-                stderr: None,
-            })
+            let content = cli_output_to_mcp_result(
+                ReadVerb::Doctor,
+                CliContractOutput {
+                    exit_code: 1,
+                    stdout: "{\"ok\":true,\"outcome_kind\":\"partial_success\"}".to_string(),
+                    stderr: None,
+                },
+            )
             .map_err(|err| {
                 format!("CLI findings are ok=true and should stay successful: {err:?}")
             })?;
 
             assert_eq!(content.len(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn query_status_running_is_content_without_hiding_other_cli_failures() -> Result<(), String>
+        {
+            let running = json!({
+                "ok": true,
+                "outcome_kind": "partial_success",
+                "command_id": "query.status",
+                "output_contract_id": "fsnow.query.status.v1",
+                "data": {"status": "running"},
+            })
+            .to_string();
+            let content = cli_output_to_mcp_result(
+                ReadVerb::QueryStatus,
+                CliContractOutput {
+                    exit_code: 6,
+                    stdout: running.clone(),
+                    stderr: None,
+                },
+            )
+            .map_err(|error| format!("running observation must be content: {error:?}"))?;
+            assert_eq!(
+                serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                running
+            );
+
+            for tool in [ReadVerb::QueryStatus, ReadVerb::QueryFetch] {
+                let command = if tool == ReadVerb::QueryStatus {
+                    "status"
+                } else {
+                    "fetch"
+                };
+                for code in [2, 3, 4, 5, 7, 64, 74] {
+                    let stdout = json!({
+                        "ok": false,
+                        "command_id": format!("query.{command}"),
+                        "output_contract_id": format!("fsnow.query.{command}.v1"),
+                        "error": {"message": "shared CLI refusal"},
+                    })
+                    .to_string();
+                    let error = cli_output_to_mcp_result(
+                        tool,
+                        CliContractOutput {
+                            exit_code: code,
+                            stdout: stdout.clone(),
+                            stderr: None,
+                        },
+                    )
+                    .expect_err("CLI failures must remain tool errors");
+                    assert_eq!(error.code, McpErrorCode::ToolExecutionError);
+                    assert_eq!(error.message, stdout);
+                    let data = error.data.ok_or("missing original CLI envelope")?;
+                    assert_eq!(data["exit_code"], code);
+                    assert_eq!(data["stdout"], stdout);
+                }
+            }
+            for (tool, stderr) in [
+                (
+                    ReadVerb::QueryStatus,
+                    Some("observation diagnostic".to_owned()),
+                ),
+                (ReadVerb::QueryFetch, None),
+                (ReadVerb::QueryRun, None),
+            ] {
+                assert!(
+                    cli_output_to_mcp_result(
+                        tool,
+                        CliContractOutput {
+                            exit_code: 6,
+                            stdout: running.clone(),
+                            stderr,
+                        }
+                    )
+                    .is_err(),
+                    "only a diagnostic-free query_status exit6 is ordinary content"
+                );
+            }
             Ok(())
         }
 

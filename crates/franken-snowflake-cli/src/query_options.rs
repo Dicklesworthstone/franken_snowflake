@@ -18,6 +18,39 @@ pub(crate) const ROW_EMIT_CAP: usize = 1_000;
 pub(crate) const MAX_ROW_EMIT_CAP: usize = 100_000;
 pub(crate) const DEFAULT_EXPORT_MAX_ROWS: usize = 1_000_000;
 
+/// A handle is a path component, never a URL, SQL fragment, or query string.
+pub(crate) fn validate_statement_handle(handle: &str) -> Result<(), SnowflakeError> {
+    if handle.is_empty()
+        || handle.len() > 128
+        || !handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "statement handle must be 1-128 ASCII letters, digits, dashes, or underscores",
+        ));
+    }
+    Ok(())
+}
+
+/// A fresh observation deadline; it never changes the submitted SQL timeout.
+pub(crate) fn parse_wait_timeout(raw: Option<&str>) -> Result<u32, SnowflakeError> {
+    match raw {
+        None => Ok(DEFAULT_STATEMENT_TIMEOUT_SECONDS),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|seconds| (1..=MAX_STATEMENT_TIMEOUT_SECONDS).contains(seconds))
+            .ok_or_else(|| {
+                SnowflakeError::new(
+                    SnowflakeErrorCode::UsageError,
+                    "--wait-timeout must be 1..=86400 seconds",
+                )
+            }),
+    }
+}
+
 /// Aggregate decompressed SQL API result bytes, including JSON metadata.
 /// Export bounds may be raised independently without widening interactive reads.
 pub(crate) fn result_byte_cap(profile: &str, export: bool) -> Result<u64, SnowflakeError> {
@@ -726,6 +759,47 @@ mod tests {
             let result = raw_execution_plan("demo", "SELECT 1", &options, &|_| None);
             assert!(matches!(result, Err(error) if error.code == SnowflakeErrorCode::UsageError));
         }
+    }
+
+    #[test]
+    fn statement_handle_validation_keeps_identifiers_out_of_url_syntax() {
+        for valid in ["h1", "01b2c3d4-0000-abcd-0000-000000000001", "test_handle"] {
+            assert!(validate_statement_handle(valid).is_ok());
+        }
+        assert!(validate_statement_handle(&"a".repeat(128)).is_ok());
+        for invalid in [
+            "",
+            ".",
+            "../h",
+            "h/p",
+            "h?p=1",
+            "h#fragment",
+            "h%2fp",
+            "h\r\n",
+            "h λ",
+        ] {
+            assert!(validate_statement_handle(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(validate_statement_handle(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn observation_timeout_is_finite_and_separate_from_sql_timeout() -> Result<(), String> {
+        assert_eq!(parse_wait_timeout(None).map_err(|error| error.message)?, 60);
+        assert_eq!(
+            parse_wait_timeout(Some("1")).map_err(|error| error.message)?,
+            1
+        );
+        assert_eq!(
+            parse_wait_timeout(Some("86400")).map_err(|error| error.message)?,
+            86_400
+        );
+        for invalid in ["", "0", "86401", "-1", "4294967296", "1.5", "many"] {
+            assert!(
+                matches!(parse_wait_timeout(Some(invalid)), Err(error) if error.code == SnowflakeErrorCode::UsageError)
+            );
+        }
+        Ok(())
     }
 
     #[test]

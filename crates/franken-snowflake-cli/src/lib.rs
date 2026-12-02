@@ -153,6 +153,12 @@ enum Command {
         profile: Option<String>,
         statement_handle: String,
     },
+    QueryHandle {
+        profile: Option<String>,
+        statement_handle: String,
+        status_only: bool,
+        options: QueryHandleOptions,
+    },
     CatalogQuery {
         query: catalog_surface::GraphQuery,
         profile: String,
@@ -250,6 +256,24 @@ struct QueryRunOptions {
     /// validation. `None` keeps the env-var path.
     #[allow(dead_code)]
     bindings_json: Option<String>,
+}
+
+/// Options for GET-only observation of an existing SQL API statement.
+#[derive(Debug, Default)]
+struct QueryHandleOptions {
+    limit: Option<String>,
+    wait_timeout: Option<String>,
+    raw_cells: bool,
+    progress: bool,
+    require_live: bool,
+}
+
+const fn handle_command_ids(status_only: bool) -> (&'static str, &'static str) {
+    if status_only {
+        ("query.status", "fsnow.query.status.v1")
+    } else {
+        ("query.fetch", "fsnow.query.fetch.v1")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -546,6 +570,26 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         provider_network: true,
         mutates_local_state: false,
         sensitive_output: true,
+    },
+    CommandSpec {
+        id: "query.fetch",
+        invocation: "franken-snowflake query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json",
+        output_contract_id: "fsnow.query.fetch.v1",
+        description: "Retrieve an existing SQL API statement's results, including ordered batch children. GET-only; ending the local wait leaves the remote statement untouched. Original-format-dependent temporal and binary cells remain wire strings.",
+        read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
+        sensitive_output: true,
+    },
+    CommandSpec {
+        id: "query.status",
+        invocation: "franken-snowflake query status <statement-handle> --profile <profile> [--wait-timeout <secs>] --json",
+        output_contract_id: "fsnow.query.status.v1",
+        description: "Inspect an existing SQL API statement once without fetching further partitions. A running statement is a successful observation with exit 6.",
+        read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
+        sensitive_output: false,
     },
     CommandSpec {
         id: "query.cancel",
@@ -1315,6 +1359,34 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
             dry_run: has_flag(args, "--dry-run"),
             confirm: value_after(args, "--confirm"),
         }),
+        Some(subcommand @ ("fetch" | "status")) => {
+            let status_only = subcommand == "status";
+            let (command_id, contract_id) = handle_command_ids(status_only);
+            let Some(handle) = args.get(2).filter(|value| !value.starts_with('-')) else {
+                return Err(usage_error(
+                    output,
+                    command_id,
+                    contract_id,
+                    "Missing statement handle for existing-statement retrieval.",
+                    vec![format!(
+                        "franken-snowflake query {subcommand} <statement-handle> --profile <profile> --json"
+                    )],
+                    vec![],
+                ));
+            };
+            Ok(Command::QueryHandle {
+                profile: resolve_profile(value_after(args, "--profile")),
+                statement_handle: handle.clone(),
+                status_only,
+                options: QueryHandleOptions {
+                    limit: value_after(args, "--limit"),
+                    wait_timeout: value_after(args, "--wait-timeout"),
+                    raw_cells: has_flag(args, "--raw-cells"),
+                    progress: has_flag(args, "--progress"),
+                    require_live: has_flag(args, "--require-live"),
+                },
+            })
+        }
         Some("cancel") => match args.get(2).filter(|value| !value.starts_with('-')) {
             Some(statement_handle) => Ok(Command::QueryCancel {
                 profile: resolve_profile(value_after(args, "--profile")),
@@ -1340,7 +1412,10 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                 "franken-snowflake query write --profile <profile> --sql <sql> --json".to_string(),
                 "franken-snowflake query cancel <statement-handle> --json".to_string(),
             ],
-            did_you_mean(other, &["plan", "run", "write", "cancel"]),
+            did_you_mean(
+                other,
+                &["plan", "run", "write", "fetch", "status", "cancel"],
+            ),
         )),
         None => Err(usage_error(
             output,
@@ -1892,6 +1967,19 @@ fn dispatch(invocation: Invocation) -> Outcome {
             profile,
             statement_handle,
         } => query_cancel_dispatch(invocation.output, request_id, profile, statement_handle),
+        Command::QueryHandle {
+            profile,
+            statement_handle,
+            status_only,
+            options,
+        } => query_handle_dispatch(
+            invocation.output,
+            request_id,
+            profile,
+            statement_handle,
+            status_only,
+            options,
+        ),
         Command::ReceiptShow { receipt_hash } => {
             catalog_surface::receipt_show_outcome(invocation.output, request_id, receipt_hash)
         }
@@ -3160,6 +3248,53 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             ),
             OUTPUT_INPUT,
         ],
+        "query.fetch" | "query.status" => {
+            let mut inputs = vec![
+                input(
+                    "statement_handle",
+                    "string",
+                    true,
+                    "positional: SQL API statement handle",
+                ),
+                PROFILE_INPUT,
+                input(
+                    "wait_timeout",
+                    "integer",
+                    false,
+                    "Bound this local observation, 1..=86400 seconds (--wait-timeout; default 60); does not change the original SQL timeout",
+                ),
+                input(
+                    "require_live",
+                    "boolean",
+                    false,
+                    "Require live provider data (--require-live)",
+                ),
+            ];
+            if command_id == "query.fetch" {
+                inputs.extend([
+                    input(
+                        "limit",
+                        "integer",
+                        false,
+                        "Maximum rows per statement, 1..=100000 (--limit; default 1000)",
+                    ),
+                    input(
+                        "raw_cells",
+                        "boolean",
+                        false,
+                        "Return nullable SQL API strings (--raw-cells)",
+                    ),
+                    input(
+                        "progress",
+                        "boolean",
+                        false,
+                        "Emit retrieval progress as NDJSON on stderr (--progress)",
+                    ),
+                ]);
+            }
+            inputs.push(OUTPUT_INPUT);
+            inputs
+        }
         "query.cancel" => vec![
             input(
                 "statement_handle",
@@ -5685,6 +5820,123 @@ fn catalog_graph_dispatch(
     )
 }
 
+/// Validate a passive handle command before credentials or network access.
+fn query_handle_dispatch(
+    format: OutputFormat,
+    request_id: String,
+    profile: Option<String>,
+    statement_handle: String,
+    status_only: bool,
+    options: QueryHandleOptions,
+) -> Outcome {
+    let (command_id, contract_id) = handle_command_ids(status_only);
+    let failure = |error: franken_snowflake_core::error::SnowflakeError| {
+        refusal(
+            format,
+            command_id,
+            contract_id,
+            request_id.clone(),
+            profile.clone(),
+            error.code,
+            &error.message,
+            vec![format!(
+                "franken-snowflake query {} <statement-handle> --profile <profile> --json",
+                if status_only { "status" } else { "fetch" },
+            )],
+        )
+    };
+    if let Err(error) = query_options::validate_statement_handle(&statement_handle) {
+        return failure(error);
+    }
+    if let Err(error) = query_options::parse_wait_timeout(options.wait_timeout.as_deref()) {
+        return failure(error);
+    }
+    if let Err(error) = query_options::parse_limit(options.limit.as_deref()) {
+        return failure(error);
+    }
+    let Some(ref profile_id) = profile else {
+        return usage_error(
+            format,
+            command_id,
+            contract_id,
+            "Missing --profile for handle retrieval. Pass --profile <profile> or set FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
+            vec![
+                "franken-snowflake query status <statement-handle> --profile <profile> --json"
+                    .to_owned(),
+            ],
+            vec![],
+        );
+    };
+    if !is_valid_profile_id(profile_id) {
+        return failure(franken_snowflake_core::error::SnowflakeError::new(
+            SnowflakeErrorCode::ProfileInvalid,
+            "profile id must be 1-128 ASCII letters, digits, dot, dash, or underscore",
+        ));
+    }
+    query_handle_live_dispatch(
+        format,
+        request_id,
+        profile_id.clone(),
+        statement_handle,
+        status_only,
+        options,
+    )
+}
+
+#[cfg(feature = "live")]
+fn query_handle_live_dispatch(
+    format: OutputFormat,
+    request_id: String,
+    profile: String,
+    statement_handle: String,
+    status_only: bool,
+    options: QueryHandleOptions,
+) -> Outcome {
+    live::run_query_handle_outcome(
+        format,
+        request_id,
+        profile,
+        statement_handle,
+        status_only,
+        &options,
+    )
+}
+
+#[cfg(not(feature = "live"))]
+fn query_handle_live_dispatch(
+    format: OutputFormat,
+    request_id: String,
+    profile: String,
+    statement_handle: String,
+    status_only: bool,
+    options: QueryHandleOptions,
+) -> Outcome {
+    let (command_id, contract_id) = handle_command_ids(status_only);
+    live_transport_required_with_data(
+        format,
+        command_id,
+        contract_id,
+        request_id,
+        Some(profile),
+        json_object(vec![
+            ("statement_handle", json_string(statement_handle)),
+            ("passive", Json::Bool(true)),
+            ("statements_submitted", Json::Number(0)),
+            (
+                "requested_options",
+                json_object(vec![
+                    ("wait_timeout", option_json(options.wait_timeout)),
+                    ("limit", option_json(options.limit)),
+                    ("raw_cells", Json::Bool(options.raw_cells)),
+                    ("progress", Json::Bool(options.progress)),
+                    ("require_live", Json::Bool(options.require_live)),
+                ]),
+            ),
+        ]),
+        vec!["franken-snowflake doctor --json".to_owned()],
+    )
+}
+
 /// `query cancel`: the live build posts to the SQL API cancel endpoint.
 #[cfg(feature = "live")]
 fn query_cancel_dispatch(
@@ -6202,6 +6454,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::QueryRun { .. } => "query.run",
         Command::QueryWrite { .. } => "query.write",
         Command::QueryCancel { .. } => "query.cancel",
+        Command::QueryHandle { status_only, .. } => handle_command_ids(*status_only).0,
         Command::ReceiptShow { .. } => "receipt.show",
         Command::ReceiptRefetch { .. } => "receipt.refetch",
         Command::CatalogQuery { query, .. } => query.command_id(),
@@ -6343,6 +6596,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--sql"
             | "--statement-timeout"
             | "--to"
+            | "--wait-timeout"
             | "--warehouse"
     )
 }
@@ -9311,6 +9565,189 @@ mod tests {
             "--json",
         ]));
         assert!(benign.contains("\"ok\":true"), "{benign}");
+    }
+
+    #[test]
+    fn existing_handle_commands_parse_and_publish_distinct_contracts() -> Result<(), String> {
+        for (verb, status_only) in [("fetch", false), ("status", true)] {
+            let invocation = parse_invocation(
+                [
+                    "query",
+                    verb,
+                    "01bcaafe-0000",
+                    "--profile",
+                    "demo",
+                    "--wait-timeout",
+                    "17",
+                    "--require-live",
+                    "--json",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            let Command::QueryHandle {
+                profile,
+                statement_handle,
+                status_only: actual,
+                options,
+            } = invocation.command
+            else {
+                return Err("handle command did not dispatch to passive retrieval".to_owned());
+            };
+            assert_eq!(profile.as_deref(), Some("demo"));
+            assert_eq!(statement_handle, "01bcaafe-0000");
+            assert_eq!(actual, status_only);
+            assert_eq!(options.wait_timeout.as_deref(), Some("17"));
+            assert!(options.require_live);
+            let spec = COMMAND_SPECS
+                .iter()
+                .find(|spec| spec.id == handle_command_ids(status_only).0)
+                .ok_or_else(|| "missing command spec".to_owned())?;
+            assert!(spec.read_only && spec.provider_network);
+            assert_eq!(spec.output_contract_id, handle_command_ids(status_only).1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn handle_commands_reject_mutation_flags_and_missing_wait_values() {
+        for args in [
+            vec![
+                "query",
+                "status",
+                "h1",
+                "--profile",
+                "demo",
+                "--limit",
+                "10",
+            ],
+            vec!["query", "status", "h1", "--profile", "demo", "--raw-cells"],
+            vec!["query", "status", "h1", "--profile", "demo", "--progress"],
+            vec![
+                "query",
+                "fetch",
+                "h1",
+                "--profile",
+                "demo",
+                "--sql",
+                "select 1",
+            ],
+            vec![
+                "query",
+                "fetch",
+                "h1",
+                "--profile",
+                "demo",
+                "--role",
+                "ADMIN",
+            ],
+            vec![
+                "query",
+                "fetch",
+                "h1",
+                "--profile",
+                "demo",
+                "--confirm",
+                "token",
+            ],
+            vec![
+                "query",
+                "fetch",
+                "h1",
+                "--profile",
+                "demo",
+                "--wait-timeout",
+            ],
+            vec![
+                "query",
+                "fetch",
+                "h1",
+                "--profile",
+                "demo",
+                "--wait-timeout=",
+            ],
+            vec!["query", "fetch", "--profile", "demo"],
+        ] {
+            let outcome = execute(args.iter().map(|arg| (*arg).to_owned()).collect());
+            assert_eq!(outcome.status.code(), 64, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_handle_and_wait_bounds_fail_before_credentials() {
+        for verb in ["fetch", "status"] {
+            for handle in [
+                "../escape",
+                "h?partition=1",
+                "https://host/h",
+                "h\nheader",
+                "",
+            ] {
+                let outcome = execute(
+                    [
+                        "query",
+                        verb,
+                        handle,
+                        "--profile",
+                        "fsnow-no-creds-handles",
+                        "--json",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                );
+                assert_eq!(outcome.status.code(), 64, "{verb}: {handle:?}");
+            }
+            for seconds in ["0", "86401", "x", "4294967296"] {
+                let outcome = execute(
+                    [
+                        "query",
+                        verb,
+                        "h1",
+                        "--profile",
+                        "fsnow-no-creds-handles",
+                        "--wait-timeout",
+                        seconds,
+                        "--json",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                );
+                assert_eq!(outcome.status.code(), 64, "{verb}: {seconds}");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "live"))]
+    #[test]
+    fn existing_handles_without_live_transport_are_explicit_refusals() {
+        for verb in ["fetch", "status"] {
+            let rendered = render_json(&envelope_for(&[
+                "query",
+                verb,
+                "h1",
+                "--profile",
+                "demo",
+                "--json",
+            ]));
+            assert!(
+                rendered.contains(&format!("\"command_id\":\"query.{verb}\"")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("\"output_contract_id\":\"fsnow.query.{verb}.v1\"")),
+                "{rendered}"
+            );
+            assert!(rendered.contains("FSNOW-3003"), "{rendered}");
+            assert!(rendered.contains("\"passive\":true"), "{rendered}");
+            assert!(
+                rendered.contains("\"statements_submitted\":0"),
+                "{rendered}"
+            );
+        }
     }
 
     #[cfg(not(feature = "live"))]

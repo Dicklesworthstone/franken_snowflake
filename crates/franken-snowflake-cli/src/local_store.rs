@@ -349,10 +349,11 @@ pub struct RequestIdentity {
     pub bindings_shape_json: String,
 }
 
-/// Facts about one completed live execution, turned into a content-addressed
-/// receipt plus partition evidence plus an audit event by
-/// [`record_execution`]. Secret-free by construction: the SQL is stored only
-/// as a redacted, compacted preview plus its hash.
+/// Facts about a live execution, turned into a content-addressed receipt plus
+/// partition evidence and an audit event by [`record_execution`]. SQL is stored
+/// only as a redacted, compacted preview plus its hash. Existing-handle
+/// observations use [`record_handle_observation`], which ignores these
+/// submission-only SQL, request, and session fields because they are unknown.
 #[cfg(feature = "live")]
 pub struct ExecutionFacts<'a> {
     pub command_id: &'a str,
@@ -431,54 +432,188 @@ pub struct TerminalFailure<'a> {
 /// live execution. Returns the receipt hash (the `receipt_id`).
 #[cfg(feature = "live")]
 pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<String, CacheError> {
+    record_execution_with_origin(store, facts, ReceiptOrigin::Submission)
+}
+
+/// Record a passive GET of an existing statement without inventing its original
+/// SQL, request ID, session, or execution time. The supplied handle identifies
+/// the observation target; it is not evidence that this client submitted it.
+#[cfg(feature = "live")]
+pub(crate) fn record_handle_observation(
+    store: &Store,
+    facts: &ExecutionFacts<'_>,
+    target_fingerprint: &str,
+    running: bool,
+) -> Result<String, CacheError> {
+    if facts
+        .statement_handle
+        .is_none_or(|handle| handle.trim().is_empty())
+    {
+        return Err(CacheError::InvalidRow {
+            field: "statement_handle",
+            message: "an existing-statement observation requires its target handle".to_owned(),
+        });
+    }
+    if target_fingerprint.trim().is_empty() {
+        return Err(CacheError::InvalidRow {
+            field: "target_fingerprint",
+            message: "an existing-statement observation requires its target fingerprint".to_owned(),
+        });
+    }
+    record_execution_with_origin(
+        store,
+        facts,
+        ReceiptOrigin::Observation {
+            target_fingerprint,
+            running,
+        },
+    )
+}
+
+#[cfg(feature = "live")]
+#[derive(Clone, Copy)]
+enum ReceiptOrigin<'a> {
+    Submission,
+    Observation {
+        target_fingerprint: &'a str,
+        running: bool,
+    },
+}
+
+#[cfg(feature = "live")]
+fn record_execution_with_origin(
+    store: &Store,
+    facts: &ExecutionFacts<'_>,
+    origin: ReceiptOrigin<'_>,
+) -> Result<String, CacheError> {
     use franken_snowflake_cache::{
         PartitionMetadataRecord, QueryPlanRecord, QueryReceiptRecord, VerifiedPayload,
     };
 
+    let observation = match origin {
+        ReceiptOrigin::Submission => None,
+        ReceiptOrigin::Observation {
+            target_fingerprint,
+            running,
+        } => Some((target_fingerprint, running)),
+    };
+    let passive = observation.is_some();
+    let running =
+        observation.is_some_and(|(_, running)| running) && facts.terminal_failure.is_none();
+    let result_observed = !passive
+        || (!running && facts.terminal_failure.is_none() && facts.result_completeness.is_some());
+    let row_count = result_observed.then_some(facts.row_count);
+    let result_completeness = result_observed
+        .then_some(facts.result_completeness)
+        .flatten();
+    let request_identity = if passive {
+        None
+    } else {
+        facts.request_identity
+    };
+    let sql_preview_redacted = (!passive).then_some(facts.sql_preview_redacted);
+    let sql_api_request_id = if passive {
+        None
+    } else {
+        facts.sql_api_request_id
+    };
+    let statement_status = if facts.terminal_failure.is_some() {
+        "unknown"
+    } else if running {
+        "running"
+    } else {
+        "completed"
+    };
+    let receipt_state = if passive {
+        match statement_status {
+            "running" => "running",
+            // Observing a completed handle now does not establish the original
+            // execution time used by RESULT_SCAN's freshness checks.
+            "completed" => "observed_completed",
+            _ => "observation_failed",
+        }
+    } else {
+        match facts.terminal_failure.map(|failure| failure.outcome_kind) {
+            None => "completed",
+            Some("cancelled") => "cancelled",
+            Some("timeout") => "timed_out",
+            Some(_) => "failed",
+        }
+    };
     let created_at_ms = now_unix_ms();
-    let outcome_kind = facts.terminal_failure.map_or_else(
-        || {
-            facts
-                .result_completeness
-                .map_or("success", ResultCompleteness::outcome_kind)
-        },
-        |failure| failure.outcome_kind,
-    );
+    let outcome_kind = if running {
+        "partial_success"
+    } else {
+        facts.terminal_failure.map_or_else(
+            || result_completeness.map_or("success", ResultCompleteness::outcome_kind),
+            |failure| failure.outcome_kind,
+        )
+    };
     // A display preview can collapse literal whitespace or redact distinct
     // values to the same text. It is never the identity of a submitted query.
-    let normalized_sql_hash = facts.request_identity.map_or_else(
-        || blake3_hex(facts.sql_preview_redacted),
-        |identity| identity.sql_hash.clone(),
-    );
-    let plan_id = facts.request_identity.map_or_else(
-        || {
-            blake3_hex(
-                &serde_json::json!({
-                    "identity_basis": "unsubmitted_preview.v1",
-                    "profile": facts.profile,
-                    "database": facts.database,
-                    "schema": facts.schema,
-                    "warehouse": facts.warehouse,
-                    "role": facts.role,
-                    "sql_preview_hash": normalized_sql_hash,
-                })
-                .to_string(),
-            )
-        },
-        |identity| identity.request_fingerprint.clone(),
-    );
+    let normalized_sql_hash = (!passive).then(|| {
+        request_identity.map_or_else(
+            || blake3_hex(facts.sql_preview_redacted),
+            |identity| identity.sql_hash.clone(),
+        )
+    });
+    let plan_id = match observation {
+        Some((target_fingerprint, _)) => blake3_hex(
+            &serde_json::json!([
+                "existing_statement.v1",
+                facts.profile,
+                target_fingerprint,
+                facts.statement_handle,
+            ])
+            .to_string(),
+        ),
+        None => request_identity.map_or_else(
+            || {
+                blake3_hex(
+                    &serde_json::json!({
+                        "identity_basis": "unsubmitted_preview.v1",
+                        "profile": facts.profile,
+                        "database": facts.database,
+                        "schema": facts.schema,
+                        "warehouse": facts.warehouse,
+                        "role": facts.role,
+                        "sql_preview_hash": normalized_sql_hash,
+                    })
+                    .to_string(),
+                )
+            },
+            |identity| identity.request_fingerprint.clone(),
+        ),
+    };
     store.cache.upsert_query_plan(QueryPlanRecord {
         plan_id: plan_id.clone(),
         profile_id: facts.profile.to_owned(),
         dataset_id: None,
-        mode: "raw_sql".to_owned(),
-        normalized_sql_hash: normalized_sql_hash.clone(),
-        normalized_sql_redacted: facts.sql_preview_redacted.to_owned(),
-        bindings_shape_json: facts.request_identity.map_or_else(
-            || "{}".to_owned(),
-            |identity| identity.bindings_shape_json.clone(),
-        ),
-        safety_class: if facts.command_id == "query.write" {
+        mode: if passive {
+            "existing_statement"
+        } else {
+            "raw_sql"
+        }
+        .to_owned(),
+        // The plan table's SQL columns are non-nullable strings. Explicit
+        // unavailable markers stay internal; the receipt uses JSON null.
+        normalized_sql_hash: normalized_sql_hash
+            .clone()
+            .unwrap_or_else(|| "unknown:existing_statement.v1".to_owned()),
+        normalized_sql_redacted: sql_preview_redacted
+            .unwrap_or("[original SQL unavailable]")
+            .to_owned(),
+        bindings_shape_json: if passive {
+            "null".to_owned()
+        } else {
+            request_identity.map_or_else(
+                || "{}".to_owned(),
+                |identity| identity.bindings_shape_json.clone(),
+            )
+        },
+        safety_class: if passive {
+            "unknown".to_owned()
+        } else if facts.command_id == "query.write" {
             "write".to_owned()
         } else {
             "read".to_owned()
@@ -514,25 +649,27 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
         "trace_id": facts.trace_id,
         "plan_id": plan_id,
         "normalized_sql_hash": normalized_sql_hash,
-        "identity_basis": if facts.request_identity.is_some() {
+        "identity_basis": if passive {
+            "existing_statement.v1"
+        } else if request_identity.is_some() {
             "submitted_request.v1"
         } else {
             "unsubmitted_preview.v1"
         },
-        "request_fingerprint": facts.request_identity.map(|identity| &identity.request_fingerprint),
-        "sql_preview_redacted": facts.sql_preview_redacted,
+        "request_fingerprint": request_identity.map(|identity| &identity.request_fingerprint),
+        "sql_preview_redacted": sql_preview_redacted,
         "statement_handle": facts.statement_handle,
         "snowflake_query_id": facts.statement_handle,
-        "sql_api_request_id": facts.sql_api_request_id,
+        "sql_api_request_id": sql_api_request_id,
         "session": {
-            "warehouse": facts.warehouse,
-            "database": facts.database,
-            "schema": facts.schema,
-            "role": facts.role,
-            "statement_timeout_seconds": facts.statement_timeout_seconds,
-            "query_tag": facts.query_tag,
+            "warehouse": if passive { None } else { facts.warehouse },
+            "database": if passive { None } else { facts.database },
+            "schema": if passive { None } else { facts.schema },
+            "role": if passive { None } else { facts.role },
+            "statement_timeout_seconds": (!passive).then_some(facts.statement_timeout_seconds),
+            "query_tag": if passive { None } else { facts.query_tag },
         },
-        "row_count": facts.row_count,
+        "row_count": row_count,
         "partition_count": facts.partitions.len(),
         "partitions": partitions_json,
         "columns": columns_json,
@@ -546,7 +683,31 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
             "source_digest": env!("FSNOW_BUILD_SOURCE_DIGEST"),
         },
     });
-    if let (Some(completeness), Some(body)) = (facts.result_completeness, receipt.as_object_mut()) {
+    if let (Some((target_fingerprint, _)), Some(body)) = (observation, receipt.as_object_mut()) {
+        body.insert("passive".to_owned(), serde_json::json!(true));
+        body.insert("statements_submitted".to_owned(), serde_json::json!(0));
+        body.insert("accepted_by_snowflake".to_owned(), serde_json::Value::Null);
+        body.insert(
+            "target_fingerprint".to_owned(),
+            serde_json::json!(target_fingerprint),
+        );
+        body.insert(
+            "statement_status".to_owned(),
+            serde_json::json!(statement_status),
+        );
+        body.insert("receipt_state".to_owned(), serde_json::json!(receipt_state));
+        body.insert(
+            "original_execution_time_known".to_owned(),
+            serde_json::json!(false),
+        );
+        if let Some(budget) = body
+            .get_mut("budget_consumed")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            budget.insert("statements_submitted".to_owned(), serde_json::json!(0));
+        }
+    }
+    if let (Some(completeness), Some(body)) = (result_completeness, receipt.as_object_mut()) {
         body.insert(
             "result_completeness".to_owned(),
             serde_json::json!(completeness),
@@ -573,15 +734,16 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
                 "--json".to_owned(),
             ],
         );
-        body.insert(
-            "error".to_owned(),
-            serde_json::json!({
-                "code": failure.error_code,
-                "message": failure.message,
-                "cancel_kind": failure.cancel_kind,
-                "crashpack": &pointer,
-            }),
-        );
+        let mut error = serde_json::json!({
+            "code": failure.error_code,
+            "message": failure.message,
+            "cancel_kind": failure.cancel_kind,
+            "crashpack": &pointer,
+        });
+        if passive {
+            error["scope"] = serde_json::json!("observation");
+        }
+        body.insert("error".to_owned(), error);
         crashpack_pointer = Some((failure, pointer));
     }
     let canonical = serde_json::to_string(&receipt).map_err(|error| CacheError::InvalidRow {
@@ -603,17 +765,11 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
             outcome_kind
         }
         .to_owned(),
-        receipt_state: match facts.terminal_failure.map(|failure| failure.outcome_kind) {
-            None => "completed",
-            Some("cancelled") => "cancelled",
-            Some("timeout") => "timed_out",
-            Some(_) => "failed",
-        }
-        .to_owned(),
+        receipt_state: receipt_state.to_owned(),
         statement_handle: facts.statement_handle.map(str::to_owned),
         snowflake_query_id: facts.statement_handle.map(str::to_owned),
-        request_id: facts.sql_api_request_id.map(str::to_owned),
-        row_count: Some(facts.row_count),
+        request_id: sql_api_request_id.map(str::to_owned),
+        row_count,
         receipt: VerifiedPayload { canonical, address },
         created_at_ms,
     })?;
@@ -663,12 +819,29 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
     let mut audit = serde_json::json!({
         "profile_id": facts.profile,
         "statement_handle": facts.statement_handle,
-        "row_count": facts.row_count,
+        "row_count": row_count,
         "normalized_sql_hash": normalized_sql_hash,
         "plan_id": plan_id,
         "outcome_kind": outcome_kind,
     });
-    if let (Some(completeness), Some(body)) = (facts.result_completeness, audit.as_object_mut()) {
+    if let (Some((target_fingerprint, _)), Some(body)) = (observation, audit.as_object_mut()) {
+        body.insert(
+            "identity_basis".to_owned(),
+            serde_json::json!("existing_statement.v1"),
+        );
+        body.insert(
+            "target_fingerprint".to_owned(),
+            serde_json::json!(target_fingerprint),
+        );
+        body.insert("passive".to_owned(), serde_json::json!(true));
+        body.insert("statements_submitted".to_owned(), serde_json::json!(0));
+        body.insert(
+            "statement_status".to_owned(),
+            serde_json::json!(statement_status),
+        );
+        body.insert("receipt_state".to_owned(), serde_json::json!(receipt_state));
+    }
+    if let (Some(completeness), Some(body)) = (result_completeness, audit.as_object_mut()) {
         body.insert(
             "result_completeness".to_owned(),
             serde_json::json!(completeness),
@@ -913,6 +1086,304 @@ pub fn record_confirmation_consumed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "live")]
+    fn observation_store(name: &str) -> Store {
+        Store {
+            cache: Box::new(franken_snowflake_cache::InMemoryCache::new()),
+            backend: StoreBackend::File,
+            skipped_lines: 0,
+            dir: std::env::temp_dir().join(format!(
+                "fsnow-observation-{name}-{}-{}",
+                std::process::id(),
+                now_unix_ms()
+            )),
+        }
+    }
+
+    #[cfg(feature = "live")]
+    fn observation_facts(handle: &str) -> ExecutionFacts<'_> {
+        ExecutionFacts {
+            command_id: "query.fetch",
+            profile: "demo",
+            trace_id: "observation-trace",
+            // These are deliberately populated to prove that local connection
+            // settings cannot masquerade as the unknown original request.
+            sql_preview_redacted: "ORIGINAL_SQL_IS_NOT_KNOWN",
+            request_identity: None,
+            statement_handle: Some(handle),
+            sql_api_request_id: Some("LOCAL_REQUEST_IS_NOT_THE_ORIGINAL"),
+            query_tag: Some("LOCAL_QUERY_TAG"),
+            row_count: 3,
+            partitions: &[(0, 3, None, Some(64))],
+            columns: &[],
+            warehouse: Some("LOCAL_WAREHOUSE"),
+            database: Some("LOCAL_DATABASE"),
+            schema: Some("LOCAL_SCHEMA"),
+            role: Some("LOCAL_ROLE"),
+            statement_timeout_seconds: 60,
+            polls: 1,
+            event_kind: "statement_observed",
+            extra: serde_json::json!({}),
+            result_completeness: Some(ResultCompleteness {
+                returned_rows: 3,
+                fetched_rows: 3,
+                partitions_fetched: 1,
+                partition_count: 1,
+                row_emit_cap: Some(100),
+                truncated: false,
+            }),
+            terminal_failure: None,
+        }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn handle_observation_keeps_unknown_fields_null_and_disables_result_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = observation_store("completed");
+        let identity = RequestIdentity {
+            sql_hash: "NOT_THE_ORIGINAL_SQL_HASH".to_owned(),
+            request_fingerprint: "NOT_THE_ORIGINAL_REQUEST".to_owned(),
+            bindings_shape_json: "{\"1\":\"TEXT\"}".to_owned(),
+        };
+        let facts = ExecutionFacts {
+            request_identity: Some(&identity),
+            ..observation_facts("known-handle")
+        };
+        let hash = record_handle_observation(&store, &facts, "target-a", false)?;
+        let record = store
+            .cache
+            .query_receipt(&hash)?
+            .ok_or("observation receipt")?;
+        let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical)?;
+        assert_eq!(record.receipt_state, "observed_completed");
+        assert_eq!(record.outcome_kind, "ok");
+        assert_eq!(record.row_count, Some(3));
+        assert_eq!(record.request_id, None);
+        assert_eq!(record.statement_handle.as_deref(), Some("known-handle"));
+        assert!(!record.is_successful_result_scan_candidate());
+        assert!(
+            store
+                .cache
+                .latest_successful_receipt(&record.plan_id)?
+                .is_none()
+        );
+        assert_eq!(body["identity_basis"], "existing_statement.v1");
+        assert_eq!(body["statement_status"], "completed");
+        assert_eq!(body["passive"], true);
+        assert_eq!(body["statements_submitted"], 0);
+        assert_eq!(body["budget_consumed"]["statements_submitted"], 0);
+        assert_eq!(body["original_execution_time_known"], false);
+        for field in [
+            "normalized_sql_hash",
+            "sql_preview_redacted",
+            "request_fingerprint",
+            "sql_api_request_id",
+            "accepted_by_snowflake",
+        ] {
+            assert!(
+                body.get(field).is_some_and(serde_json::Value::is_null),
+                "{field}: {body}"
+            );
+        }
+        for field in [
+            "warehouse",
+            "database",
+            "schema",
+            "role",
+            "statement_timeout_seconds",
+            "query_tag",
+        ] {
+            assert!(
+                body["session"]
+                    .get(field)
+                    .is_some_and(serde_json::Value::is_null),
+                "{field}: {body}"
+            );
+        }
+        assert!(!record.receipt.canonical.contains("NOT_THE_ORIGINAL"));
+        assert!(!record.receipt.canonical.contains("LOCAL_"));
+        assert!(
+            !record
+                .receipt
+                .canonical
+                .contains("ORIGINAL_SQL_IS_NOT_KNOWN")
+        );
+        let plan = store
+            .cache
+            .query_plan(&record.plan_id)?
+            .ok_or("observation plan")?;
+        assert_eq!(plan.mode, "existing_statement");
+        assert_eq!(plan.safety_class, "unknown");
+        assert_eq!(plan.normalized_sql_hash, "unknown:existing_statement.v1");
+        assert_eq!(plan.normalized_sql_redacted, "[original SQL unavailable]");
+        assert_eq!(plan.bindings_shape_json, "null");
+        assert_eq!(store.cache.partitions_for_receipt(&hash)?.len(), 1);
+        let audit = store.cache.audit_events()?;
+        assert_eq!(audit.len(), 1);
+        let event: serde_json::Value = serde_json::from_str(&audit[0].event_json)?;
+        assert_eq!(event["identity_basis"], "existing_statement.v1");
+        assert_eq!(event["statements_submitted"], 0);
+
+        // The existing submission path still records its exact known request
+        // and remains eligible for RESULT_SCAN when it completes successfully.
+        let submitted = record_execution(&store, &facts)?;
+        let submitted = store
+            .cache
+            .query_receipt(&submitted)?
+            .ok_or("submitted receipt")?;
+        assert!(submitted.is_successful_result_scan_candidate());
+        assert_ne!(record.plan_id, submitted.plan_id);
+        let submitted: serde_json::Value = serde_json::from_str(&submitted.receipt.canonical)?;
+        assert_eq!(submitted["identity_basis"], "submitted_request.v1");
+        assert_eq!(submitted["normalized_sql_hash"], identity.sql_hash);
+        assert_eq!(submitted["session"]["warehouse"], "LOCAL_WAREHOUSE");
+        assert!(submitted.get("passive").is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn handle_observation_identity_is_stable_and_target_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = observation_store("identity");
+        let base = observation_facts("handle-a");
+        let hash = record_handle_observation(&store, &base, "target-a", false)?;
+        let expected = store
+            .cache
+            .query_receipt(&hash)?
+            .ok_or("baseline receipt")?
+            .plan_id;
+        let changed = ExecutionFacts {
+            command_id: "query.status",
+            trace_id: "later-observation",
+            sql_preview_redacted: "A_DIFFERENT_UNRELATED_PREVIEW",
+            warehouse: Some("OTHER_LOCAL_WAREHOUSE"),
+            sql_api_request_id: Some("OTHER_LOCAL_REQUEST"),
+            row_count: 0,
+            partitions: &[],
+            ..observation_facts("handle-a")
+        };
+        let hash = record_handle_observation(&store, &changed, "target-a", true)?;
+        assert_eq!(
+            store
+                .cache
+                .query_receipt(&hash)?
+                .ok_or("later receipt")?
+                .plan_id,
+            expected
+        );
+        for (profile, target, handle) in [
+            ("other-profile", "target-a", "handle-a"),
+            ("demo", "target-b", "handle-a"),
+            ("demo", "target-a", "handle-b"),
+        ] {
+            let facts = ExecutionFacts {
+                profile,
+                ..observation_facts(handle)
+            };
+            let hash = record_handle_observation(&store, &facts, target, false)?;
+            assert_ne!(
+                store
+                    .cache
+                    .query_receipt(&hash)?
+                    .ok_or("distinct receipt")?
+                    .plan_id,
+                expected
+            );
+        }
+        let audit_count = store.cache.audit_events()?.len();
+        let missing_handle = ExecutionFacts {
+            statement_handle: None,
+            ..observation_facts("unused")
+        };
+        assert!(record_handle_observation(&store, &missing_handle, "target-a", true).is_err());
+        assert!(record_handle_observation(&store, &base, "", false).is_err());
+        assert_eq!(store.cache.audit_events()?.len(), audit_count);
+        Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn handle_observation_running_and_local_failure_do_not_claim_remote_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = observation_store("running-failure");
+        let running = ExecutionFacts {
+            command_id: "query.status",
+            row_count: 0,
+            partitions: &[],
+            ..observation_facts("provided-handle")
+        };
+        let hash = record_handle_observation(&store, &running, "target-a", true)?;
+        let record = store.cache.query_receipt(&hash)?.ok_or("running receipt")?;
+        let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical)?;
+        assert_eq!(record.receipt_state, "running");
+        assert_eq!(record.outcome_kind, "partial_success");
+        assert_eq!(record.row_count, None);
+        assert!(!record.is_successful_result_scan_candidate());
+        assert_eq!(body["statement_status"], "running");
+        assert_eq!(body["outcome_kind"], "partial_success");
+        assert!(body["row_count"].is_null());
+        assert!(body.get("result_completeness").is_none());
+        assert!(body.get("error").is_none());
+
+        // A completed status GET observes metadata, without retrieving a
+        // result. Its absent row count must not look like an empty result.
+        let status_completed = ExecutionFacts {
+            trace_id: "completed-status-observation",
+            result_completeness: None,
+            ..observation_facts("provided-handle")
+        };
+        let hash = record_handle_observation(&store, &status_completed, "target-a", false)?;
+        let record = store
+            .cache
+            .query_receipt(&hash)?
+            .ok_or("completed status receipt")?;
+        let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical)?;
+        assert_eq!(record.receipt_state, "observed_completed");
+        assert_eq!(record.row_count, None);
+        assert!(!record.is_successful_result_scan_candidate());
+        assert_eq!(body["statement_status"], "completed");
+        assert!(body["row_count"].is_null());
+        assert!(body.get("result_completeness").is_none());
+
+        let failure = ExecutionFacts {
+            trace_id: "observation-timeout",
+            event_kind: "observation_failed",
+            terminal_failure: Some(TerminalFailure {
+                outcome_kind: "timeout",
+                error_code: "FSNOW-5004",
+                message: "local observation deadline expired",
+                cancel_kind: Some("Deadline"),
+            }),
+            ..running
+        };
+        let hash = record_handle_observation(&store, &failure, "target-a", false)?;
+        let record = store
+            .cache
+            .query_receipt(&hash)?
+            .ok_or("failed observation receipt")?;
+        let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical)?;
+        assert_eq!(record.receipt_state, "observation_failed");
+        assert_eq!(record.outcome_kind, "timeout");
+        assert_eq!(record.statement_handle.as_deref(), Some("provided-handle"));
+        assert_eq!(record.request_id, None);
+        assert_eq!(record.row_count, None);
+        assert!(!record.is_successful_result_scan_candidate());
+        assert_eq!(body["statement_status"], "unknown");
+        assert!(body["accepted_by_snowflake"].is_null());
+        assert_eq!(body["error"]["scope"], "observation");
+        assert_eq!(body["error"]["code"], "FSNOW-5004");
+        assert_eq!(body["statements_submitted"], 0);
+        assert!(body.get("result_completeness").is_none());
+        assert!(
+            body["error"]["crashpack"]["artifact_path"]
+                .as_str()
+                .is_some()
+        );
+        Ok(())
+    }
 
     #[test]
     fn rfc3339_matches_known_instants() {

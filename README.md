@@ -595,12 +595,56 @@ fsnow dataset profile events_daily --json
 | `fsnow query run --dataset <id> ... --json` | Dataset mode: plan as above, then execute live with the same bindings |
 | `fsnow query write --profile <profile> --sql <sql> [--dry-run \| --confirm <token>] --json` | Execute a mutation; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
 | `fsnow query --sql <sql> --profile <profile> --json` | Shorthand that maps to `query run` |
+| `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. No SQL submission or implicit remote cancellation |
+| `fsnow query status <statement-handle> --profile <profile> [--wait-timeout <secs>] --json` | Make one status observation (plus at most one credential refresh/retry). Running is `ok:true`, `outcome_kind:partial_success`, `data.status:running`, exit 6; completed returns metadata without downloading further partitions |
 | `fsnow query cancel <statement-handle> --profile <profile> --json` | POST to the SQL API cancel endpoint for a statement handle with the profile's credentials (live feature) |
+
+### Retrieving an existing statement
+
+A SQL API statement handle can be inspected or fetched without its original SQL
+or a local receipt:
+
+```bash
+fsnow query status 01b2c3d4-0000-abcd-0000-000000000001 --profile demo-prod --json
+fsnow query fetch 01b2c3d4-0000-abcd-0000-000000000001 --profile demo-prod --limit 5000 --wait-timeout 120 --json
+```
+
+Both commands require a live build and the profile's credentials; a warehouse
+setting is unnecessary. `query fetch` waits through running responses and reads
+the result partitions. It types numeric, boolean, text, and JSON columns using
+their metadata. Date, time, timestamp, and binary columns retain the original
+wire strings with `json_repr: wire` and a warning, because the original request
+may have supplied custom output formats. `--raw-cells` keeps every column as
+wire strings. A batch handle returns each child's columns and rows in
+order under `data.statements[]`, with the row limit applied to each child.
+`query status` returns the first accepted status and never downloads later
+partitions. Its exit 6 means the statement was observed still running; the MCP
+`query_status` tool returns that observation as ordinary content. The companion
+MCP tool is `query_fetch`.
+
+`--wait-timeout` bounds this entire local observation, including batch children
+and partition downloads (default 60 seconds, range 1–86400). The profile's poll
+quota and aggregate result-byte cap also apply. Original SQL, session, request
+ID, execution duration, and historical credit cost are unknown; the response
+and receipt keep those distinctions explicit. These commands do not probe a
+warehouse rate, submit `RESULT_SCAN`, or change the original statement timeout.
+
+Stopping the wait, cancelling the local request, or encountering an error leaves
+the remote statement untouched. Use `query status` or `query fetch` again with
+the same handle to continue, or explicitly run `query cancel` to request remote
+cancellation. Observation receipts record zero submitted statements and use
+`running`, `observed_completed`, or `observation_failed` states. They are not
+eligible for `receipt refetch`'s execution-age check; their timestamp records
+when the result was observed, not when it originally ran.
+
+The protocol follows Snowflake's [SQL API reference](https://docs.snowflake.com/en/developer-guide/sql-api/reference).
 
 ### Result cells
 
-`query run` (raw SQL and dataset mode), the MCP `query_run` tool and the
-`query write` result carry `row_encoding: "typed.v1"`. Each column in
+`query run` (raw SQL and dataset mode), `query fetch`, their MCP tools, and the
+`query write` result carry `row_encoding: "typed.v1"` by default. Existing-handle
+fetches preserve format-dependent columns as wire strings as described above.
+Each column in
 `data.columns` has its `type`, `precision`, `scale`, `nullable` and a
 `json_repr` that holds for every cell of the column:
 

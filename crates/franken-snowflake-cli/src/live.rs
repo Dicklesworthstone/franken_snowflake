@@ -102,7 +102,10 @@ use crate::{
     json_object, json_object_owned, json_string, option_json,
 };
 
+mod handle_query;
 mod parquet_export;
+
+pub(crate) use handle_query::run_query_handle_outcome;
 
 /// Poll budget if a profile does not override `<PREFIX>_MAX_POLLS`.
 const DEFAULT_MAX_POLLS: u32 = 120;
@@ -403,9 +406,11 @@ pub fn run_batch_query_outcome(
                 format,
                 request_id,
                 profile,
+                "query.run",
+                "fsnow.query.run.v2",
                 &parent,
                 &results,
-                statements,
+                Some(statements),
                 emit_cap,
                 RowEncoding::from_raw_cells(options.raw_cells),
                 receipt_hash.clone(),
@@ -540,9 +545,11 @@ fn batch_success(
     format: OutputFormat,
     request_id: String,
     profile: String,
+    command_id: &'static str,
+    output_contract_id: &'static str,
     parent: &LiveRows,
     results: &[LiveRows],
-    statements: &[&str],
+    statements: Option<&[&str]>,
     emit_cap: usize,
     encoding: RowEncoding,
     receipt_hash: Option<String>,
@@ -567,7 +574,7 @@ fn batch_success(
                 rows.total_rows, rows.fetched_partitions, rows.partition_count
             )));
         }
-        let statement = statements.get(index).copied().unwrap_or_default();
+        let statement = statements.and_then(|statements| statements.get(index).copied());
         entries.push(json_object(vec![
             ("index", Json::Number(index as i64)),
             (
@@ -576,7 +583,9 @@ fn batch_success(
             ),
             (
                 "sql_preview_redacted",
-                json_string(crate::compact_sql(&redact(statement))),
+                statement.map_or(Json::Null, |sql| {
+                    json_string(crate::compact_sql(&redact(sql)))
+                }),
             ),
             ("columns", projected.columns),
             ("rows", projected.rows),
@@ -599,14 +608,14 @@ fn batch_success(
         ("row_emit_cap", Json::Number(emit_cap as i64)),
         (
             "sql_api_request_id",
-            json_string(parent.sql_api_request_id.clone()),
+            known_request_id(&parent.sql_api_request_id),
         ),
     ]);
     let mut envelope = base_envelope(
         true,
         completeness.outcome_kind(),
-        "query.run",
-        "fsnow.query.run.v2",
+        command_id,
+        output_contract_id,
         request_id,
         data,
     );
@@ -1770,18 +1779,10 @@ pub fn run_query_cancel_outcome(
             error,
         )
     };
-    if statement_handle.is_empty()
-        || statement_handle.len() > 128
-        || !statement_handle
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-    {
-        return fail(&SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            "statement handle must be 1-128 ASCII letters, digits, or dashes",
-        ));
+    if let Err(error) = crate::query_options::validate_statement_handle(&statement_handle) {
+        return fail(&error);
     }
-    let conn = match LiveConn::resolve(&profile, &SessionOverrides::default()) {
+    let conn = match LiveConn::resolve_for_handle(&profile) {
         Ok(conn) => conn.tagged("query.cancel", &request_id),
         Err(error) => return fail(&error),
     };
@@ -3686,6 +3687,20 @@ impl LiveConn {
     }
 
     fn resolve(profile: &str, overrides: &SessionOverrides) -> Result<Self, SnowflakeError> {
+        Self::resolve_inner(profile, overrides, true)
+    }
+
+    /// An existing statement's GET endpoint needs credentials, not a new
+    /// warehouse/session. It cannot alter the original execution settings.
+    fn resolve_for_handle(profile: &str) -> Result<Self, SnowflakeError> {
+        Self::resolve_inner(profile, &SessionOverrides::default(), false)
+    }
+
+    fn resolve_inner(
+        profile: &str,
+        overrides: &SessionOverrides,
+        require_warehouse: bool,
+    ) -> Result<Self, SnowflakeError> {
         #[cfg(test)]
         if let Some(conn) = test_support::scripted_conn(profile, overrides) {
             return Ok(conn);
@@ -3716,7 +3731,7 @@ impl LiveConn {
         if auth_lane.is_none() {
             missing.push(name(&prefix, "AUTH"));
         }
-        if warehouse.is_none() {
+        if require_warehouse && warehouse.is_none() {
             missing.push(name(&prefix, "WAREHOUSE"));
         }
 
@@ -4142,15 +4157,14 @@ async fn cancel_on_flags<T>(
     }
 }
 
-/// Tell the person at the terminal what the first signal does: the statement
-/// is being cancelled (a write still being submitted waits for Snowflake's
-/// answer first; a read does not, bead bsrp), and a second signal exits at
-/// once. Stderr only; stdout keeps the envelope.
+/// The first signal stops the local request and waits for its cleanup policy.
+/// Owned statements may require remote cancellation; passive observations do
+/// not. A second signal exits at once. Stdout keeps the envelope.
 fn signal_notice(signal: &str) {
     use std::io::Write as _;
     let _ = writeln!(
         std::io::stderr().lock(),
-        "{signal}: cancelling the statement (a write still being submitted waits for Snowflake's answer first); send it again to exit at once"
+        "{signal}: stopping the request and awaiting required cleanup (an in-flight write may wait for Snowflake's answer); send it again to exit at once"
     );
 }
 
@@ -4185,7 +4199,6 @@ struct RunObserver {
 }
 
 impl RunObserver {
-    #[cfg(test)]
     fn new(progress: bool) -> Self {
         Self {
             started: Instant::now(),
@@ -4221,7 +4234,12 @@ impl DriverObserver for RunObserver {
             DriverEvent::Submitted {
                 statement_handle: Some(handle),
                 ..
-            } => self.facts.statement_handle = Some(handle.clone()),
+            }
+            | DriverEvent::Attached {
+                statement_handle: handle,
+            } => {
+                self.facts.statement_handle = Some(handle.clone());
+            }
             DriverEvent::RemoteCancel {
                 statement_handle,
                 acknowledged,
@@ -4248,6 +4266,10 @@ impl DriverObserver for RunObserver {
 
 fn progress_line(event: &DriverEvent, elapsed_ms: u64) -> String {
     let value = match event {
+        DriverEvent::Attached { statement_handle } => serde_json::json!({
+            "event": "attached", "statement_handle": statement_handle,
+            "passive": true, "elapsed_ms": elapsed_ms,
+        }),
         DriverEvent::Submitted {
             statement_handle,
             running,
@@ -5339,6 +5361,9 @@ fn into_rows(done: CompletedStatement, stats: DriverStats, sql_api_request_id: S
 enum RowEncoding {
     /// `typed.v1`: one JSON representation per column, chosen from its rowType.
     Typed,
+    /// `typed.v1` for an existing handle: original temporal and binary output
+    /// formats are unknown, so those columns retain their wire strings.
+    Observed,
     /// `jsonv2.wire`: the SQL API strings as received (`--raw-cells`).
     Wire,
 }
@@ -5348,9 +5373,17 @@ impl RowEncoding {
         if raw_cells { Self::Wire } else { Self::Typed }
     }
 
+    fn for_observation(raw_cells: bool) -> Self {
+        if raw_cells {
+            Self::Wire
+        } else {
+            Self::Observed
+        }
+    }
+
     fn token(self) -> &'static str {
         match self {
-            Self::Typed => TYPED_ROW_ENCODING,
+            Self::Typed | Self::Observed => TYPED_ROW_ENCODING,
             Self::Wire => WIRE_ROW_ENCODING,
         }
     }
@@ -5386,7 +5419,29 @@ fn project_rows(rows: &LiveRows, returned: usize, encoding: RowEncoding) -> Proj
         let wire = |row: &Vec<Option<String>>| row.get(index).cloned().flatten();
         let typed = match encoding {
             RowEncoding::Wire => None,
-            RowEncoding::Typed => match shown
+            // SQL API output parameters may replace the normal epoch/hex
+            // encodings. A numeric-looking custom date or BASE64 value can
+            // decode successfully under the wrong convention. Choose from
+            // the codec's representation so type aliases follow this rule.
+            // https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses
+            RowEncoding::Observed
+                if matches!(
+                    codec.json_repr(),
+                    JsonRepr::Date
+                        | JsonRepr::Time
+                        | JsonRepr::TimestampNtz
+                        | JsonRepr::TimestampUtc
+                        | JsonRepr::TimestampOffset
+                        | JsonRepr::Hex
+                ) =>
+            {
+                warnings.push(json_string(format!(
+                    "column `{}` ({}): the original statement's output format is unknown; the column keeps the jsonv2 wire strings",
+                    column.name, column.type_name
+                )));
+                None
+            }
+            RowEncoding::Typed | RowEncoding::Observed => match shown
                 .iter()
                 .map(|row| codec.decode(wire(row).as_deref()).map(Json::from_serde))
                 .collect::<Result<Vec<_>, _>>()
@@ -5441,6 +5496,15 @@ fn project_rows(rows: &LiveRows, returned: usize, encoding: RowEncoding) -> Proj
     }
 }
 
+/// Existing-handle retrieval cannot recover the original submission ID.
+fn known_request_id(request_id: &str) -> Json {
+    if request_id.is_empty() {
+        Json::Null
+    } else {
+        json_string(request_id)
+    }
+}
+
 /// Build a `data_source = "live"` success envelope carrying assembled rows. The
 /// rows are projected positionally (matching the `columns` order, the jsonv2
 /// shape) and capped at `emit_cap` with an explicit `truncated` flag.
@@ -5479,7 +5543,7 @@ fn rows_success(
         ("truncated", Json::Bool(truncated)),
         (
             "sql_api_request_id",
-            json_string(rows.sql_api_request_id.clone()),
+            known_request_id(&rows.sql_api_request_id),
         ),
     ]);
 
@@ -6860,9 +6924,11 @@ mod tests {
             OutputFormat::Json,
             "req-batch-prefix".to_owned(),
             "batch-completeness".to_owned(),
+            "query.run",
+            "fsnow.query.run.v2",
             &parent,
             &results,
-            &["select id from first_result", "select 7"],
+            Some(&["select id from first_result", "select 7"]),
             2,
             RowEncoding::Typed,
             receipt_hash,
@@ -9229,6 +9295,130 @@ mod tests {
         let warning = crate::render_json(&degraded.warnings[0]);
         assert!(warning.contains("EVENT_DATE"), "{warning}");
         assert!(!warning.contains("not-a-day-count"), "{warning}");
+    }
+
+    #[test]
+    fn observed_rows_keep_unknown_output_formats_on_the_wire() {
+        let columns = [
+            ("DAY", "DATE"),
+            ("CLOCK", "TIME"),
+            ("LOCAL_TS", "TIMESTAMP_NTZ"),
+            ("UTC_TS", "TIMESTAMP_LTZ"),
+            ("OFFSET_TS", "TIMESTAMP_TZ"),
+            ("DATETIME_ALIAS", "DATETIME"),
+            ("BYTES", "BINARY"),
+            ("BINARY_ALIAS", "VARBINARY(32)"),
+            ("SMALL", "NUMBER(9,0)"),
+            ("EXACT", "DECIMAL(38,2)"),
+            ("FLOATING", "DOUBLE PRECISION"),
+            ("FLAG", "BOOLEAN"),
+            ("DOCUMENT", "VARIANT"),
+            ("LITERAL_NULL", "VARCHAR"),
+            ("PLACE", "GEOGRAPHY"),
+        ];
+        // These temporal strings also parse as epoch counts; FACE and DEAD
+        // are valid both as hex and as BASE64. A successful normal decode is
+        // not evidence of the original statement's chosen output format.
+        let source = vec![
+            Some("20261201"),
+            Some("012345"),
+            Some("20261201"),
+            Some("20261201"),
+            Some("20261201 1440"),
+            Some("20261201"),
+            Some("FACE"),
+            Some("DEAD"),
+            Some("42"),
+            Some("12345678901234567.89"),
+            Some("1.25"),
+            Some("true"),
+            Some(r#"{"k":1}"#),
+            Some("null"),
+            Some("POINT(1 2)"),
+        ];
+        let source_rows = vec![source.clone(), vec![None; columns.len()]];
+        let mut rows = into_rows(
+            completed("observed-formats", &columns, &source_rows),
+            DriverStats::default(),
+            String::new(),
+        );
+        rows.columns[8].precision = Some(9);
+        rows.columns[8].scale = Some(0);
+        rows.columns[9].precision = Some(38);
+        rows.columns[9].scale = Some(2);
+        let parse = |json: &Json| -> serde_json::Value {
+            serde_json::from_str(&crate::render_json(json)).expect("projected JSON")
+        };
+        for (index, column) in rows.columns.iter().take(8).enumerate() {
+            let codec = ColumnCodec::new(&column.type_name, None, None);
+            assert!(codec.decode(source[index]).is_ok(), "{}", column.name);
+        }
+
+        let observed = project_rows(&rows, 2, RowEncoding::for_observation(false));
+        assert_eq!(
+            RowEncoding::for_observation(false).token(),
+            TYPED_ROW_ENCODING
+        );
+        let projected = parse(&observed.rows);
+        let metadata = parse(&observed.columns);
+        for index in 0..8 {
+            assert_eq!(projected[0][index], source[index].expect("fixture value"));
+            assert_eq!(metadata[index]["json_repr"], "wire");
+        }
+        assert_eq!(projected[0][8], 42);
+        assert_eq!(metadata[8]["json_repr"], "integer");
+        assert_eq!(projected[0][9], "12345678901234567.89");
+        assert_eq!(metadata[9]["json_repr"], "decimal_string");
+        assert_eq!(projected[0][10], 1.25);
+        assert_eq!(projected[0][11], true);
+        assert_eq!(projected[0][12], serde_json::json!({"k": 1}));
+        assert_eq!(projected[0][13], "null", "never guess SQL NULL from text");
+        assert_eq!(projected[0][14], "POINT(1 2)");
+        assert_eq!(
+            projected[1],
+            serde_json::json!(vec![None::<String>; columns.len()])
+        );
+        assert_eq!(
+            observed.warnings.len(),
+            8,
+            "one warning per affected column"
+        );
+        for (index, warning) in observed.warnings.iter().enumerate() {
+            let warning = crate::render_json(warning);
+            assert!(warning.contains(columns[index].0), "{warning}");
+            assert!(warning.contains("output format is unknown"), "{warning}");
+            assert!(
+                !warning.contains(source[index].expect("fixture value")),
+                "{warning}"
+            );
+        }
+
+        let wire = project_rows(&rows, 2, RowEncoding::for_observation(true));
+        assert_eq!(
+            RowEncoding::for_observation(true).token(),
+            WIRE_ROW_ENCODING
+        );
+        assert_eq!(parse(&wire.rows), serde_json::json!(source_rows));
+        assert!(wire.warnings.is_empty());
+        assert!(
+            parse(&wire.columns)
+                .as_array()
+                .expect("columns")
+                .iter()
+                .all(|column| column["json_repr"] == "wire")
+        );
+
+        // Independent types retain the existing whole-column fallback too.
+        rows.rows[1][8] = Some("private-invalid-integer".to_owned());
+        let fallback = project_rows(&rows, 2, RowEncoding::Observed);
+        assert_eq!(parse(&fallback.rows)[0][8], "42");
+        assert_eq!(parse(&fallback.columns)[8]["json_repr"], "wire");
+        assert_eq!(parse(&fallback.rows)[0][11], true);
+        assert_eq!(fallback.warnings.len(), 9);
+        assert!(
+            !crate::render_json(fallback.warnings.last().expect("fallback warning"))
+                .contains("private-invalid-integer")
+        );
     }
 
     /// Reality-check bead C1: typed rows match the published JSON Schema

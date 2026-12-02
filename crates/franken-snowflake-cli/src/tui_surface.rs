@@ -427,6 +427,9 @@ fn progress_tick_with_polls(
         }
     };
     match event {
+        DriverEvent::Attached { statement_handle } => {
+            Some(tick(Some(statement_handle.clone()), None, 0, 0))
+        }
         DriverEvent::Submitted {
             statement_handle, ..
         } => Some(tick(statement_handle.clone(), None, 0, 0)),
