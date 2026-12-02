@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use franken_snowflake_export::{
     ExportByteSink, ExportColumn, ExportError, ExportLogEvent, ExportReceipt, ExportResult,
-    LocalExportInput, ResultPartition, StreamingTextExport, TextCompression, TextFormat,
-    export_csv, export_jsonl, gzip_decompress,
+    LocalExportInput, RawResultPartition, ResultPartition, StreamingTextExport, TextCompression,
+    TextFormat, export_csv, export_csv_raw, export_jsonl, export_jsonl_raw, gzip_decompress,
 };
 
 fn fixture() -> LocalExportInput {
@@ -94,6 +94,190 @@ fn gzip_text_exports_preserve_cells_and_hash_the_complete_encoded_file() -> Resu
         assert_eq!(
             encoded_files[0], encoded_files[1],
             "batch representation must not change gzip bytes"
+        );
+    }
+    Ok(())
+}
+
+fn assert_text_export_paths(
+    input: &LocalExportInput,
+    format: TextFormat,
+    expected: &[u8],
+) -> Result<(), String> {
+    let owned = match format {
+        TextFormat::Csv => export_csv(input, "out", 7),
+        TextFormat::Jsonl => export_jsonl(input, "out", 7),
+    }
+    .map_err(|error| error.to_string())?;
+    assert_eq!(owned.bytes, expected);
+    let partition_bytes = input
+        .partitions
+        .iter()
+        .map(|partition| serde_json::to_vec(&partition.rows))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let raw: Vec<_> = input
+        .partitions
+        .iter()
+        .zip(&partition_bytes)
+        .map(|(partition, bytes)| RawResultPartition::new(partition.index, bytes))
+        .collect();
+    let raw_artifact = match format {
+        TextFormat::Csv => export_csv_raw(&input.columns, raw.iter().copied(), "out", 7),
+        TextFormat::Jsonl => export_jsonl_raw(&input.columns, raw.iter().copied(), "out", 7),
+    }
+    .map_err(|error| error.to_string())?;
+    assert_eq!(raw_artifact.bytes, expected);
+    assert_eq!(
+        raw_artifact.receipt.content_address,
+        owned.receipt.content_address
+    );
+
+    for compression in [TextCompression::None, TextCompression::Gzip] {
+        for raw in [false, true] {
+            let mut writer = StreamingTextExport::with_compression(
+                format,
+                input.columns.clone(),
+                Vec::new(),
+                compression,
+            )
+            .map_err(|error| error.to_string())?;
+            for (partition, bytes) in input.partitions.iter().zip(&partition_bytes) {
+                if raw {
+                    writer.write_raw_partition(bytes)
+                } else {
+                    writer.write_rows(&partition.rows)
+                }
+                .map_err(|error| error.to_string())?;
+            }
+            let (bytes, receipt, _) = writer.finish("out", 7).map_err(|error| error.to_string())?;
+            receipt
+                .content_address
+                .verify(&bytes)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(receipt.row_count, owned.receipt.row_count);
+            let decoded = match compression {
+                TextCompression::None => bytes,
+                TextCompression::Gzip => {
+                    gzip_decompress(&bytes).map_err(|error| error.to_string())?
+                }
+            };
+            assert_eq!(decoded, expected, "{format:?} {compression:?} raw={raw}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn jsonl_pretty_cells_keep_one_record_and_exact_tokens_in_every_text_path() -> Result<(), String> {
+    let variant = r#"{
+        "z": 99999999999999999999999999999999999999,
+        "a": 12345678901234567890.1200,
+        "e": 1.234567890123456789e+20,
+        "text": " keep  spaces\tand\nline 雪 ",
+        "slash": "\\",
+        "quote": "\"",
+        "both": "\\\""
+    }"#;
+    let object = "\r\n{ \t\"b\": 2,\r\n \"a\": -0.00 }\t";
+    let array = "[\n 1,\r\n true, { \"text\": \" space  \\u0020\" }\n]";
+    let input = LocalExportInput::new(
+        vec![
+            ExportColumn::new("v", "VARIANT"),
+            ExportColumn::new("o", "OBJECT"),
+            ExportColumn::new("a", "ARRAY"),
+        ],
+        vec![
+            ResultPartition::new(
+                0,
+                vec![vec![
+                    Some(variant.into()),
+                    Some(object.into()),
+                    Some(array.into()),
+                ]],
+            ),
+            ResultPartition::new(
+                1,
+                vec![
+                    vec![
+                        Some(" \r\n null \t".into()),
+                        Some("{\n}".into()),
+                        Some("[\r\n]".into()),
+                    ],
+                    vec![None, None, None],
+                ],
+            ),
+        ],
+    );
+    let expected = concat!(
+        r#"{"v":{"z":99999999999999999999999999999999999999,"a":12345678901234567890.1200,"e":1.234567890123456789e+20,"text":" keep  spaces\tand\nline 雪 ","slash":"\\","quote":"\"","both":"\\\""},"o":{"b":2,"a":-0.00},"a":[1,true,{"text":" space  \u0020"}]}"#,
+        "\n",
+        "{\"v\":null,\"o\":{},\"a\":[]}\n",
+        "{\"v\":null,\"o\":null,\"a\":null}\n",
+    );
+    assert_text_export_paths(&input, TextFormat::Jsonl, expected.as_bytes())?;
+    assert_eq!(expected.lines().count(), 3);
+    for line in expected.lines() {
+        serde_json::from_str::<serde::de::IgnoredAny>(line).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn csv_empty_strings_remain_distinct_from_null_in_every_text_path() -> Result<(), String> {
+    let input = LocalExportInput::new(
+        vec![
+            ExportColumn::new("a", "TEXT"),
+            ExportColumn::new("b", "TEXT"),
+            ExportColumn::new("c", "TEXT"),
+        ],
+        vec![
+            ResultPartition::new(
+                0,
+                vec![
+                    vec![None, Some(String::new()), Some(" ".into())],
+                    vec![Some(String::new()), None, Some("\\N".into())],
+                ],
+            ),
+            ResultPartition::new(
+                1,
+                vec![
+                    vec![
+                        Some(",".into()),
+                        Some("\"".into()),
+                        Some("line\r\nbreak".into()),
+                    ],
+                    vec![
+                        Some(String::new()),
+                        Some(String::new()),
+                        Some(String::new()),
+                    ],
+                ],
+            ),
+        ],
+    );
+    let expected = b"a,b,c\n,\"\", \n\"\",,\\N\n\",\",\"\"\"\",\"line\r\nbreak\"\n\"\",\"\",\"\"\n";
+    assert_text_export_paths(&input, TextFormat::Csv, expected)
+}
+
+#[test]
+fn jsonl_compaction_refuses_invalid_cells_before_removing_whitespace() -> Result<(), String> {
+    for invalid in [
+        "1 2",
+        "null\ntrue",
+        "{\"a\":1 2}",
+        "[1,]",
+        "\"bad\nstring\"",
+    ] {
+        let columns = vec![ExportColumn::new("v", "VARIANT")];
+        let rows = vec![vec![Some(invalid.to_owned())]];
+        let input =
+            LocalExportInput::new(columns.clone(), vec![ResultPartition::new(0, rows.clone())]);
+        assert!(export_jsonl(&input, "invalid", 7).is_err(), "{invalid:?}");
+        let bytes = serde_json::to_vec(&rows).map_err(|error| error.to_string())?;
+        assert!(
+            export_jsonl_raw(&columns, [RawResultPartition::new(0, &bytes)], "invalid", 7).is_err(),
+            "{invalid:?}"
         );
     }
     Ok(())

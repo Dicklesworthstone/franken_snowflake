@@ -8090,7 +8090,7 @@ mod tests {
             let decoded =
                 franken_snowflake_export::gzip_decompress(&bytes).map_err(|e| e.to_string())?;
             if format == "csv" {
-                assert_eq!(decoded, b"DATE,NAME\n2020-01-01,alpha\n,\n");
+                assert_eq!(decoded, b"DATE,NAME\n2020-01-01,alpha\n,\"\"\n");
             } else {
                 assert_eq!(decoded, b"{\"DATE\":\"2020-01-01\",\"NAME\":\"alpha\"}\n{\"DATE\":null,\"NAME\":\"\"}\n");
             }

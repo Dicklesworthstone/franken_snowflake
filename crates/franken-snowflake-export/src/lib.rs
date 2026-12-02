@@ -1424,9 +1424,12 @@ mod local {
     }
 
     fn push_csv_field(out: &mut String, value: &str) {
-        let requires_quotes = value
-            .chars()
-            .any(|ch| matches!(ch, ',' | '"' | '\n' | '\r'));
+        // SQL NULL is an unquoted empty field. A present empty string needs
+        // quotes so a reader can distinguish it from that missing value.
+        let requires_quotes = value.is_empty()
+            || value
+                .chars()
+                .any(|ch| matches!(ch, ',' | '"' | '\n' | '\r'));
         if requires_quotes {
             out.push('"');
             for ch in value.chars() {
@@ -1502,19 +1505,39 @@ mod local {
                 Ok(value.to_owned())
             }
             SnowflakeTypeFamily::Number if is_json_number(value) => Ok(value.to_owned()),
-            SnowflakeTypeFamily::SemiStructured => {
-                // Snowflake returns VARIANT/OBJECT/ARRAY cells as already-compact
-                // JSON text. Round-tripping through `serde_json::Value` would
-                // silently corrupt it: without the `arbitrary_precision` feature an
-                // integer beyond u64 (a `NUMBER(38,0)` is routine) collapses to f64
-                // (e.g. `99999999999999999999` -> `1e20`), and without
-                // `preserve_order` object keys are re-sorted. Validate that the cell
-                // is well-formed JSON, then emit the source bytes verbatim.
-                serde_json::from_str::<serde::de::IgnoredAny>(value)?;
-                Ok(value.to_owned())
-            }
+            SnowflakeTypeFamily::SemiStructured => compact_json_cell(value),
             _ => serde_json::to_string(value).map_err(ExportError::from),
         }
+    }
+
+    /// Keep each exported row on one physical JSONL line. Validate before
+    /// removing insignificant JSON whitespace: compaction must not turn an
+    /// invalid value such as `1 2` into a valid one. Avoid a Value round trip so
+    /// number spellings, object key order and string escapes remain exact even
+    /// without serde_json's arbitrary_precision / preserve_order features.
+    fn compact_json_cell(value: &str) -> ExportResult<String> {
+        serde_json::from_str::<serde::de::IgnoredAny>(value)?;
+        let mut compact = String::with_capacity(value.len());
+        let mut in_string = false;
+        let mut escaped = false;
+        for ch in value.chars() {
+            if in_string {
+                compact.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else if ch == '"' {
+                in_string = true;
+                compact.push(ch);
+            } else if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
+                compact.push(ch);
+            }
+        }
+        Ok(compact)
     }
 
     fn schema_hash(columns: &[ExportColumn]) -> ExportResult<String> {
@@ -2113,10 +2136,10 @@ mod tests {
 
     #[test]
     fn jsonl_variant_cells_preserve_key_order_and_large_integers() -> Result<(), String> {
-        // VARIANT/OBJECT/ARRAY cells must be emitted verbatim. Round-tripping
+        // Compact VARIANT/OBJECT/ARRAY cells retain their exact tokens. Round-tripping
         // through `serde_json::Value` (no `arbitrary_precision`/`preserve_order`)
         // would reorder the keys and collapse the `NUMBER(38,0)` `big` value
-        // (> u64) to `1e20`. Emit-raw must keep the source bytes intact.
+        // (> u64) to `1e20`. Whitespace compaction must keep these tokens intact.
         let raw = "{\"z\":1,\"a\":2,\"big\":99999999999999999999,\"dec\":12345678901234567.89}";
         let input = LocalExportInput::new(
             vec![ExportColumn::new("v", "VARIANT")],
