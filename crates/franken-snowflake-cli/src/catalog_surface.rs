@@ -21,7 +21,8 @@ use franken_snowflake_catalog::overlay::{
 };
 use franken_snowflake_catalog::planner::{quote_identifier, quote_qualified_object};
 use franken_snowflake_catalog::search::{
-    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, search_snapshot, search_words,
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit, dataset_search_document, search_snapshot,
+    search_words,
 };
 use franken_snowflake_core::error::SnowflakeErrorCode;
 use franken_snowflake_core::exit::ExitCode as CoreExitCode;
@@ -476,10 +477,19 @@ pub fn catalog_search_outcome(
         Ok(found) => found,
         Err(outcome) => return outcome,
     };
-    let hits = search_snapshot(&snapshot, &query, limit);
     #[cfg(feature = "frankensearch")]
-    let _ = sync_and_query_catalog_frankensearch_index(&profile, &snapshot, &query, limit);
-    let top = hits.first().map(|hit| hit.dataset_id.clone());
+    let search = catalog_search_with_index(
+        &snapshot,
+        &query,
+        limit,
+        sync_and_query_catalog_frankensearch_index(&profile, &snapshot, &query, limit),
+    );
+    #[cfg(not(feature = "frankensearch"))]
+    let search = keyword_catalog_search(&snapshot, &query, limit, None);
+    let top = search
+        .hits
+        .first()
+        .map(|hit| hit.details.dataset_id.clone());
     let mut envelope = base_envelope(
         true,
         "success",
@@ -491,6 +501,8 @@ pub fn catalog_search_outcome(
             ("database", option_json(database)),
             ("schema", option_json(schema)),
             ("query", json_string(query)),
+            ("search_engine", json_string(search.engine)),
+            ("ranked_by", json_string(search.ranked_by)),
             ("snapshot", snapshot_meta_json(&record, "local_store")),
             (
                 "source_snapshot_ids",
@@ -500,14 +512,17 @@ pub fn catalog_search_outcome(
                 "catalog_gaps",
                 json_array(snapshot.gaps.iter().map(Json::from_value).collect()),
             ),
-            ("count", Json::Number(hits.len() as i64)),
+            ("count", Json::Number(search.hits.len() as i64)),
             (
                 "hits",
-                json_array(hits.iter().map(Json::from_value).collect()),
+                json_array(search.hits.iter().map(Json::from_value).collect()),
             ),
         ]),
     );
     envelope.data_source = DATA_SOURCE_CACHE;
+    if let Some(warning) = search.warning {
+        envelope.warnings.push(json_string(warning));
+    }
     envelope.profile_id = Some(profile.clone());
     envelope.safe_next_commands = match top {
         Some(dataset_id) => vec![
@@ -524,33 +539,242 @@ pub fn catalog_search_outcome(
     }
 }
 
+/// Keep the original keyword score and match explanations in the v1 contract;
+/// indexed results expose their actual ordering separately as lexical_score.
+#[derive(serde::Serialize)]
+struct CatalogSearchHit {
+    #[serde(flatten)]
+    details: SearchHit,
+    rank: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lexical_score: Option<f32>,
+    snippet: String,
+}
+
+struct CatalogSearchResults {
+    hits: Vec<CatalogSearchHit>,
+    engine: &'static str,
+    ranked_by: &'static str,
+    warning: Option<String>,
+}
+
+fn keyword_catalog_search(
+    snapshot: &CatalogSnapshot,
+    query: &str,
+    limit: usize,
+    warning: Option<String>,
+) -> CatalogSearchResults {
+    let hits = search_snapshot(snapshot, query, limit)
+        .into_iter()
+        .enumerate()
+        .map(|(rank, details)| CatalogSearchHit {
+            snippet: catalog_hit_snippet(snapshot, &details, query),
+            details,
+            rank: rank + 1,
+            lexical_score: None,
+        })
+        .collect();
+    CatalogSearchResults {
+        hits,
+        engine: "keyword",
+        ranked_by: "score",
+        warning,
+    }
+}
+
+fn catalog_hit_snippet(snapshot: &CatalogSnapshot, hit: &SearchHit, query: &str) -> String {
+    let text = hit.matches.first().map_or_else(
+        || {
+            snapshot.dataset(&hit.dataset_id).map_or_else(
+                || hit.qualified_name.clone(),
+                |dataset| dataset_search_document(snapshot, dataset),
+            )
+        },
+        |matched| matched.text.clone(),
+    );
+    const MAX_CHARS: usize = 240;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<_> = text.chars().collect();
+    if chars.len() <= MAX_CHARS {
+        return text;
+    }
+    let lower: Vec<_> = chars
+        .iter()
+        .flat_map(|character| character.to_lowercase())
+        .collect();
+    let first = (lower.len() == chars.len())
+        .then(|| {
+            search_words(query)
+                .iter()
+                .filter_map(|word| {
+                    let needle: Vec<_> = word.chars().collect();
+                    lower
+                        .windows(needle.len())
+                        .position(|window| window == needle.as_slice())
+                })
+                .min()
+        })
+        .flatten();
+    let start = first.map_or(0, |at| at.saturating_sub(MAX_CHARS / 4));
+    let end = (start + MAX_CHARS).min(chars.len());
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(&chars[start..end]);
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+#[cfg(feature = "frankensearch")]
+fn catalog_search_with_index(
+    snapshot: &CatalogSnapshot,
+    query: &str,
+    limit: usize,
+    indexed: Result<Vec<(String, f32)>, String>,
+) -> CatalogSearchResults {
+    let indexed = indexed.and_then(|mut hits| {
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, score) in &hits {
+            if snapshot.dataset(id).is_none() {
+                return Err("index returned a dataset outside the current catalog scope".to_owned());
+            }
+            if !score.is_finite() || !seen.insert(id.clone()) {
+                return Err("index returned an invalid score or duplicate dataset".to_owned());
+            }
+        }
+        hits.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        hits.truncate(limit.min(MAX_SEARCH_LIMIT));
+        Ok(hits)
+    });
+    let indexed = match indexed {
+        Ok(hits) => hits,
+        Err(error) => {
+            return keyword_catalog_search(
+                snapshot,
+                query,
+                limit,
+                Some(format!(
+                    "Frankensearch catalog search is unavailable ({error}); results use keyword search over the current catalog inventory."
+                )),
+            );
+        }
+    };
+    // Score only the bounded indexed candidates for explanations. Running the
+    // keyword top-k over the whole inventory would omit lower-keyword-score
+    // datasets that BM25 correctly ranked first.
+    let candidates: std::collections::BTreeSet<_> =
+        indexed.iter().map(|(id, _)| id.clone()).collect();
+    let mut selected = snapshot.clone();
+    selected
+        .datasets
+        .retain(|dataset| candidates.contains(&dataset.id));
+    let mut details: std::collections::BTreeMap<_, _> =
+        search_snapshot(&selected, query, MAX_SEARCH_LIMIT)
+            .into_iter()
+            .map(|hit| (hit.dataset_id.clone(), hit))
+            .collect();
+    let hits = indexed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rank, (id, score))| {
+            let dataset = snapshot.dataset(&id)?;
+            let details = details.remove(&id).unwrap_or_else(|| SearchHit {
+                dataset_id: id,
+                qualified_name: format!(
+                    "{}.{}.{}",
+                    dataset.database, dataset.schema, dataset.object
+                ),
+                score: 0,
+                matched_words: 0,
+                matches: Vec::new(),
+            });
+            Some(CatalogSearchHit {
+                snippet: catalog_hit_snippet(snapshot, &details, query),
+                details,
+                rank: rank + 1,
+                lexical_score: Some(score),
+            })
+        })
+        .collect();
+    CatalogSearchResults {
+        hits,
+        engine: "frankensearch_lexical",
+        ranked_by: "lexical_score",
+        warning: None,
+    }
+}
+
 #[cfg(feature = "frankensearch")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CatalogIndexCurrent {
     snapshot_id: String,
+    fingerprint: String,
     version_dir: String,
 }
 
 #[cfg(feature = "frankensearch")]
-fn sanitize_slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().max(1));
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
-            out.push(char::from(byte));
-        } else {
-            out.push('_');
-        }
+fn catalog_index_fingerprint(profile: &str, snapshot: &CatalogSnapshot) -> Result<String, String> {
+    if snapshot
+        .datasets
+        .iter()
+        .any(|dataset| dataset.profile != profile)
+    {
+        return Err("catalog snapshot contains a dataset from another profile".to_owned());
     }
-    if out.is_empty() || out.starts_with('-') {
-        out.insert(0, 's');
-    }
-    out.truncate(64);
-    out
+    let identity = serde_json::to_vec(&("fsnow.catalog.index.v2", profile, snapshot))
+        .map_err(|error| format!("catalog index identity: {error}"))?;
+    Ok(franken_snowflake_cache::ContentAddress::blake3(&identity).digest_hex)
 }
 
-/// Synchronize the per-profile Frankensearch hash+lexical catalog index to
-/// `snapshot.provenance.snapshot_id` (rebuilding when a newer snapshot
-/// supersedes `current.json`) and query the active snapshot index.
+#[cfg(feature = "frankensearch")]
+fn catalog_index_root(profile: &str, fingerprint: &str) -> Result<std::path::PathBuf, String> {
+    let profile_key =
+        franken_snowflake_cache::ContentAddress::blake3(profile.as_bytes()).digest_hex;
+    local_store::data_dir()
+        .map(|dir| {
+            dir.join("catalog-indexes")
+                .join(profile_key)
+                .join(fingerprint)
+        })
+        .ok_or_else(|| "no data directory".to_owned())
+}
+
+#[cfg(feature = "frankensearch")]
+fn current_catalog_index(
+    root: &std::path::Path,
+    snapshot_id: &str,
+    fingerprint: &str,
+) -> Option<std::path::PathBuf> {
+    let current: CatalogIndexCurrent =
+        serde_json::from_slice(&std::fs::read(root.join("current.json")).ok()?).ok()?;
+    // The pointer is local input, not a path authority. A version must be one
+    // UUID-named child of the exact profile + inventory content directory.
+    let suffix = current.version_dir.strip_prefix("version-")?;
+    if current.snapshot_id != snapshot_id
+        || current.fingerprint != fingerprint
+        || suffix.len() != 36
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return None;
+    }
+    let index = root.join(&current.version_dir).join("index");
+    index.is_dir().then_some(index)
+}
+
+/// Search the exact current inventory with Frankensearch's BM25 lexical arm.
+/// Index identity includes the complete scoped snapshot and exact profile;
+/// changed metadata cannot reuse an index even when a snapshot id is reused.
+/// A missing or broken version is rebuilt without modifying existing readers.
 #[cfg(feature = "frankensearch")]
 pub fn sync_and_query_catalog_frankensearch_index(
     profile: &str,
@@ -558,21 +782,26 @@ pub fn sync_and_query_catalog_frankensearch_index(
     query: &str,
     limit: usize,
 ) -> Result<Vec<(String, f32)>, String> {
-    use franken_snowflake_catalog::search::dataset_search_document;
     use franken_snowflake_core::guardrails::RightsClass as CoreRightsClass;
     use franken_snowflake_text_indexing::{TextChunk, TextSourceRef};
 
-    let root = local_store::data_dir()
-        .map(|dir| dir.join("catalog-indexes").join(sanitize_slug(profile)))
-        .ok_or_else(|| "no data directory".to_owned())?;
+    let fingerprint = catalog_index_fingerprint(profile, snapshot)?;
+    let root = catalog_index_root(profile, &fingerprint)?;
     let snapshot_id = &snapshot.provenance.snapshot_id;
-    let version_dir = sanitize_slug(snapshot_id);
-    let directory = root.join(&version_dir);
-    let current_path = root.join("current.json");
-    let current_matches = std::fs::read(&current_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<CatalogIndexCurrent>(&bytes).ok())
-        .is_some_and(|cur| cur.snapshot_id == *snapshot_id && cur.version_dir == version_dir);
+    let limit = limit.min(MAX_SEARCH_LIMIT);
+    let mut words = search_words(query);
+    words.sort();
+    words.dedup();
+    if limit == 0 || words.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Catalog search accepts words, not backend query syntax. OR keeps partial
+    // matches visible while BM25 rewards matching multiple terms.
+    let lexical_query = words
+        .iter()
+        .map(|word| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
 
     let mut chunks = Vec::with_capacity(snapshot.datasets.len());
     let mut handle_to_dataset = std::collections::BTreeMap::new();
@@ -592,77 +821,94 @@ pub fn sync_and_query_catalog_frankensearch_index(
         let chunk = TextChunk::new(
             source,
             format!("{}.{}.{}", dataset.database, dataset.schema, dataset.object),
-            u32::try_from(idx).unwrap_or(0),
+            u32::try_from(idx).map_err(|_| "catalog index has too many datasets".to_owned())?,
             doc_text,
             CoreRightsClass::Restricted,
         )
         .with_title(dataset.id.clone());
-        handle_to_dataset.insert(chunk.handle.as_str().to_owned(), dataset.id.clone());
+        if handle_to_dataset
+            .insert(chunk.handle.as_str().to_owned(), dataset.id.clone())
+            .is_some()
+        {
+            return Err("catalog index contains duplicate document handles".to_owned());
+        }
         chunks.push(chunk);
-    }
-
-    let index_dir = directory.join("index");
-    if !current_matches || (!chunks.is_empty() && !index_dir.exists()) {
-        if directory.exists() {
-            let _ = std::fs::remove_dir_all(&directory);
-        }
-        std::fs::create_dir_all(&directory)
-            .map_err(|e| format!("could not create {}: {e}", directory.display()))?;
-        if !chunks.is_empty() {
-            let chunks_ref = &chunks;
-            let index_dir_ref = &index_dir;
-            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-                .build()
-                .map_err(|e| format!("runtime error: {e}"))?;
-            runtime.block_on(async move {
-                let cx = asupersync::Cx::current().ok_or_else(|| "missing Cx".to_owned())?;
-                franken_snowflake_text_indexing::frankensearch_adapter::build_hash_lexical_index(
-                    &cx,
-                    index_dir_ref,
-                    chunks_ref,
-                )
-                .await
-                .map_err(|e| format!("catalog index build failed: {e}"))
-            })?;
-        }
-        let pointer = serde_json::to_vec(&CatalogIndexCurrent {
-            snapshot_id: snapshot_id.clone(),
-            version_dir: version_dir.clone(),
-        })
-        .map_err(|e| e.to_string())?;
-        let staged = root.join(format!("current.json.{version_dir}.tmp"));
-        std::fs::write(&staged, &pointer).map_err(|e| e.to_string())?;
-        std::fs::rename(&staged, &current_path).map_err(|e| e.to_string())?;
     }
 
     if chunks.is_empty() {
         return Ok(Vec::new());
     }
-
-    let owned_query = query.to_owned();
     let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .build()
-        .map_err(|e| format!("runtime error: {e}"))?;
-    let (results, _metrics) = runtime.block_on(async move {
+        .map_err(|error| format!("runtime error: {error}"))?;
+    let query_index = |index_dir: &std::path::Path| {
+        runtime.block_on(async {
+            let cx = asupersync::Cx::current().ok_or_else(|| "missing Cx".to_owned())?;
+            let results =
+                franken_snowflake_text_indexing::frankensearch_adapter::query_lexical_index(
+                    &cx,
+                    index_dir,
+                    &lexical_query,
+                    limit,
+                )
+                .await
+                .map_err(|error| format!("catalog index query failed: {error}"))?;
+            let mut seen = std::collections::BTreeSet::new();
+            results
+                .into_iter()
+                .map(|result| {
+                    let dataset_id =
+                        handle_to_dataset
+                            .get(result.doc_id.as_str())
+                            .ok_or_else(|| {
+                                "catalog index returned a document outside the current inventory"
+                                    .to_owned()
+                            })?;
+                    if !result.score.is_finite() || !seen.insert(dataset_id.clone()) {
+                        return Err(
+                            "catalog index returned an invalid BM25 score or duplicate dataset"
+                                .to_owned(),
+                        );
+                    }
+                    Ok((dataset_id.clone(), result.score))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+    };
+    if let Some(index_dir) = current_catalog_index(&root, snapshot_id, &fingerprint)
+        && let Ok(hits) = query_index(&index_dir)
+    {
+        return Ok(hits);
+    }
+
+    // Build into a fresh immutable version. Parallel readers keep their index;
+    // a failed build leaves the previous pointer untouched and is retried by a
+    // future search. Only a successfully queried version becomes current.
+    std::fs::create_dir_all(&root).map_err(|error| format!("catalog index directory: {error}"))?;
+    let version_dir = format!("version-{}", local_store::random_id()?);
+    let directory = root.join(&version_dir);
+    std::fs::create_dir(&directory).map_err(|error| format!("catalog index version: {error}"))?;
+    let index_dir = directory.join("index");
+    runtime.block_on(async {
         let cx = asupersync::Cx::current().ok_or_else(|| "missing Cx".to_owned())?;
-        franken_snowflake_text_indexing::frankensearch_adapter::query_hash_lexical_index(
-            &cx,
-            &index_dir,
-            &owned_query,
-            limit,
+        franken_snowflake_text_indexing::frankensearch_adapter::build_hash_lexical_index(
+            &cx, &index_dir, &chunks,
         )
         .await
-        .map_err(|e| format!("catalog index query failed: {e}"))
+        .map_err(|error| format!("catalog index build failed: {error}"))
     })?;
-
-    Ok(results
-        .into_iter()
-        .filter_map(|r| {
-            handle_to_dataset
-                .get(r.doc_id.as_str())
-                .map(|dataset_id| (dataset_id.clone(), r.score))
-        })
-        .collect())
+    let hits = query_index(&index_dir)?;
+    let pointer = serde_json::to_vec(&CatalogIndexCurrent {
+        snapshot_id: snapshot_id.clone(),
+        fingerprint,
+        version_dir: version_dir.clone(),
+    })
+    .map_err(|error| format!("catalog index pointer: {error}"))?;
+    let staged = root.join(format!("current.{version_dir}.tmp"));
+    std::fs::write(&staged, pointer).map_err(|error| format!("catalog index pointer: {error}"))?;
+    std::fs::rename(&staged, root.join("current.json"))
+        .map_err(|error| format!("catalog index publish: {error}"))?;
+    Ok(hits)
 }
 
 // ---------------------------------------------------------------------------
@@ -3620,20 +3866,20 @@ mod dataset_identity_tests {
     }
 }
 
-#[cfg(all(test, feature = "frankensearch"))]
-mod frankensearch_catalog_tests {
+#[cfg(test)]
+mod catalog_search_tests {
     use super::*;
     use franken_snowflake_catalog::model::{
         DataSourceClass, DatasetKind, Provenance, ProvenanceSource, RightsClass,
     };
 
-    fn snapshot_with_comment(snapshot_id: &str, comment: &str) -> CatalogSnapshot {
+    fn snapshot_with_comment(profile: &str, snapshot_id: &str, comment: &str) -> CatalogSnapshot {
         let prov = Provenance {
             source: ProvenanceSource::Fixture,
             data_source: DataSourceClass::Fixture,
             snapshot_id: snapshot_id.to_owned(),
             discovered_at: "2026-10-14T00:00:00Z".to_owned(),
-            profile_fingerprint: "profile:demo".to_owned(),
+            profile_fingerprint: format!("profile:{profile}"),
             object_fingerprint: "snowflake-scope:DB.PUBLIC.*".to_owned(),
             command_id: "catalog.scan".to_owned(),
             trace_id: "trace".to_owned(),
@@ -3642,7 +3888,7 @@ mod frankensearch_catalog_tests {
         let mut snap = CatalogSnapshot::empty(prov.clone());
         snap.datasets.push(DatasetManifest {
             id: "db_public_events".to_owned(),
-            profile: "demo".to_owned(),
+            profile: profile.to_owned(),
             database: "DB".to_owned(),
             schema: "PUBLIC".to_owned(),
             object: "EVENTS".to_owned(),
@@ -3659,25 +3905,315 @@ mod frankensearch_catalog_tests {
         snap
     }
 
+    #[cfg(feature = "frankensearch")]
+    fn ranking_snapshot(profile: &str) -> CatalogSnapshot {
+        let mut snapshot = snapshot_with_comment(profile, "ranking", &"padding ".repeat(200));
+        snapshot.datasets[0].id = "named".to_owned();
+        snapshot.datasets[0].object = "LEDGER".to_owned();
+        let mut described = snapshot.datasets[0].clone();
+        described.id = "described".to_owned();
+        described.object = "EVENTS".to_owned();
+        described.description = Some("daily ledger ledger ledger ledger".to_owned());
+        snapshot.datasets.push(described);
+        snapshot
+    }
+
     #[test]
-    fn frankensearch_catalog_index_rebuilds_on_superseded_snapshot() {
-        let profile = format!("cat-idx-{}", local_store::now_unix_ms());
-        let snap1 = snapshot_with_comment("snap-one", "daily ledger reconciliation");
-        let hits1 =
-            sync_and_query_catalog_frankensearch_index(&profile, &snap1, "ledger", 5).expect("v1");
+    fn keyword_search_keeps_matches_and_bounded_unicode_snippets() {
+        let mut snapshot = snapshot_with_comment(
+            "keyword",
+            "keyword",
+            &format!(
+                "{} ledger reconciliation {}",
+                "界".repeat(300),
+                "尾".repeat(300)
+            ),
+        );
+        snapshot.datasets[0].object = "EVENTS".to_owned();
+        let search = keyword_catalog_search(&snapshot, "ledger", 5, None);
+        assert_eq!(search.engine, "keyword");
+        assert_eq!(search.ranked_by, "score");
+        assert!(search.warning.is_none());
+        assert_eq!(search.hits.len(), 1);
+        let hit = &search.hits[0];
+        assert_eq!(hit.rank, 1);
+        assert!(hit.lexical_score.is_none());
+        assert_eq!(
+            hit.details.matches[0].field,
+            franken_snowflake_catalog::search::SearchField::Description
+        );
+        assert!(hit.snippet.contains("ledger reconciliation"));
+        assert!(hit.snippet.chars().count() <= 242);
+        assert_eq!(hit.details.qualified_name, "DB.PUBLIC.EVENTS");
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn indexed_ranking_controls_top_k_and_retains_lower_keyword_matches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = ranking_snapshot("ranked");
+        // The relevant lexical candidate falls outside the keyword top 100.
+        for index in 0..MAX_SEARCH_LIMIT {
+            let mut named = snapshot.datasets[0].clone();
+            named.id = format!("named-{index:03}");
+            snapshot.datasets.push(named);
+        }
+        assert!(
+            search_snapshot(&snapshot, "ledger", MAX_SEARCH_LIMIT)
+                .iter()
+                .all(|hit| hit.dataset_id != "described")
+        );
+        let indexed = catalog_search_with_index(
+            &snapshot,
+            "ledger",
+            1,
+            Ok(vec![
+                ("named".to_owned(), 1.0),
+                ("described".to_owned(), 8.5),
+            ]),
+        );
+        assert_eq!(indexed.engine, "frankensearch_lexical");
+        assert_eq!(indexed.ranked_by, "lexical_score");
+        assert!(indexed.warning.is_none());
+        assert_eq!(indexed.hits.len(), 1);
+        let hit = &indexed.hits[0];
+        assert_eq!(hit.details.dataset_id, "described");
+        assert_eq!(hit.lexical_score, Some(8.5));
+        assert_eq!(hit.details.score, 40);
+        assert_eq!(
+            hit.details.matches[0].text,
+            "daily ledger ledger ledger ledger"
+        );
+        assert_eq!(hit.snippet, "daily ledger ledger ledger ledger");
+        let json = serde_json::to_value(hit)?;
+        assert_eq!(json["dataset_id"], "described");
+        assert_eq!(json["score"], 40);
+        assert_eq!(json["lexical_score"], 8.5);
+        assert_eq!(json["rank"], 1);
+
+        let ties = catalog_search_with_index(
+            &snapshot,
+            "daily ledger",
+            2,
+            Ok(vec![
+                ("named".to_owned(), 2.0),
+                ("described".to_owned(), 2.0),
+            ]),
+        );
+        assert_eq!(ties.hits[0].details.dataset_id, "described");
+        assert_eq!(ties.hits[0].details.matched_words, 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn bad_index_results_fall_back_without_leaking_unknown_datasets() {
+        let snapshot = ranking_snapshot("fallback");
+        for indexed in [
+            Err("permission denied".to_owned()),
+            Ok(vec![("another-profile-dataset".to_owned(), 100.0)]),
+            Ok(vec![("named".to_owned(), f32::NAN)]),
+            Ok(vec![("named".to_owned(), f32::INFINITY)]),
+            Ok(vec![("named".to_owned(), 3.0), ("named".to_owned(), 1.0)]),
+        ] {
+            let search = catalog_search_with_index(&snapshot, "ledger", 1, indexed);
+            assert_eq!(search.engine, "keyword");
+            assert_eq!(search.ranked_by, "score");
+            assert!(
+                search
+                    .warning
+                    .as_deref()
+                    .is_some_and(|warning| { warning.contains("results use keyword search") })
+            );
+            assert_eq!(search.hits.len(), 1);
+            assert_eq!(search.hits[0].details.dataset_id, "named");
+            assert!(search.hits[0].lexical_score.is_none());
+        }
+        // A valid empty lexical result is not an engine error or a reason to
+        // return unrelated vector candidates.
+        let empty = catalog_search_with_index(&snapshot, "zeppelin", 5, Ok(Vec::new()));
+        assert_eq!(empty.engine, "frankensearch_lexical");
+        assert!(empty.hits.is_empty());
+        assert!(empty.warning.is_none());
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn catalog_index_identity_binds_exact_profile_scope_and_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let first = ranking_snapshot("prod/a");
+        let first_key = catalog_index_fingerprint("prod/a", &first)?;
+        let mut changed = first.clone();
+        changed.datasets[1].description = Some("different description".to_owned());
+        assert_ne!(first_key, catalog_index_fingerprint("prod/a", &changed)?);
+        let mut scoped = first.clone();
+        scoped.datasets.truncate(1);
+        assert_ne!(first_key, catalog_index_fingerprint("prod/a", &scoped)?);
+        let mut quoted_schema = first.clone();
+        quoted_schema.datasets[0].schema = "Public".to_owned();
+        assert_ne!(
+            first_key,
+            catalog_index_fingerprint("prod/a", &quoted_schema)?
+        );
+        let other_profile = ranking_snapshot("prod_a");
+        let other_key = catalog_index_fingerprint("prod_a", &other_profile)?;
+        assert_ne!(
+            catalog_index_root("prod/a", &first_key)?,
+            catalog_index_root("prod_a", &other_key)?
+        );
+        assert!(catalog_index_fingerprint("prod_a", &first).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn lexical_index_changes_ranking_and_preserves_multiple_term_matches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = format!("catalog-ranking-{}", local_store::random_id()?);
+        let snapshot = ranking_snapshot(&profile);
+        assert_eq!(
+            search_snapshot(&snapshot, "ledger", 1)[0].dataset_id,
+            "named"
+        );
+        let indexed = sync_and_query_catalog_frankensearch_index(&profile, &snapshot, "ledger", 1)?;
+        let results = catalog_search_with_index(&snapshot, "ledger", 1, Ok(indexed));
+        assert_eq!(results.hits[0].details.dataset_id, "described");
+        assert!(
+            results.hits[0]
+                .lexical_score
+                .is_some_and(|score| score > 0.0)
+        );
+
+        let multiple =
+            sync_and_query_catalog_frankensearch_index(&profile, &snapshot, "daily ledger", 10)?;
+        assert_eq!(
+            multiple.len(),
+            2,
+            "partial word matches remain discoverable"
+        );
+        assert_eq!(multiple[0].0, "described");
+        let empty =
+            sync_and_query_catalog_frankensearch_index(&profile, &snapshot, "zeppelin", 10)?;
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn frankensearch_catalog_index_rebuilds_on_superseded_or_changed_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = format!("catalog-stale-{}", local_store::random_id()?);
+        let snap1 = snapshot_with_comment(&profile, "snap-one", "daily ledger reconciliation");
+        let hits1 = sync_and_query_catalog_frankensearch_index(&profile, &snap1, "ledger", 5)?;
         assert_eq!(hits1.len(), 1);
         assert_eq!(hits1[0].0, "db_public_events");
 
-        let snap2 = snapshot_with_comment("snap-two", "daily archive warehouse");
-        let stale =
-            sync_and_query_catalog_frankensearch_index(&profile, &snap2, "ledger", 5).expect("v2");
-        assert!(
-            stale.is_empty(),
-            "superseded snapshot index must not answer: {stale:?}"
+        for id in ["snap-one", "snap-two"] {
+            let snap2 = snapshot_with_comment(&profile, id, "daily archive warehouse");
+            let stale = sync_and_query_catalog_frankensearch_index(&profile, &snap2, "ledger", 5)?;
+            assert!(stale.is_empty(), "superseded metadata answered: {stale:?}");
+            let fresh = sync_and_query_catalog_frankensearch_index(&profile, &snap2, "archive", 5)?;
+            assert_eq!(fresh.len(), 1);
+            assert_eq!(fresh[0].0, "db_public_events");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn scoped_indexes_with_shared_snapshot_id_cannot_answer_for_each_other()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = format!("catalog-scopes-{}", local_store::random_id()?);
+        let full = ranking_snapshot(&profile);
+        let mut scoped = full.clone();
+        scoped.datasets.truncate(1);
+        let full_hits = sync_and_query_catalog_frankensearch_index(&profile, &full, "ledger", 10)?;
+        assert_eq!(full_hits.len(), 2);
+        let scoped_hits =
+            sync_and_query_catalog_frankensearch_index(&profile, &scoped, "ledger", 10)?;
+        assert_eq!(scoped_hits.len(), 1);
+        assert_eq!(scoped_hits[0].0, "named");
+        let reused = sync_and_query_catalog_frankensearch_index(&profile, &full, "ledger", 10)?;
+        assert_eq!(reused, full_hits);
+        Ok(())
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn corrupt_index_rebuilds_a_new_version_without_removing_the_old_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = format!("catalog-repair-{}", local_store::random_id()?);
+        let snapshot = snapshot_with_comment(&profile, "repair", "ledger reconciliation");
+        sync_and_query_catalog_frankensearch_index(&profile, &snapshot, "ledger", 5)?;
+        let fingerprint = catalog_index_fingerprint(&profile, &snapshot)?;
+        let root = catalog_index_root(&profile, &fingerprint)?;
+        let old = current_catalog_index(&root, "repair", &fingerprint).ok_or("old index")?;
+        std::fs::write(
+            old.join("lexical").join("meta.json"),
+            b"{broken index metadata",
+        )?;
+        let repaired =
+            sync_and_query_catalog_frankensearch_index(&profile, &snapshot, "ledger", 5)?;
+        assert_eq!(repaired.len(), 1);
+        let current = current_catalog_index(&root, "repair", &fingerprint).ok_or("current")?;
+        assert_ne!(current, old);
+        assert!(old.is_dir(), "existing readers retain their version");
+        Ok(())
+    }
+
+    #[cfg(feature = "frankensearch")]
+    #[test]
+    fn search_envelope_reports_keyword_fallback_when_index_directory_is_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use franken_snowflake_cache::{ContentAddress, VerifiedPayload};
+        let profile = format!("catalog-warning-{}", local_store::random_id()?);
+        let snapshot = snapshot_with_comment(&profile, "warning-snapshot", "ledger reconciliation");
+        let canonical = serde_json::to_string(&snapshot)?;
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        store.cache.insert_catalog_snapshot(CatalogSnapshotRecord {
+            snapshot_id: snapshot.provenance.snapshot_id.clone(),
+            profile_id: profile.clone(),
+            source_kind: "information_schema".to_owned(),
+            database_name: Some("DB".to_owned()),
+            schema_name: Some("PUBLIC".to_owned()),
+            captured_at_ms: 1,
+            payload: VerifiedPayload {
+                address: ContentAddress::blake3(canonical.as_bytes()),
+                canonical,
+            },
+        })?;
+        let root = local_store::data_dir()
+            .ok_or("data dir")?
+            .join("catalog-indexes");
+        std::fs::create_dir_all(&root)?;
+        // A file at this unique profile's index directory makes writes fail
+        // without changing process-wide permissions or environment variables.
+        std::fs::write(
+            root.join(ContentAddress::blake3(profile.as_bytes()).digest_hex),
+            b"not a directory",
+        )?;
+        let outcome = catalog_search_outcome(
+            OutputFormat::Json,
+            "fallback-envelope".to_owned(),
+            profile,
+            "ledger".to_owned(),
+            None,
+            Some("DB".to_owned()),
+            Some("PUBLIC".to_owned()),
         );
-        let fresh =
-            sync_and_query_catalog_frankensearch_index(&profile, &snap2, "archive", 5).expect("v2");
-        assert_eq!(fresh.len(), 1);
-        assert_eq!(fresh[0].0, "db_public_events");
+        assert_eq!(outcome.status.code(), 0);
+        let Body::Envelope { envelope, .. } = outcome.body else {
+            return Err("expected search envelope".into());
+        };
+        let data: serde_json::Value = serde_json::from_str(&crate::render_json(&envelope.data))?;
+        assert_eq!(data["search_engine"], "keyword");
+        assert_eq!(data["ranked_by"], "score");
+        assert_eq!(data["hits"][0]["qualified_name"], "DB.PUBLIC.EVENTS");
+        assert!(
+            envelope.warnings.iter().any(|warning| {
+                crate::render_json(warning).contains("results use keyword search")
+            })
+        );
+        Ok(())
     }
 }

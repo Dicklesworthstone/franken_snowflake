@@ -553,8 +553,8 @@ pub mod frankensearch_adapter {
 
     use frankensearch::{
         Cx, Embedder, EmbedderStack, HashEmbedder, IndexBuildStats, IndexBuilder,
-        IndexableDocument, LexicalWrite, ScoredResult, SearchError, SearchResult, TantivyIndex,
-        TwoTierConfig, TwoTierIndex, TwoTierMetrics, TwoTierSearcher,
+        IndexableDocument, LexicalRead, LexicalWrite, ScoredResult, SearchError, SearchResult,
+        TantivyIndex, TwoTierConfig, TwoTierIndex, TwoTierMetrics, TwoTierSearcher,
     };
 
     use super::TextChunk;
@@ -617,6 +617,18 @@ pub mod frankensearch_adapter {
         open_hash_lexical_searcher(index_dir)?
             .search_collect(cx, query, top_k)
             .await
+    }
+
+    /// Query only the lexical arm of a hash + lexical index. Scores are BM25,
+    /// with no vector-only candidates or fusion score replacing relevance.
+    pub async fn query_lexical_index(
+        cx: &Cx,
+        index_dir: impl AsRef<Path>,
+        query: &str,
+        top_k: usize,
+    ) -> SearchResult<Vec<ScoredResult>> {
+        let lexical = TantivyIndex::open(&index_dir.as_ref().join("lexical"))?;
+        lexical.search(cx, query, top_k).await
     }
 }
 

@@ -748,7 +748,7 @@ that live transport and credentials are required); it never fakes an execution.
 | Command | What it does |
 |---|---|
 | `fsnow catalog relates <profile> <object> [--depth <n>] --json` | What relates to a catalog object (a node key, dataset id, or `DB.SCHEMA.OBJECT[.COLUMN]`, case-insensitive) within `--depth` hops, offline from the local snapshot; an unknown object is `FSNOW-7002` with suggestions |
-| `fsnow catalog search <profile> "<words>" [--limit <n>] --json` | Rank the newest snapshot's datasets by the query's words in their names, columns, comments, and tags (whole words weigh twice a prefix; matching every word adds half), with where each word matched; offline, and nothing matching is an empty success |
+| `fsnow catalog search <profile> "<words>" [--limit <n>] [--database <db>] [--schema <schema>] --json` | Search the current scoped catalog offline. With `--features frankensearch`, rank indexed metadata by BM25 and expose `lexical_score`, `rank`, and a snippet alongside field matches. Other builds use keyword scoring. `search_engine` and `ranked_by` identify the active ranking, and an index failure produces an explicit warning with keyword results from the same current inventory. No matches is an empty success |
 | `fsnow catalog lineage <profile> <object> --up\|--down --json` | Dependency lineage, transitively: `--up` is what the object reads or references (view sources, referenced tables, stages, file formats), `--down` is what reads or references it (views, datasets, referencing tables); each node carries its depth and the edge kind that reached it. Containment is not lineage; a snapshot scanned before the relation pass says so in a warning |
 | `fsnow catalog cycles <profile> --json` | Dependency cycles in the catalog graph |
 | `fsnow receipt show <receipt-hash> --json` | Look up a content-addressed query receipt, its partition evidence, and the audit events that reference it |
@@ -763,6 +763,13 @@ fsnow export run --profile demo-prod --sql "select * from events" --format jsonl
 fsnow export run --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --max-rows 2000000 --format parquet --out events.parquet --json
 fsnow receipt show 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 --json
 ```
+
+Catalog indexes bind the exact profile, snapshot provenance, and scoped metadata
+contents. Changing a comment, switching scopes, or replacing a snapshot rebuilds
+the affected index even if its snapshot ID is reused. Builds publish a new
+immutable version after it can be queried, so concurrent readers retain their
+current files. The v1 hit's original integer `score` remains the keyword match
+explanation; use `rank` and `lexical_score` when `ranked_by` is `lexical_score`.
 
 Dataset exports use the same semantic planner as `query run --dataset`: `--entity`,
 `--from`, `--to`, `--as-of`, `--select`, and `--filter` retain typed bindings and
