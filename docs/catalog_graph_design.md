@@ -121,6 +121,7 @@ Typed refusals are part of the planner contract:
 | `FSNOW_OPERATOR_UNKNOWN` | Predicate operator is absent from the operator catalog. |
 | `FSNOW_FILTER_OPERATOR_DTYPE` | Operator does not accept the column dtype class. |
 | `FSNOW_FILTER_ARITY` | Operator value count does not match arity. |
+| `FSNOW_FILTER_VALUE` | A value has the wrong scalar/list shape; objects, nested arrays and JSON null cannot become comparison bindings. Use `is_null` or `is_not_null` without a value to test SQL NULL. |
 | `FSNOW_FILTER_STRUCTURE` | A compound predicate is empty, including an empty nested predicate. |
 | `FSNOW_RAW_SQL_UNSAFE` | Raw SQL is not a single safe `SELECT`. |
 | `FSNOW_RESULT_TOO_LARGE` | Plan exceeds manifest row/export policy. |

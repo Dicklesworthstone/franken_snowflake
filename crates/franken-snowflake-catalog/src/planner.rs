@@ -14,8 +14,8 @@ use serde_json::Value;
 use crate::model::{ColumnCatalogEntry, DatasetManifest, DtypeClass, FieldRole};
 use crate::operator::OperatorCatalogEntry;
 use crate::predicate::{
-    CompoundPredicate, LeafPredicate, PredicateAst, PredicateRefusal, PredicateRefusalCode,
-    resolve_column, validate_predicate,
+    CompoundPredicate, LeafPredicate, PredicateAst, PredicateRefusal, resolve_column,
+    validate_predicate,
 };
 
 const PLANNER_LOG_SCHEMA_VERSION: u16 = 1;
@@ -590,7 +590,13 @@ fn normalize_raw_select(sql: &str) -> Result<String, PlanRefusal> {
             "raw SQL dry-run accepts one statement; empty statements and semicolon chaining are refused",
         ));
     }
-    if lexed.significant().next().and_then(SqlToken::word).as_deref() != Some("select") {
+    if lexed
+        .significant()
+        .next()
+        .and_then(SqlToken::word)
+        .as_deref()
+        != Some("select")
+    {
         return Err(raw_sql_refusal("raw SQL dry-run accepts SELECT only"));
     }
     if sql_lexer::read_side_effect(&lexed).is_some() {
@@ -601,9 +607,24 @@ fn normalize_raw_select(sql: &str) -> Result<String, PlanRefusal> {
     if lexed.words().iter().any(|word| {
         matches!(
             word.as_str(),
-            "alter" | "call" | "copy" | "create" | "delete" | "drop" | "execute" | "grant"
-                | "insert" | "merge" | "put" | "remove" | "revoke" | "rm" | "truncate"
-                | "undrop" | "update" | "use"
+            "alter"
+                | "call"
+                | "copy"
+                | "create"
+                | "delete"
+                | "drop"
+                | "execute"
+                | "grant"
+                | "insert"
+                | "merge"
+                | "put"
+                | "remove"
+                | "revoke"
+                | "rm"
+                | "truncate"
+                | "undrop"
+                | "update"
+                | "use"
         )
     }) {
         return Err(raw_sql_refusal(
@@ -1136,8 +1157,7 @@ fn raw_result_limit(sql: &str) -> Result<RawResultLimit, PlanRefusal> {
                 .checked_sub(1)
                 .and_then(|previous| outer.get(previous))
                 .is_none_or(|previous| {
-                    previous.kind != SqlTokenKind::Symbol
-                        || !matches!(previous.text, "." | ":")
+                    previous.kind != SqlTokenKind::Symbol || !matches!(previous.text, "." | ":")
                 })
     });
     let Some((index, keyword)) = clauses.next() else {
@@ -1147,8 +1167,7 @@ fn raw_result_limit(sql: &str) -> Result<RawResultLimit, PlanRefusal> {
                     .checked_sub(1)
                     .and_then(|previous| outer.get(previous))
                     .is_none_or(|previous| {
-                        previous.kind != SqlTokenKind::Symbol
-                            || !matches!(previous.text, "." | ":")
+                        previous.kind != SqlTokenKind::Symbol || !matches!(previous.text, "." | ":")
                     })
         }) {
             return Err(raw_sql_refusal(
@@ -1312,14 +1331,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 impl From<PredicateRefusal> for PlanRefusal {
     fn from(value: PredicateRefusal) -> Self {
-        let code = match value.code {
-            PredicateRefusalCode::ColumnUnknown => "FSNOW_COLUMN_UNKNOWN",
-            PredicateRefusalCode::ColumnAmbiguous => "FSNOW_COLUMN_AMBIGUOUS",
-            PredicateRefusalCode::OperatorUnknown => "FSNOW_OPERATOR_UNKNOWN",
-            PredicateRefusalCode::FilterOperatorDtype => "FSNOW_FILTER_OPERATOR_DTYPE",
-            PredicateRefusalCode::FilterArity => "FSNOW_FILTER_ARITY",
-            PredicateRefusalCode::FilterStructure => "FSNOW_FILTER_STRUCTURE",
-        };
+        let code = value.code.stable_code();
         Self {
             code: code.to_owned(),
             message: value.message,
@@ -2060,7 +2072,9 @@ role = "time_index"
                 .err()
                 .ok_or_else(|| format!("unsafe raw plan was accepted: {sql}"))?;
             assert!(
-                refusals.iter().any(|refusal| refusal.code == "FSNOW_RAW_SQL_UNSAFE"),
+                refusals
+                    .iter()
+                    .any(|refusal| refusal.code == "FSNOW_RAW_SQL_UNSAFE"),
                 "{sql}: {refusals:?}"
             );
         }
@@ -2110,7 +2124,9 @@ role = "time_index"
                 .map_err(|refusals| format!("{sql}: {refusals:?}"))?;
             assert_eq!(plan.sql, format!("{normalized}\nLIMIT ?"));
             assert_eq!(
-                plan.bindings.get("1").map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
+                plan.bindings
+                    .get("1")
+                    .map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
                 Some(("FIXED", "10000"))
             );
             assert_eq!(plan.bindings.len(), 1);
@@ -2141,16 +2157,20 @@ role = "time_index"
                     plan.guardrails.result_row_cap,
                     local_cap.unwrap_or(DEFAULT_MAX_RESULT_ROWS)
                 );
-                assert!(!plan.warnings.iter().any(|warning| {
-                    warning.code == "FSNOW_UNCONSTRAINED_QUERY_ADVISORY"
-                }));
+                assert!(
+                    !plan
+                        .warnings
+                        .iter()
+                        .any(|warning| { warning.code == "FSNOW_UNCONSTRAINED_QUERY_ADVISORY" })
+                );
             }
         }
         Ok(())
     }
 
     #[test]
-    fn unlimited_outer_counts_are_replaced_without_changing_order_or_offset() -> Result<(), String> {
+    fn unlimited_outer_counts_are_replaced_without_changing_order_or_offset() -> Result<(), String>
+    {
         for (sql, bounded) in [
             (
                 "select 'NULL' as value from events_daily ORDER BY value LIMIT /* budget */ NULL OFFSET 3 -- tail",
@@ -2215,7 +2235,10 @@ role = "time_index"
                 "select * from events_daily ORDER BY value LIMIT ? OFFSET 3"
             );
             assert_eq!(
-                bounded.bindings.get("1").map(|binding| binding.value.as_str()),
+                bounded
+                    .bindings
+                    .get("1")
+                    .map(|binding| binding.value.as_str()),
                 Some("25")
             );
         }

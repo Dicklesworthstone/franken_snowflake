@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::model::{ColumnCatalogEntry, normalize_identifier};
-use crate::operator::OperatorCatalogEntry;
+use crate::operator::{OperatorArity, OperatorCatalogEntry};
 
 /// Structural predicate expression. Values are data, never SQL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,8 +29,23 @@ pub struct CompoundPredicate {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub or: Vec<PredicateAst>,
     /// Negation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_negated_predicate",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub not: Option<Box<PredicateAst>>,
+}
+
+fn deserialize_negated_predicate<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<PredicateAst>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // A present `not` must contain a predicate. Deserializing through Option
+    // would silently discard `"not": null` beside other valid conditions.
+    PredicateAst::deserialize(deserializer).map(|predicate| Some(Box::new(predicate)))
 }
 
 /// Leaf predicate expression.
@@ -41,9 +56,21 @@ pub struct LeafPredicate {
     pub column: String,
     /// Operator ID.
     pub op: String,
-    /// Value or values. Zero-arity operators omit this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Value or values. Zero-arity operators omit this. An explicit JSON null
+    /// stays present so validation cannot mistake it for an omitted value.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_predicate_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub value: Option<Value>,
+}
+
+fn deserialize_predicate_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl LeafPredicate {
@@ -159,6 +186,24 @@ fn validate_leaf(
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
+    } else if !value_shape_matches_arity(operator.arity, leaf.value.as_ref()) {
+        let required_shape = match operator.arity {
+            OperatorArity::Exact { count: 0 } => "requires the value property to be omitted",
+            OperatorArity::Exact { count: 1 } => {
+                "requires a string, number, or boolean, or a single-element array of those values"
+            }
+            _ => "requires a flat array of strings, numbers, or booleans",
+        };
+        refusals.push(PredicateRefusal {
+            code: PredicateRefusalCode::FilterValue,
+            message: format!(
+                "operator {:?} {required_shape}; use is_null or is_not_null to test SQL NULL",
+                operator.id
+            ),
+            column: Some(column.column.clone()),
+            operator: Some(operator.id.clone()),
+            did_you_mean: Vec::new(),
+        });
     }
 
     if !operator.accepts_dtype(column.dtype_class) {
@@ -172,6 +217,21 @@ fn validate_leaf(
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
+    }
+}
+
+/// Match the value shape published by `describe_operator_json_schema` before
+/// the SQL compiler stringifies scalar bindings. Objects, nested arrays and
+/// JSON null are not scalar comparisons and must never become TEXT bindings.
+/// Cardinality is checked separately so existing arity refusals stay precise.
+fn value_shape_matches_arity(arity: OperatorArity, value: Option<&Value>) -> bool {
+    let is_scalar =
+        |value: &Value| matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_));
+    match (arity, value) {
+        (OperatorArity::Exact { count: 0 }, value) => value.is_none(),
+        (OperatorArity::Exact { count: 1 }, Some(value)) if is_scalar(value) => true,
+        (_, Some(Value::Array(values))) => values.iter().all(is_scalar),
+        _ => false,
     }
 }
 
@@ -301,6 +361,8 @@ pub enum PredicateRefusalCode {
     FilterOperatorDtype,
     /// Operator value count does not match arity.
     FilterArity,
+    /// Predicate values do not match the operator's scalar/list input schema.
+    FilterValue,
     /// An empty compound would otherwise silently discard a requested filter.
     FilterStructure,
 }
@@ -315,6 +377,7 @@ impl PredicateRefusalCode {
             Self::OperatorUnknown => "FSNOW_OPERATOR_UNKNOWN",
             Self::FilterOperatorDtype => "FSNOW_FILTER_OPERATOR_DTYPE",
             Self::FilterArity => "FSNOW_FILTER_ARITY",
+            Self::FilterValue => "FSNOW_FILTER_VALUE",
             Self::FilterStructure => "FSNOW_FILTER_STRUCTURE",
         }
     }
@@ -430,7 +493,313 @@ pub fn did_you_mean_operators(input: &str, operators: &[OperatorCatalogEntry]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{
+        DataSourceClass, DatasetField, DatasetKind, DatasetManifest, DtypeClass, FieldRole,
+        Provenance, ProvenanceSource, RightsClass, RoleConfidence,
+    };
     use crate::operator::built_in_operator_catalog;
+    use crate::planner::{DatasetQueryRequest, plan_dataset_query};
+
+    fn value_column(dtype: DtypeClass) -> ColumnCatalogEntry {
+        ColumnCatalogEntry {
+            dataset_id: "filter-values".to_owned(),
+            database: "ANALYTICS".to_owned(),
+            schema: "PUBLIC".to_owned(),
+            object: "FILTER_VALUES".to_owned(),
+            column: "VALUE".to_owned(),
+            ordinal: 1,
+            snowflake_type: match dtype {
+                DtypeClass::Number => "NUMBER",
+                DtypeClass::Boolean => "BOOLEAN",
+                DtypeClass::Date => "DATE",
+                _ => "TEXT",
+            }
+            .to_owned(),
+            dtype_class: dtype,
+            nullable: true,
+            precision: None,
+            scale: None,
+            length: None,
+            aliases: Vec::new(),
+            comment: None,
+            tags: Vec::new(),
+            provenance: None,
+        }
+    }
+
+    fn value_manifest(dtype: DtypeClass) -> DatasetManifest {
+        DatasetManifest {
+            id: "filter-values".to_owned(),
+            profile: "fixture".to_owned(),
+            database: "ANALYTICS".to_owned(),
+            schema: "PUBLIC".to_owned(),
+            object: "FILTER_VALUES".to_owned(),
+            kind: DatasetKind::Table,
+            rights_class: RightsClass::Private,
+            default_limit: 10,
+            max_rows_without_export: 100,
+            approx_row_count: None,
+            bytes: None,
+            description: None,
+            provenance: Provenance {
+                source: ProvenanceSource::Fixture,
+                data_source: DataSourceClass::Fixture,
+                snapshot_id: "filter-values-fixture".to_owned(),
+                discovered_at: "2026-12-01T00:00:00Z".to_owned(),
+                profile_fingerprint: "fixture-profile".to_owned(),
+                object_fingerprint: "fixture-object".to_owned(),
+                command_id: "catalog.fixture".to_owned(),
+                trace_id: "fixture".to_owned(),
+                redactions_applied: Vec::new(),
+            },
+            fields: vec![DatasetField {
+                column: "VALUE".to_owned(),
+                role: FieldRole::Feature,
+                dtype,
+                required: false,
+                role_confidence: RoleConfidence::Confirmed,
+            }],
+        }
+    }
+
+    #[test]
+    fn explicit_json_null_is_distinct_from_an_omitted_value() -> Result<(), serde_json::Error> {
+        let omitted = r#"{"column":"VALUE","op":"is_null"}"#;
+        let explicit = r#"{"column":"VALUE","op":"is_null","value":null}"#;
+        let omitted_leaf: LeafPredicate = serde_json::from_str(omitted)?;
+        let explicit_leaf: LeafPredicate = serde_json::from_str(explicit)?;
+        assert_eq!(omitted_leaf.value, None);
+        assert_eq!(explicit_leaf.value, Some(Value::Null));
+        assert!(serde_json::to_value(omitted_leaf)?.get("value").is_none());
+        assert_eq!(
+            serde_json::to_value(&explicit_leaf)?,
+            serde_json::from_str::<Value>(explicit)?
+        );
+        assert_eq!(
+            serde_json::from_str::<PredicateAst>(explicit)?,
+            PredicateAst::Leaf(explicit_leaf)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_predicate_values_are_refused_without_echoing_them() -> Result<(), serde_json::Error>
+    {
+        use serde_json::json;
+        const PRIVATE_VALUE: &str = "private-filter-value-never-print";
+        for (op, value) in [
+            ("eq", Value::Null),
+            ("eq", json!({"private": PRIVATE_VALUE})),
+            ("neq", json!([[PRIVATE_VALUE]])),
+            ("lt", json!([null])),
+            ("lte", json!({"private": PRIVATE_VALUE})),
+            ("gt", json!([{"private": PRIVATE_VALUE}])),
+            ("gte", json!([[]])),
+            ("contains", json!([[PRIVATE_VALUE]])),
+            ("between", json!([1, {"private": PRIVATE_VALUE}])),
+            ("between", json!([[], 2])),
+            ("between", json!([null, 2])),
+            ("in", json!(PRIVATE_VALUE)),
+            ("in", json!(42)),
+            ("in", json!(true)),
+            ("in", json!([null])),
+            ("in", json!([1, [PRIVATE_VALUE]])),
+            ("in", json!([{ "private": PRIVATE_VALUE }])),
+            ("is_null", json!([])),
+            ("is_not_null", json!([])),
+        ] {
+            let dtype = if op == "contains" {
+                DtypeClass::String
+            } else {
+                DtypeClass::Number
+            };
+            let predicate: PredicateAst =
+                serde_json::from_value(json!({"column": "VALUE", "op": op, "value": value}))?;
+            let result = validate_predicate(
+                &predicate,
+                &[value_column(dtype)],
+                &built_in_operator_catalog(),
+            );
+            assert!(result.is_err(), "{op} accepted a malformed value");
+            if let Err(refusals) = result {
+                assert_eq!(refusals.len(), 1);
+                assert_eq!(refusals[0].code, PredicateRefusalCode::FilterValue);
+                let serialized = serde_json::to_string(&refusals)?;
+                assert!(serialized.contains("FSNOW_FILTER_VALUE"));
+                assert!(!serialized.contains(PRIVATE_VALUE));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn null_operators_never_ignore_an_explicit_value() {
+        for op in ["is_null", "is_not_null"] {
+            let columns = [value_column(DtypeClass::String)];
+            let operators = built_in_operator_catalog();
+            assert!(
+                validate_predicate(
+                    &PredicateAst::Leaf(LeafPredicate::without_value("VALUE", op)),
+                    &columns,
+                    &operators,
+                )
+                .is_ok()
+            );
+            for value in [
+                Value::Null,
+                serde_json::json!([]),
+                serde_json::json!({}),
+                serde_json::json!(false),
+                serde_json::json!(["null"]),
+            ] {
+                assert!(
+                    validate_predicate(
+                        &PredicateAst::Leaf(LeafPredicate::new("VALUE", op, value)),
+                        &columns,
+                        &operators,
+                    )
+                    .is_err(),
+                    "{op} discarded an explicitly supplied value"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_list_cardinality_keeps_existing_arity_refusals() {
+        use serde_json::json;
+        for (op, value) in [
+            ("eq", None),
+            ("eq", Some(json!([]))),
+            ("eq", Some(json!([1, 2]))),
+            ("between", Some(json!([1]))),
+            ("between", Some(json!([1, 2, 3]))),
+            ("in", None),
+            ("in", Some(json!([]))),
+            ("in", Some(Value::Array(vec![json!(1); 101]))),
+        ] {
+            let result = validate_predicate(
+                &PredicateAst::Leaf(LeafPredicate {
+                    column: "VALUE".to_owned(),
+                    op: op.to_owned(),
+                    value,
+                }),
+                &[value_column(DtypeClass::Number)],
+                &built_in_operator_catalog(),
+            );
+            assert!(
+                matches!(result, Err(refusals) if refusals.len() == 1 && refusals[0].code == PredicateRefusalCode::FilterArity),
+                "{op} must retain its cardinality refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_scalar_shapes_preserve_exact_planner_bindings() -> Result<(), String> {
+        use serde_json::json;
+        for (dtype, op, value, expected) in [
+            (
+                DtypeClass::Number,
+                "eq",
+                json!("12345678901234567890123456789012345678"),
+                vec![("FIXED", "12345678901234567890123456789012345678")],
+            ),
+            (
+                DtypeClass::Number,
+                "gt",
+                json!(["123456789012345678901234567890.12345678"]),
+                vec![("TEXT", "123456789012345678901234567890.12345678")],
+            ),
+            (
+                DtypeClass::Boolean,
+                "eq",
+                json!(true),
+                vec![("BOOLEAN", "true")],
+            ),
+            (
+                DtypeClass::Boolean,
+                "neq",
+                json!(["FALSE"]),
+                vec![("BOOLEAN", "false")],
+            ),
+            (
+                DtypeClass::Date,
+                "between",
+                json!(["2024-01-01", "2024-12-31"]),
+                vec![("TEXT", "2024-01-01"), ("TEXT", "2024-12-31")],
+            ),
+            (
+                DtypeClass::String,
+                "in",
+                json!(["null", 42, true]),
+                vec![("TEXT", "null"), ("TEXT", "42"), ("TEXT", "true")],
+            ),
+            (
+                DtypeClass::String,
+                "contains",
+                json!("x'; DROP TABLE x; --"),
+                vec![("TEXT", "x'; DROP TABLE x; --")],
+            ),
+        ] {
+            let request = DatasetQueryRequest {
+                dataset_id: "filter-values".to_owned(),
+                filter: Some(PredicateAst::Leaf(LeafPredicate::new("VALUE", op, value))),
+                limit: Some(10),
+                ..DatasetQueryRequest::default()
+            };
+            let plan = plan_dataset_query(
+                &value_manifest(dtype),
+                &[value_column(dtype)],
+                &built_in_operator_catalog(),
+                &request,
+            )
+            .map_err(|refusals| format!("{op}: {refusals:?}"))?;
+            assert!(plan.pushdown.all_predicates_pushed_down);
+            assert_eq!(plan.pushdown.predicate_filters, 1);
+            assert_eq!(plan.bindings.len(), expected.len() + 1);
+            for (position, (kind, value)) in expected.iter().enumerate() {
+                let binding = plan.bindings.get(&(position + 1).to_string());
+                assert_eq!(
+                    binding.map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
+                    Some((*kind, *value))
+                );
+                assert!(!plan.sql.contains(value), "values must remain bound");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_nested_values_never_reach_dataset_sql() -> Result<(), serde_json::Error> {
+        let predicate: PredicateAst = serde_json::from_str(
+            r#"{"and":[{"column":"VALUE","op":"eq","value":"visible"},{"not":{"column":"VALUE","op":"in","value":["visible",{"private":"private-filter-value-never-print"}]}}]}"#,
+        )?;
+        let request = DatasetQueryRequest {
+            dataset_id: "filter-values".to_owned(),
+            filter: Some(predicate),
+            limit: Some(10),
+            export_mode: true,
+            ..DatasetQueryRequest::default()
+        };
+        let planned = plan_dataset_query(
+            &value_manifest(DtypeClass::String),
+            &[value_column(DtypeClass::String)],
+            &built_in_operator_catalog(),
+            &request,
+        );
+        assert!(planned.is_err(), "a malformed filter must never become SQL");
+        if let Err(refusals) = planned {
+            assert!(
+                refusals
+                    .iter()
+                    .any(|refusal| refusal.code == "FSNOW_FILTER_VALUE")
+            );
+            assert!(
+                !serde_json::to_string(&refusals)?.contains("private-filter-value-never-print")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn json_leaf_is_not_deserialized_as_an_empty_compound() -> Result<(), serde_json::Error> {
@@ -453,6 +822,8 @@ mod tests {
             r#"{"and":[],"column":"VALUE","op":"gt","value":42}"#,
             r#"{"and":[{"column":"VALUE","op":"gt","value":42,"typo":true}]}"#,
             r#"{"not":{"column":"VALUE","op":"is_null"},"orr":[]}"#,
+            r#"{"not":null}"#,
+            r#"{"and":[{"column":"VALUE","op":"eq","value":42}],"not":null}"#,
         ] {
             assert!(serde_json::from_str::<PredicateAst>(raw).is_err(), "{raw}");
         }
