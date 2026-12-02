@@ -216,6 +216,9 @@ fn default_profile_check() -> Json {
         );
     }
     let presence = profile_handle_presence(&profile);
+    if let Some(reason) = &presence.auth_config_error {
+        return check_json_owned("default_profile", "fail", reason.clone());
+    }
     let missing: Vec<String> = presence
         .required_missing
         .iter()
@@ -883,11 +886,13 @@ pub struct HandlePresence {
     /// Why `<PREFIX>_ACCOUNT` does not form a usable SQL API endpoint, if set
     /// and unusable (the live path would refuse it with FSNOW-2002).
     pub account_error: Option<&'static str>,
+    /// Invalid or ambiguous workload identity configuration, without credentials.
+    pub auth_config_error: Option<String>,
+    pub auth_config_detail: Option<String>,
 }
 
-/// Inspect which env handles a profile has set. Reads only the `_AUTH` lane
-/// value (a lane name, not a secret); every other handle is reported by name
-/// and presence.
+/// Inspect a profile's handle presence and non-secret authentication configuration.
+/// Credential contents are never parsed or reported; token-file sources are not opened.
 pub fn profile_handle_presence(profile: &str) -> HandlePresence {
     let prefix = crate::profile_env_prefix(profile);
     let present = |key: &str| {
@@ -899,17 +904,23 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
         .ok()
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
+    let wif_config = auth_lane
+        .as_deref()
+        .filter(|lane| crate::wif_profile::is_wif_lane(lane))
+        .map(|_| crate::wif_profile::from_env(&prefix));
+    let auth_config_error = wif_config
+        .as_ref()
+        .and_then(|result| result.as_ref().err())
+        .map(|error| error.message.clone());
+    let wif_source = wif_config
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|config| config.source_handle.strip_prefix(&format!("{prefix}_")));
     let secret_key = match auth_lane.as_deref() {
         Some("pat" | "programmatic_access_token") => Some("PAT"),
         Some("oauth" | "oauth_bearer" | "oauth_bearer_token") => Some("OAUTH_BEARER"),
         Some("key_pair_jwt" | "jwt") => Some("PRIVATE_KEY_PEM"),
-        Some("workload_identity" | "workload_identity_federation" | "oidc") => {
-            if present("OIDC_TOKEN_FILE") {
-                Some("OIDC_TOKEN_FILE")
-            } else {
-                Some("OIDC_TOKEN")
-            }
-        }
+        Some("workload_identity" | "workload_identity_federation" | "oidc") => wif_source,
         _ => None,
     };
     let mut handles = Vec::new();
@@ -955,16 +966,6 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
             if key == "PRIVATE_KEY_PEM" {
                 push("PRIVATE_KEY_PASSPHRASE", false, true);
                 push("JWT_VALIDITY_SECONDS", false, false);
-            } else if key == "OIDC_TOKEN" || key == "OIDC_TOKEN_FILE" {
-                if key == "OIDC_TOKEN" {
-                    push("OIDC_TOKEN_FILE", false, true);
-                } else {
-                    push("OIDC_TOKEN", false, true);
-                }
-                push("OIDC_TOKEN_URL", false, false);
-                push("OIDC_SCOPE", false, false);
-                push("OIDC_CLIENT_ID", false, false);
-                push("OIDC_REFRESH_BEFORE_EXPIRY_SECONDS", false, false);
             }
         }
         None => {
@@ -972,6 +973,8 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
                 "PAT",
                 "OAUTH_BEARER",
                 "PRIVATE_KEY_PEM",
+                "WIF_TOKEN",
+                "WIF_TOKEN_FILE",
                 "OIDC_TOKEN",
                 "OIDC_TOKEN_FILE",
             ] {
@@ -979,6 +982,22 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
             }
         }
     }
+    if wif_config.is_some() {
+        push("WIF_PROVIDER", true, false);
+        push("WIF_REFRESH_BEFORE_EXPIRY_SECONDS", false, false);
+        for key in crate::wif_profile::TOKEN_SOURCES {
+            if secret_key.is_some() && Some(*key) != secret_key {
+                push(key, false, true);
+            }
+        }
+    }
+    let auth_config_detail = wif_config.as_ref().and_then(|result| result.as_ref().ok())
+        .map(|config| format!(
+            "direct {} provider token from {}; refresh window {} seconds (token contents not inspected offline)",
+            config.provider,
+            if config.source_file.is_some() { "file" } else { "environment" },
+            config.refresh_before_expiry_seconds,
+        ));
     // The account identifier is not a secret; validate the endpoint it forms
     // with the same rule the live transport applies (no socket).
     let account_error = std::env::var(format!("{prefix}_ACCOUNT"))
@@ -990,17 +1009,18 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
         required_missing,
         handles,
         account_error,
+        auth_config_error,
+        auth_config_detail,
     }
 }
 
 /// Lane names the `_AUTH` handle accepts, for diagnostics.
 pub fn supported_auth_lanes() -> Json {
-    // workload_identity is implemented but quarantined (not Snowflake's
-    // documented SQL API protocol); it is refused on the live path.
     string_array(vec![
         "pat".to_string(),
         "key_pair_jwt".to_string(),
         "oauth_bearer".to_string(),
+        "workload_identity".to_string(),
     ])
 }
 

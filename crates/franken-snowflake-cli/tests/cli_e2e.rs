@@ -437,8 +437,8 @@ fn profile_validate_reports_handle_presence_by_name_only() {
 
 /// Reality-check bead C5: `profile validate` must not bless a profile that
 /// every live command refuses. The planted loopback account (the live path
-/// refuses it with FSNOW-2002 before any socket) and an unknown or quarantined
-/// auth lane are errors, exit 3, with a repair command.
+/// refuses it with FSNOW-2002 before any socket), an unknown lane, or incomplete
+/// workload identity configuration are errors, exit 3.
 #[test]
 fn profile_validate_refuses_unusable_profiles() {
     let h = Harness::new("profile-unusable");
@@ -1322,13 +1322,10 @@ fn a_mismatched_confirm_token_is_refused_in_the_default_mode() {
     assert_ne!(same.code(), "FSNOW-3008", "{}", same.stdout);
 }
 
-/// Reality-check bead C7a: the workload-identity lane is refused before any
-/// credential is read or any request is built. The quarantine check runs ahead
-/// of the endpoint check, so the refusal names the quarantine, not the planted
-/// loopback account.
+/// Legacy exchange controls cannot redirect a provider token to another host.
 #[test]
-fn workload_identity_lane_is_refused_before_any_request() {
-    let h = Harness::new("wif");
+fn workload_identity_exchange_settings_are_refused_before_any_request() {
+    let h = Harness::new("wif-legacy");
     let run = h.run_with(
         &[
             "query",
@@ -1341,15 +1338,60 @@ fn workload_identity_lane_is_refused_before_any_request() {
         ],
         &[
             ("FRANKEN_SNOWFLAKE_E2E_AUTH", "workload_identity"),
+            ("FRANKEN_SNOWFLAKE_E2E_WIF_PROVIDER", "oidc"),
             ("FRANKEN_SNOWFLAKE_E2E_OIDC_TOKEN", "e2e.oidc.assertion"),
+            (
+                "FRANKEN_SNOWFLAKE_E2E_OIDC_TOKEN_URL",
+                "https://untrusted.invalid/token",
+            ),
         ],
     );
     assert_ne!(run.exit, 0, "{}", run.stdout);
     if cfg!(feature = "live") {
         assert_eq!(run.exit, 3, "{}", run.stdout);
         assert_eq!(run.code(), "FSNOW-2002", "{}", run.stdout);
-        assert!(run.stdout.contains("quarantined"), "{}", run.stdout);
+        assert!(
+            run.stdout.contains("legacy token-exchange setting"),
+            "{}",
+            run.stdout
+        );
         assert!(!run.stdout.contains("not canonical"), "{}", run.stdout);
+    }
+    assert!(
+        !run.stdout.contains("https://untrusted.invalid/token"),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("e2e.oidc.assertion"), "{}", run.stdout);
+}
+
+#[test]
+fn workload_identity_profile_validation_checks_handles_without_reading_tokens() {
+    let h = Harness::new("wif-profile");
+    for provider in ["aws", "azure", "gcp", "oidc"] {
+        let run = h.run_with(
+            &["profile", "validate", "e2e", "--json"],
+            &[
+                ("FRANKEN_SNOWFLAKE_E2E_ACCOUNT", "org-account"),
+                ("FRANKEN_SNOWFLAKE_E2E_AUTH", "workload_identity"),
+                ("FRANKEN_SNOWFLAKE_E2E_WIF_PROVIDER", provider),
+                (
+                    "FRANKEN_SNOWFLAKE_E2E_WIF_TOKEN",
+                    "not-read-by-offline-validation",
+                ),
+            ],
+        );
+        assert_eq!(run.exit, 0, "{provider}: {}", run.stdout);
+        assert!(
+            run.stdout.contains("provider token from environment"),
+            "{}",
+            run.stdout
+        );
+        assert!(
+            !run.stdout.contains("not-read-by-offline-validation"),
+            "{}",
+            run.stdout
+        );
     }
 }
 

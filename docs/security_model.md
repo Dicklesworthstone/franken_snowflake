@@ -122,17 +122,26 @@ Implemented in this order; a later lane never blocks an earlier one:
 3. **OAuth bearer** pass-through (short-lived, commonly ~10 min). The connector
    cannot refresh it: a token that expires mid-poll becomes a typed
    `credential_expired` error (with a remote cancel when a statement handle exists).
-4. **Workload identity federation** — quarantined. The implementation exchanges
-   the OIDC token through an RFC 7523 grant, which is not Snowflake's documented
-   SQL API scheme (`Authorization: Bearer WIF.<provider>.<token>` with
-   `X-Snowflake-Authorization-Token-Type: WORKLOAD_IDENTITY_FEDERATION`), so
-   `profile validate` reports the lane as unusable and the live path refuses it.
+4. **Workload identity federation** — provider-issued attestations are sent
+   directly as `Authorization: Bearer WIF.<provider>.<token>` with the
+   `WORKLOAD_IDENTITY_FEDERATION` token type. Profiles require an explicit
+   provider and exactly one environment or projected-file source. Legacy OAuth
+   exchange URL/scope/client settings are refused before any request, and normal
+   library profile resolution refuses the legacy RFC 7523 implementation.
+   The direct path validates signed JWT structure and expiration, bounds token
+   files to 64 KiB, rereads the source near expiry, and permits a single
+   re-acquisition after a 401 within the statement driver's retry budget.
+   Replacement failures discard cached credentials. Snowflake verifies JWT
+   signatures and identity claims; the connector performs no cloud credential
+   acquisition. Secret-source diagnostics use opaque handles, including files.
+   Protocol source: [Snowflake SQL API authentication](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating#using-workload-identity-federation),
+   consulted 2026-12-01. Live provider verification remains outstanding.
 
 `profile validate --json` checks shape and env-var presence without contacting
 Snowflake and without reading a secret value. It fails (exit 3, `FSNOW-2002`) a
 profile the live path would refuse: an `_ACCOUNT` that does not form a canonical
 `https://<account>.snowflakecomputing.com` endpoint (checked with the same rule
-the transport applies) or an unknown or quarantined lane. `profile doctor`
+the transport applies), an unknown lane, or invalid/ambiguous workload identity configuration. `profile doctor`
 reports lifetime guidance for the configured lane from non-secret configuration
 only (for example, a `_JWT_VALIDITY_SECONDS` above the 3600 s cap); it cannot see
 a PAT or OAuth token's expiry offline. `profile doctor --online` reports what is

@@ -122,6 +122,7 @@ type Script = dyn Fn(&Seen, &[Seen]) -> MockHttpResponse + Send + Sync;
 struct MockServer {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
+    connections: Arc<AtomicU64>,
 }
 
 /// Keep what the mock saw with the scenario's evidence (see [`artifact_dir`]),
@@ -179,6 +180,7 @@ impl MockServer {
         script: impl Fn(&Seen, &[Seen]) -> MockHttpResponse + Send + Sync + 'static,
     ) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicU64::new(0));
         let script: Arc<Script> = Arc::new(script);
         let chain = CertificateChain::from_pem(cert.cert_pem.as_bytes()).expect("cert chain");
         let key = PrivateKey::from_pem(cert.key_pem.as_bytes()).expect("private key");
@@ -190,6 +192,7 @@ impl MockServer {
         );
         let (port_tx, port_rx) = std::sync::mpsc::channel();
         let log = Arc::clone(&seen);
+        let accepted = Arc::clone(&connections);
         std::thread::spawn(move || {
             let runtime = RuntimeBuilder::current_thread()
                 .build()
@@ -208,6 +211,7 @@ impl MockServer {
                     let Ok((tcp, _)) = listener.accept().await else {
                         break;
                     };
+                    accepted.fetch_add(1, Ordering::SeqCst);
                     let acceptor = Arc::clone(&acceptor);
                     let script = Arc::clone(&script);
                     let log = Arc::clone(&log);
@@ -246,11 +250,19 @@ impl MockServer {
         let port = port_rx
             .recv_timeout(Duration::from_secs(60))
             .expect("mock server bound");
-        Self { port, seen }
+        Self {
+            port,
+            seen,
+            connections,
+        }
     }
 
     fn seen(&self) -> Vec<Seen> {
         self.seen.lock().expect("request log").clone()
+    }
+
+    fn accepted_connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
     }
 
     // Only the (Unix) signal scenario waits on the server mid-run.
@@ -5165,4 +5177,532 @@ fn progress_events_go_to_stderr_and_change_nothing_else() {
     assert_eq!(events[6]["rows"], 5);
     assert_eq!(events[6]["partitions"], 3);
     assert!(events.iter().all(|event| event["elapsed_ms"].is_u64()));
+}
+
+mod workload_identity {
+    use super::*;
+
+    // Structurally valid, deliberately non-cryptographic JWTs for the loopback
+    // mock only. The payloads expire in 2100; Snowflake, not this client, is
+    // responsible for verifying a real provider's signature and identity.
+    const TOKEN_FIRST: &str = concat!(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMCwiaXNzIjoiaHR0cHM6Ly9pc3N1ZXIuaW52YWxpZCIsInN1YiI6InNvY2tldC13aWYtZmlyc3QiLCJhdWQiOiJzbm93Zmxha2Vjb21wdXRpbmcuY29tIn0.",
+        "bm90LWEtcmVhbC1zaWduYXR1cmUtc29ja2V0LXdpZi10ZXN0"
+    );
+    const TOKEN_SECOND: &str = concat!(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMSwiaXNzIjoiaHR0cHM6Ly9pc3N1ZXIuaW52YWxpZCIsInN1YiI6InNvY2tldC13aWYtc2Vjb25kIiwiYXVkIjoic25vd2ZsYWtlY29tcHV0aW5nLmNvbSJ9.",
+        "bm90LWEtcmVhbC1zaWduYXR1cmUtc29ja2V0LXdpZi10ZXN0"
+    );
+    const TOKEN_EXPIRED: &str = concat!(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJleHAiOjEsImlhdCI6MCwiaXNzIjoiaHR0cHM6Ly9pc3N1ZXIuaW52YWxpZCIsInN1YiI6InNvY2tldC13aWYtZXhwaXJlZCJ9.",
+        "bm90LWEtcmVhbC1zaWduYXR1cmUtc29ja2V0LXdpZi10ZXN0"
+    );
+    const TOKEN_WITHOUT_EXP: &str = concat!(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJzdWIiOiJzb2NrZXQtd2lmLW1pc3NpbmctZXhwIn0.",
+        "bm90LWEtcmVhbC1zaWduYXR1cmUtc29ja2V0LXdpZi10ZXN0"
+    );
+    const TOKEN_TYPE: &str = "WORKLOAD_IDENTITY_FEDERATION";
+
+    fn command(harness: &Harness, port: u16, args: &[&str]) -> Command {
+        let mut command = harness.command(port, args);
+        command
+            .env("FRANKEN_SNOWFLAKE_SOCK_AUTH", "workload_identity")
+            .env(
+                "FRANKEN_SNOWFLAKE_CAPTURE_DIR",
+                harness.dir.join("store").join("wif-transcripts"),
+            )
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_PAT");
+        command
+    }
+
+    /// Check raw process output before the normal harness records artifacts or
+    /// parses the envelope. Credential input files live outside the store;
+    /// every receipt/cache/log file written by the binary is checked here.
+    fn finish(harness: &Harness, args: &[&str], output: Output, secrets: &[&str]) -> Run {
+        for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains(*secret),
+                "workload identity credential leaked to stdout"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains(*secret),
+                "workload identity credential leaked to stderr"
+            );
+            for file in files_under(&harness.dir.join("store")) {
+                let bytes = fs::read(&file).expect("read persisted WIF output");
+                assert!(
+                    !String::from_utf8_lossy(&bytes).contains(*secret),
+                    "workload identity credential leaked into {}",
+                    file.display()
+                );
+            }
+        }
+        harness.finish(args, output)
+    }
+
+    fn receipt(
+        harness: &Harness,
+        server: &MockServer,
+        run: &Run,
+        secrets: &[&str],
+    ) -> serde_json::Value {
+        let hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("the executed query records a receipt");
+        let before = server.seen().len();
+        let args = ["receipt", "show", hash, "--json"];
+        let shown = finish(
+            harness,
+            &args,
+            harness
+                .command(server.port, &args)
+                .output()
+                .expect("show the WIF query receipt"),
+            secrets,
+        );
+        assert_eq!(shown.exit, 0, "{}", shown.context());
+        assert_eq!(shown.envelope["ok"], true, "{}", shown.context());
+        assert_eq!(server.seen().len(), before, "receipt lookup stays offline");
+        let receipt = shown.envelope["data"]["receipt"].clone();
+        assert!(receipt.is_object(), "{}", shown.context());
+        receipt
+    }
+
+    fn assert_authorization(request: &Seen, provider: &str, token: &str) {
+        assert_eq!(
+            request.header("Authorization"),
+            Some(format!("Bearer WIF.{provider}.{token}").as_str())
+        );
+        assert_eq!(
+            request.header("X-Snowflake-Authorization-Token-Type"),
+            Some(TOKEN_TYPE)
+        );
+        assert!(
+            !String::from_utf8_lossy(&request.body).contains(token),
+            "the provider token belongs only in the authorization header"
+        );
+        assert!(!request.target.contains(token));
+    }
+
+    fn unauthorized(request: &Seen) -> MockHttpResponse {
+        // Even an upstream response echoing the rejected credential must not
+        // copy it into the CLI's error, logs, receipt, or captured transcript.
+        // Omit the Bearer/WIF prefix to exercise the active-token leak guard.
+        let token = request
+            .header("Authorization")
+            .and_then(|value| value.strip_prefix("Bearer WIF."))
+            .and_then(|value| value.split_once('.'))
+            .map(|(_, token)| token)
+            .unwrap_or("missing attestation");
+        json(
+            401,
+            &serde_json::json!({
+                "code": "390144",
+                "message": format!("provider rejected {token}"),
+            }),
+        )
+    }
+
+    #[test]
+    fn providers_send_documented_wif_headers_directly_to_the_sql_api() {
+        const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f161";
+        let cert = TestCert::mint();
+        for (provider, wire_provider, lane, source, refresh) in [
+            ("aws", "AWS", "workload_identity", "WIF_TOKEN", "0"),
+            ("azure", "AZURE", "oidc", "WIF_TOKEN_FILE", "3600"),
+            (
+                "gcp",
+                "GCP",
+                "workload_identity_federation",
+                "OIDC_TOKEN",
+                "60",
+            ),
+            ("oidc", "OIDC", "workload_identity", "OIDC_TOKEN_FILE", "60"),
+        ] {
+            let server = MockServer::start(&cert, |request, _| {
+                if request.is_submit() {
+                    completed_single(HANDLE)
+                } else {
+                    not_found()
+                }
+            });
+            let harness = Harness::new(&format!("wif-{provider}"), &cert);
+            let args = [
+                "query",
+                "run",
+                "--profile",
+                "sock",
+                "--sql",
+                "select 1",
+                "--json",
+            ];
+            let mut invocation = command(&harness, server.port, &args);
+            invocation
+                .env("FRANKEN_SNOWFLAKE_SOCK_AUTH", lane)
+                .env("FRANKEN_SNOWFLAKE_SOCK_WIF_PROVIDER", provider)
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_WIF_REFRESH_BEFORE_EXPIRY_SECONDS",
+                    refresh,
+                );
+            let source_name = format!("FRANKEN_SNOWFLAKE_SOCK_{source}");
+            if source.ends_with("_FILE") {
+                let token_file = harness.dir.join("projected-wif.jwt");
+                fs::write(&token_file, format!("{TOKEN_FIRST}\n")).expect("project token file");
+                invocation.env(source_name, token_file);
+            } else {
+                invocation.env(source_name, TOKEN_FIRST);
+            }
+            let run = finish(
+                &harness,
+                &args,
+                invocation.output().expect("run WIF query"),
+                &[TOKEN_FIRST],
+            );
+            assert_eq!(run.exit, 0, "{provider}: {}", run.context());
+            assert_eq!(run.envelope["data_source"], "live", "{}", run.context());
+            assert_eq!(run.envelope["statement_handle"], HANDLE);
+            assert!(
+                files_under(&harness.dir.join("store").join("wif-transcripts"))
+                    .iter()
+                    .any(|path| path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")),
+                "the successful WIF request must produce a redacted transcript"
+            );
+            let seen = server.seen();
+            assert_eq!(seen.len(), 1, "one direct SQL API request for {provider}");
+            assert!(seen[0].is_submit(), "no token exchange is allowed");
+            assert_authorization(&seen[0], wire_provider, TOKEN_FIRST);
+            assert!(seen[0].query("requestId").is_some());
+            let body = seen[0].body_json();
+            assert_eq!(body["statement"], "select 1");
+            assert_eq!(body["warehouse"], "SOCK_WH");
+            assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "1");
+            for forbidden in ["assertion", "grant_type", "token", "client_id", "scope"] {
+                assert!(
+                    body.get(forbidden).is_none(),
+                    "{forbidden} reached the SQL API body"
+                );
+            }
+            let receipt = receipt(&harness, &server, &run, &[TOKEN_FIRST]);
+            assert_eq!(receipt["statement_handle"], HANDLE);
+        }
+    }
+
+    fn rotating_poll(reject_retry: bool) {
+        const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f162";
+        let cert = TestCert::mint();
+        let harness = Harness::new(
+            if reject_retry {
+                "wif-second-401"
+            } else {
+                "wif-rotation"
+            },
+            &cert,
+        );
+        let token_file = harness.dir.join("projected-wif.jwt");
+        fs::write(&token_file, TOKEN_FIRST).expect("project the first provider token");
+        let rotated_file = token_file.clone();
+        let server = MockServer::start(&cert, move |request, before| {
+            if request.is_submit() {
+                return running(HANDLE);
+            }
+            if request.is_poll_of(HANDLE) {
+                let polls = before.iter().filter(|seen| seen.is_poll_of(HANDLE)).count();
+                if polls == 0 {
+                    fs::write(&rotated_file, format!("{TOKEN_SECOND}\n"))
+                        .expect("rotate the projected token before sending 401");
+                    return unauthorized(request);
+                }
+                return if reject_retry {
+                    unauthorized(request)
+                } else {
+                    completed_single(HANDLE)
+                };
+            }
+            if request.method == "POST"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            {
+                return scenarios::cancel();
+            }
+            not_found()
+        });
+        let args = [
+            "query",
+            "run",
+            "--profile",
+            "sock",
+            "--sql",
+            "select 1",
+            "--json",
+        ];
+        let mut invocation = command(&harness, server.port, &args);
+        invocation
+            .env("FRANKEN_SNOWFLAKE_SOCK_WIF_PROVIDER", "oidc")
+            .env("FRANKEN_SNOWFLAKE_SOCK_WIF_TOKEN_FILE", token_file)
+            .env(
+                "FRANKEN_SNOWFLAKE_SOCK_WIF_REFRESH_BEFORE_EXPIRY_SECONDS",
+                "0",
+            );
+        let run = finish(
+            &harness,
+            &args,
+            invocation
+                .output()
+                .expect("run with a rotating provider token"),
+            &[TOKEN_FIRST, TOKEN_SECOND],
+        );
+        if reject_retry {
+            assert_ne!(run.exit, 0, "{}", run.context());
+            assert_eq!(run.envelope["ok"], false, "{}", run.context());
+            assert_eq!(
+                run.envelope["error"]["code"],
+                "FSNOW-2004",
+                "{}",
+                run.context()
+            );
+            assert!(
+                run.envelope["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("rejected again")),
+                "{}",
+                run.context()
+            );
+        } else {
+            assert_eq!(run.exit, 0, "{}", run.context());
+            assert_eq!(run.envelope["ok"], true, "{}", run.context());
+        }
+
+        let seen = server.seen();
+        let submits: Vec<_> = seen.iter().filter(|request| request.is_submit()).collect();
+        let polls: Vec<_> = seen
+            .iter()
+            .filter(|request| request.is_poll_of(HANDLE))
+            .collect();
+        let cancels: Vec<_> = seen
+            .iter()
+            .filter(|request| request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel"))
+            .collect();
+        assert_eq!(
+            submits.len(),
+            1,
+            "refresh must never repeat the accepted submit"
+        );
+        assert_eq!(polls.len(), 2, "the rejected GET has exactly one retry");
+        assert_authorization(submits[0], "OIDC", TOKEN_FIRST);
+        assert_authorization(polls[0], "OIDC", TOKEN_FIRST);
+        assert_authorization(polls[1], "OIDC", TOKEN_SECOND);
+        assert_eq!(polls[0].target, polls[1].target);
+        assert_eq!(cancels.len(), usize::from(reject_retry));
+        for cancel in &cancels {
+            assert_authorization(cancel, "OIDC", TOKEN_SECOND);
+        }
+        assert_eq!(
+            seen.len(),
+            submits.len() + polls.len() + cancels.len(),
+            "WIF refresh must not call an OAuth or provider exchange endpoint"
+        );
+        let receipt = receipt(&harness, &server, &run, &[TOKEN_FIRST, TOKEN_SECOND]);
+        assert_eq!(receipt["statement_handle"], HANDLE);
+    }
+
+    #[test]
+    fn a_poll_401_rereads_the_rotated_token_file_without_resubmitting() {
+        rotating_poll(false);
+    }
+
+    #[test]
+    fn a_second_poll_401_refuses_and_cancels_the_accepted_statement() {
+        rotating_poll(true);
+    }
+
+    #[test]
+    fn invalid_credentials_and_exchange_settings_refuse_before_network() {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, |_, _| completed_single("must-not-submit"));
+        let harness = Harness::new("wif-preflight", &cert);
+        let token_file = harness.dir.join("projected-wif.jwt");
+        fs::write(&token_file, TOKEN_FIRST).expect("project a valid token");
+        let token_path = token_file.to_string_lossy().into_owned();
+        let parts: Vec<_> = TOKEN_FIRST.split('.').collect();
+        let unsigned = format!(
+            "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.{}.{}",
+            parts[1], parts[2]
+        );
+        let empty_signature = format!("{}.{}.", parts[0], parts[1]);
+        type Case = (
+            &'static str,
+            Vec<(&'static str, Option<String>)>,
+            Option<&'static str>,
+        );
+        let mut cases: Vec<Case> = vec![
+            (
+                "expired",
+                vec![("WIF_TOKEN", Some(TOKEN_EXPIRED.to_owned()))],
+                Some("FSNOW-2004"),
+            ),
+            (
+                "malformed",
+                vec![("WIF_TOKEN", Some("malformed-wif-secret-canary".to_owned()))],
+                Some("FSNOW-2003"),
+            ),
+            (
+                "unsigned",
+                vec![("WIF_TOKEN", Some(unsigned))],
+                Some("FSNOW-2003"),
+            ),
+            (
+                "empty signature",
+                vec![("WIF_TOKEN", Some(empty_signature))],
+                Some("FSNOW-2003"),
+            ),
+            (
+                "missing expiry",
+                vec![("WIF_TOKEN", Some(TOKEN_WITHOUT_EXP.to_owned()))],
+                Some("FSNOW-2003"),
+            ),
+            (
+                "missing provider",
+                vec![("WIF_PROVIDER", None)],
+                Some("FSNOW-2002"),
+            ),
+            (
+                "unknown provider",
+                vec![("WIF_PROVIDER", Some("unknown".to_owned()))],
+                Some("FSNOW-2002"),
+            ),
+            (
+                "missing token",
+                vec![("WIF_TOKEN", None)],
+                Some("FSNOW-2003"),
+            ),
+            (
+                "env and file",
+                vec![("WIF_TOKEN_FILE", Some(token_path.clone()))],
+                Some("FSNOW-2002"),
+            ),
+            (
+                "two env aliases",
+                vec![("OIDC_TOKEN", Some(TOKEN_SECOND.to_owned()))],
+                Some("FSNOW-2002"),
+            ),
+            (
+                "env and file alias",
+                vec![("OIDC_TOKEN_FILE", Some(token_path.clone()))],
+                Some("FSNOW-2002"),
+            ),
+            (
+                "two file aliases",
+                vec![
+                    ("WIF_TOKEN", None),
+                    ("WIF_TOKEN_FILE", Some(token_path.clone())),
+                    ("OIDC_TOKEN_FILE", Some(token_path)),
+                ],
+                Some("FSNOW-2002"),
+            ),
+        ];
+        for field in [
+            "OIDC_TOKEN_URL",
+            "TOKEN_URL",
+            "OIDC_SCOPE",
+            "OIDC_CLIENT_ID",
+            "OIDC_REFRESH_BEFORE_EXPIRY_SECONDS",
+        ] {
+            let value = if field.ends_with("TOKEN_URL") {
+                format!(
+                    "https://127.0.0.1:{}/oauth/token-request?canary=wif-exchange-secret-canary",
+                    server.port
+                )
+            } else if field.ends_with("SECONDS") {
+                "60".to_owned()
+            } else {
+                "wif-exchange-secret-canary".to_owned()
+            };
+            cases.push((field, vec![(field, Some(value))], Some("FSNOW-2002")));
+        }
+        for (label, value) in [
+            ("negative refresh window", "-1"),
+            ("excessive refresh window", "3601"),
+            ("non-numeric refresh window", "not-a-number"),
+        ] {
+            cases.push((
+                label,
+                vec![("WIF_REFRESH_BEFORE_EXPIRY_SECONDS", Some(value.to_owned()))],
+                Some("FSNOW-2002"),
+            ));
+        }
+        let args = [
+            "query",
+            "run",
+            "--profile",
+            "sock",
+            "--sql",
+            "select 1",
+            "--json",
+        ];
+        for (label, settings, expected_code) in cases {
+            let mut invocation = command(&harness, server.port, &args);
+            invocation
+                .env("FRANKEN_SNOWFLAKE_SOCK_WIF_PROVIDER", "oidc")
+                .env("FRANKEN_SNOWFLAKE_SOCK_WIF_TOKEN", TOKEN_FIRST);
+            for (suffix, value) in &settings {
+                let name = format!("FRANKEN_SNOWFLAKE_SOCK_{suffix}");
+                if let Some(value) = value {
+                    invocation.env(name, value);
+                } else {
+                    invocation.env_remove(name);
+                }
+            }
+            let mut secrets = vec![
+                TOKEN_FIRST,
+                TOKEN_SECOND,
+                TOKEN_EXPIRED,
+                TOKEN_WITHOUT_EXP,
+                "wif-exchange-secret-canary",
+            ];
+            secrets.extend(settings.iter().filter_map(|(suffix, value)| {
+                suffix
+                    .ends_with("_TOKEN")
+                    .then_some(value.as_deref())
+                    .flatten()
+            }));
+            let run = finish(
+                &harness,
+                &args,
+                invocation.output().expect("run invalid WIF configuration"),
+                &secrets,
+            );
+            assert_ne!(run.exit, 0, "{label}: {}", run.context());
+            assert_eq!(run.envelope["ok"], false, "{label}: {}", run.context());
+            if let Some(code) = expected_code {
+                assert_eq!(
+                    run.envelope["error"]["code"],
+                    code,
+                    "{label}: {}",
+                    run.context()
+                );
+            } else {
+                assert!(
+                    run.envelope["error"]["code"]
+                        .as_str()
+                        .is_some_and(|code| code.starts_with("FSNOW-2")),
+                    "{label}: {}",
+                    run.context()
+                );
+            }
+            assert!(
+                server.seen().is_empty(),
+                "{label} must be refused before any SQL API or token-exchange request"
+            );
+            assert_eq!(
+                server.accepted_connections(),
+                0,
+                "{label} must be refused before opening a TCP connection"
+            );
+        }
+    }
 }

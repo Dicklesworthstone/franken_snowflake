@@ -18,9 +18,9 @@
 //!   (`00000000-0000-4000-8000-00000000000N`, in order of first appearance), so
 //!   a replay drives the driver down the same paths;
 //! - a gzip body is decoded and marked, so partitions are readable;
-//! - a transcript that still contains a registered secret value or a bearer
-//!   token shape is not written: `refused-<seq>.txt` names the reason (never
-//!   the value).
+//! - a transcript that still contains a registered secret, a credential from
+//!   the current request, or a recognized secret-token shape is not written:
+//!   `refused-<seq>.txt` names the reason (never the value).
 //!
 //! [`ReplayHttp`] serves a directory of transcripts back as a [`RawHttp`], so
 //! the production driver can be run against what Snowflake actually sent.
@@ -211,6 +211,10 @@ impl TranscriptRecorder {
         body: &[u8],
         response: &Response,
     ) {
+        // A projected token can rotate after the recorder is constructed. Use
+        // only the credential already sent on this request; never reopen its
+        // source or retain another copy beyond this exchange.
+        let request_secrets = request_secret_values(headers);
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
@@ -259,13 +263,20 @@ impl TranscriptRecorder {
             transcript.seq = seq;
             let file = self.dir.join(format!("{seq:03}-{route}.json"));
             let text = match serde_json::to_string_pretty(&transcript) {
-                Ok(text) => self.normalize(&text, &state.ids),
+                Ok(text) => text,
                 Err(error) => {
                     self.refuse(seq, &format!("could not encode the transcript: {error}"));
                     break;
                 }
             };
-            if let Some(reason) = self.leak(&text) {
+            // Identifier normalization must not disguise a credential by
+            // replacing a substring of its encoded header, payload or signature.
+            if let Some(reason) = self.credential_leak(&text, &request_secrets) {
+                self.refuse(seq, reason);
+                break;
+            }
+            let text = self.normalize(&text, &state.ids);
+            if let Some(reason) = self.leak(&text, &request_secrets) {
                 self.refuse(seq, reason);
                 break;
             }
@@ -293,14 +304,28 @@ impl TranscriptRecorder {
         out
     }
 
-    /// Why `text` must not be written, if it must not.
-    fn leak(&self, text: &str) -> Option<&'static str> {
+    /// Exact credentials must be checked before identifiers are normalized.
+    fn credential_leak(&self, text: &str, request_secrets: &[&str]) -> Option<&'static str> {
         if self
             .secrets
             .iter()
             .any(|secret| text.contains(secret.as_str()))
         {
             return Some("a registered secret value appears in the transcript");
+        }
+        if request_secrets.iter().any(|secret| text.contains(*secret)) {
+            return Some("a request credential value appears in the transcript");
+        }
+        None
+    }
+
+    /// Why `text` must not be written, if it must not.
+    fn leak(&self, text: &str, request_secrets: &[&str]) -> Option<&'static str> {
+        if let Some(reason) = self.credential_leak(text, request_secrets) {
+            return Some(reason);
+        }
+        if franken_snowflake_core::redact::contains_secret(text) {
+            return Some("a secret-token shape appears in the transcript");
         }
         if has_bearer_shape(text) {
             return Some("a bearer-token shape appears in the transcript");
@@ -314,6 +339,38 @@ impl TranscriptRecorder {
             format!("transcript {seq} was not written: {reason}\n"),
         );
     }
+}
+
+/// Credential slices from the unredacted request headers. Snowflake may echo
+/// only the provider assertion in an error, omitting both `Bearer` and `WIF`.
+/// Exact matching also covers valid JWT headers whose JSON starts with
+/// whitespace and therefore does not have the usual `eyJ` prefix.
+fn request_secret_values(headers: &[(String, String)]) -> Vec<&str> {
+    let mut secrets = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let Some((scheme, bearer)) = value.trim().split_once(' ') else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            continue;
+        }
+        let bearer = bearer.trim();
+        if bearer.len() < MIN_TOKEN_LEN {
+            continue;
+        }
+        secrets.push(bearer);
+        if let Some(assertion) = ["WIF.AWS.", "WIF.AZURE.", "WIF.GCP.", "WIF.OIDC."]
+            .into_iter()
+            .find_map(|prefix| bearer.strip_prefix(prefix))
+            .filter(|assertion| assertion.len() >= MIN_TOKEN_LEN)
+        {
+            secrets.push(assertion);
+        }
+    }
+    secrets
 }
 
 fn split_url(url: &str) -> (String, Vec<(String, String)>) {
@@ -603,6 +660,17 @@ mod tests {
     const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000abcd";
     const REQUEST: &str = "5d0f1b2a-1111-4222-8333-444455556666";
     const TOKEN: &str = "pat-secret-value-0123456789abcdef";
+    // Structurally valid assertions with deliberately non-cryptographic signatures.
+    const WIF_ASSERTION: &str = concat!(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJleHAiOjQxMDI0NDQ4MDB9.",
+        "c2lnbmF0dXJlLWZvci1jYXB0dXJlLXRlc3Q"
+    );
+    const WIF_ASSERTION_WITH_WHITESPACE_HEADER: &str = concat!(
+        "IHsiYWxnIjoiUlMyNTYiLCJ0eXAiOiJKV1QifQ.",
+        "eyJleHAiOjQxMDI0NDQ4MDB9.",
+        "c2lnbmF0dXJlLWZvci1jYXB0dXJlLXRlc3Q"
+    );
 
     fn dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -787,6 +855,141 @@ mod tests {
             ),
         );
         assert!(!out.join("002-poll.json").exists() && !out.join("001-poll.json").exists());
+    }
+
+    /// File-backed assertions are not in the recorder's registered secrets.
+    /// Each exchange must use its actual request credential after rotation.
+    #[test]
+    fn rotating_wif_assertions_echoed_without_bearer_are_refused() {
+        assert!(!franken_snowflake_core::redact::contains_secret(
+            WIF_ASSERTION_WITH_WHITESPACE_HEADER
+        ));
+        for provider in ["AWS", "AZURE", "GCP", "OIDC"] {
+            let out = dir("rotating-wif");
+            let recorder = TranscriptRecorder::new(&out, HOST).expect("recorder");
+            for (rotation, assertion) in [WIF_ASSERTION, WIF_ASSERTION_WITH_WHITESPACE_HEADER]
+                .into_iter()
+                .enumerate()
+            {
+                let bearer = format!("WIF.{provider}.{assertion}");
+                let headers = vec![
+                    ("authorization".to_owned(), format!("bearer {bearer}")),
+                    (
+                        "X-Snowflake-Authorization-Token-Type".to_owned(),
+                        "WORKLOAD_IDENTITY_FEDERATION".to_owned(),
+                    ),
+                ];
+                let sequence = rotation * 3 + 1;
+                recorder.record(
+                    "POST",
+                    &format!("https://{HOST}/api/v2/statements"),
+                    &headers,
+                    br#"{"statement":"select 1"}"#,
+                    &Response::new(200, "OK", br#"{"data":[["1"]]}"#.to_vec()),
+                );
+                let captured = read(&out, &format!("{sequence:03}-submit.json"));
+                assert!(!captured.contains(assertion) && !captured.contains(&bearer));
+                let transcript: Transcript = serde_json::from_str(&captured).expect("transcript");
+                assert_eq!(transcript.request.headers[0].1, REDACTED);
+                assert_eq!(
+                    transcript.request.headers[1].1,
+                    "WORKLOAD_IDENTITY_FEDERATION"
+                );
+
+                for (echo_index, echoed) in [assertion, bearer.as_str()].into_iter().enumerate() {
+                    let sequence = sequence + echo_index + 1;
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "code": "390144",
+                        "message": format!("provider rejected {echoed}"),
+                    }))
+                    .expect("error body");
+                    recorder.record(
+                        "POST",
+                        &format!("https://{HOST}/api/v2/statements"),
+                        &headers,
+                        b"{}",
+                        &Response::new(401, "Unauthorized", body),
+                    );
+                    assert!(!out.join(format!("{sequence:03}-submit.json")).exists());
+                    let reason = read(&out, &format!("refused-{sequence:03}.txt"));
+                    assert!(reason.contains("request credential"), "{reason}");
+                    assert!(!reason.contains(assertion) && !reason.contains(&bearer));
+                }
+            }
+        }
+    }
+
+    /// Replacing a deployment identifier inside an encoded assertion would
+    /// otherwise evade both exact matching and the usual JWT-prefix scanner.
+    #[test]
+    fn identifier_normalization_cannot_disguise_a_credential_echo() {
+        let assertion = WIF_ASSERTION_WITH_WHITESPACE_HEADER;
+        assert!(assertion.contains("YWxn"));
+        for registered in [false, true] {
+            let out = dir("wif-identifier-overlap");
+            let recorder = TranscriptRecorder::new(&out, HOST)
+                .expect("recorder")
+                .with_identifiers([("YWxn".to_owned(), "<user>")]);
+            let (recorder, headers) = if registered {
+                (recorder.with_secrets([assertion.to_owned()]), Vec::new())
+            } else {
+                (
+                    recorder,
+                    vec![(
+                        "Authorization".to_owned(),
+                        format!("Bearer WIF.OIDC.{assertion}"),
+                    )],
+                )
+            };
+            let normalized = recorder.normalize(assertion, &BTreeMap::new());
+            assert_ne!(normalized, assertion);
+            assert!(!normalized.contains(assertion));
+            assert!(!franken_snowflake_core::redact::contains_secret(
+                &normalized
+            ));
+            let body =
+                serde_json::to_vec(&serde_json::json!({"message": assertion})).expect("error body");
+            recorder.record(
+                "POST",
+                &format!("https://{HOST}/api/v2/statements"),
+                &headers,
+                b"{}",
+                &Response::new(401, "Unauthorized", body),
+            );
+            assert!(!out.join("001-submit.json").exists());
+            let reason = read(&out, "refused-001.txt");
+            assert!(reason.contains(if registered {
+                "registered secret"
+            } else {
+                "request credential"
+            }));
+            assert!(!reason.contains(assertion) && !reason.contains(&normalized));
+        }
+    }
+
+    /// The shared scanner also refuses recognizable credentials unrelated to
+    /// the current request, including a previous provider assertion in a body.
+    #[test]
+    fn unregistered_jwt_and_wif_shapes_are_refused_without_request_credentials() {
+        let out = dir("unregistered-wif");
+        let recorder = TranscriptRecorder::new(&out, HOST).expect("recorder");
+        let prefixed = format!("WIF.OIDC.{WIF_ASSERTION_WITH_WHITESPACE_HEADER}");
+        for (index, echoed) in [WIF_ASSERTION, prefixed.as_str()].into_iter().enumerate() {
+            let sequence = index + 1;
+            let body =
+                serde_json::to_vec(&serde_json::json!({"message": echoed})).expect("error body");
+            recorder.record(
+                "POST",
+                &format!("https://{HOST}/api/v2/statements"),
+                &[],
+                b"{}",
+                &Response::new(401, "Unauthorized", body),
+            );
+            assert!(!out.join(format!("{sequence:03}-submit.json")).exists());
+            let reason = read(&out, &format!("refused-{sequence:03}.txt"));
+            assert!(reason.contains("secret-token shape"), "{reason}");
+            assert!(!reason.contains(echoed));
+        }
     }
 
     /// Registered deployment names are replaced case-insensitively, the

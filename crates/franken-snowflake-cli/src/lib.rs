@@ -3704,8 +3704,6 @@ fn check_json_owned(name: &'static str, status: &'static str, detail: String) ->
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AuthLaneStatus {
     Supported,
-    /// Implemented but refused on the live path (see [`WORKLOAD_IDENTITY_QUARANTINE`]).
-    Quarantined,
     Unknown,
 }
 
@@ -3718,15 +3716,10 @@ fn classify_auth_lane(lane: &str) -> AuthLaneStatus {
         | "oauth_bearer_token"
         | "key_pair_jwt"
         | "jwt" => AuthLaneStatus::Supported,
-        "workload_identity" | "workload_identity_federation" | "oidc" => {
-            AuthLaneStatus::Quarantined
-        }
+        "workload_identity" | "workload_identity_federation" | "oidc" => AuthLaneStatus::Supported,
         _ => AuthLaneStatus::Unknown,
     }
 }
-
-/// Why the workload-identity lane is refused (reality-check bead C7a).
-pub(crate) const WORKLOAD_IDENTITY_QUARANTINE: &str = "the workload_identity auth lane is quarantined: its implementation exchanges the OIDC token through an RFC 7523 grant to /oauth/token-request, which is not Snowflake's documented SQL API protocol (`Authorization: Bearer WIF.<provider>.<token>`, docs.snowflake.com/en/developer-guide/sql-api/authenticating), so it cannot authenticate and would send the token to an unvalidated URL; use pat, key_pair_jwt, or oauth_bearer";
 
 fn profile_validate_outcome(format: OutputFormat, request_id: String, profile: String) -> Outcome {
     let syntax_valid = is_valid_profile_id(&profile);
@@ -3758,12 +3751,14 @@ fn profile_validate_outcome(format: OutputFormat, request_id: String, profile: S
         ));
     }
     match presence.auth_lane.as_deref().map(classify_auth_lane) {
-        Some(AuthLaneStatus::Quarantined) => unusable.push(WORKLOAD_IDENTITY_QUARANTINE.to_owned()),
         Some(AuthLaneStatus::Unknown) => unusable.push(format!(
-            "auth lane `{}` is not supported; use pat, key_pair_jwt, or oauth_bearer",
+            "auth lane `{}` is not supported; use pat, key_pair_jwt, oauth_bearer, or workload_identity",
             presence.auth_lane.as_deref().unwrap_or("")
         )),
         Some(AuthLaneStatus::Supported) | None => {}
+    }
+    if let Some(reason) = &presence.auth_config_error {
+        unusable.push(reason.clone());
     }
     let (outcome_kind, exit, status) = if !unusable.is_empty() {
         ("error", CoreExitCode::CredentialError, "invalid")
@@ -3785,10 +3780,10 @@ fn profile_validate_outcome(format: OutputFormat, request_id: String, profile: S
     }
     if matches!(
         presence.auth_lane.as_deref().map(classify_auth_lane),
-        Some(AuthLaneStatus::Quarantined | AuthLaneStatus::Unknown)
+        Some(AuthLaneStatus::Unknown)
     ) {
         repair_commands.push(format!(
-            "export {}_AUTH=pat   # or key_pair_jwt, oauth_bearer",
+            "export {}_AUTH=pat   # or key_pair_jwt, oauth_bearer, workload_identity",
             profile_env_prefix(&profile)
         ));
     }
@@ -3886,6 +3881,9 @@ fn profile_doctor_offline_outcome(
             presence.required_missing.join(", ")
         )));
     }
+    if let Some(reason) = &presence.auth_config_error {
+        warnings.push(json_string(reason.clone()));
+    }
     let mut envelope = base_envelope(
         true,
         "partial_success",
@@ -3895,7 +3893,10 @@ fn profile_doctor_offline_outcome(
         profile_diagnostics_data(
             &profile,
             online,
-            if syntax_valid && presence.required_missing.is_empty() {
+            if syntax_valid
+                && presence.required_missing.is_empty()
+                && presence.auth_config_error.is_none()
+            {
                 "offline_ok"
             } else {
                 "findings"
@@ -3949,24 +3950,26 @@ fn profile_diagnostics_data(
         None => check_json(
             "auth_lane",
             "not_checked",
-            "_AUTH handle is unset; expected pat, key_pair_jwt, or oauth_bearer",
+            "_AUTH handle is unset; expected pat, key_pair_jwt, oauth_bearer, or workload_identity",
         ),
-        Some(AuthLaneStatus::Supported) => check_json_owned(
-            "auth_lane",
-            "pass",
-            format!(
-                "auth lane `{}` is supported",
-                presence.auth_lane.as_deref().unwrap_or("")
+        Some(AuthLaneStatus::Supported) => match &presence.auth_config_error {
+            Some(reason) => check_json_owned("auth_lane", "fail", reason.clone()),
+            None => check_json_owned(
+                "auth_lane",
+                "pass",
+                presence.auth_config_detail.clone().unwrap_or_else(|| {
+                    format!(
+                        "auth lane `{}` is supported",
+                        presence.auth_lane.as_deref().unwrap_or("")
+                    )
+                }),
             ),
-        ),
-        Some(AuthLaneStatus::Quarantined) => {
-            check_json("auth_lane", "fail", WORKLOAD_IDENTITY_QUARANTINE)
-        }
+        },
         Some(AuthLaneStatus::Unknown) => check_json_owned(
             "auth_lane",
             "fail",
             format!(
-                "auth lane `{}` is not supported; use pat, key_pair_jwt, or oauth_bearer",
+                "auth lane `{}` is not supported; use pat, key_pair_jwt, oauth_bearer, or workload_identity",
                 presence.auth_lane.as_deref().unwrap_or("")
             ),
         ),
@@ -4135,8 +4138,8 @@ fn credential_lifetime_warnings(
         Some("oauth" | "oauth_bearer" | "oauth_bearer_token") => vec![oauth()],
         Some("workload_identity" | "workload_identity_federation" | "oidc") => vec![entry(
             "workload_identity",
-            "error",
-            WORKLOAD_IDENTITY_QUARANTINE.to_owned(),
+            "info",
+            "provider attestations are sent directly using Snowflake workload identity federation; the token source is reread before expiry and once after a 401. Rotating files must be maintained by the workload; the connector does not acquire tokens from cloud metadata services".to_owned(),
         )],
         // The auth_lane check already fails an unknown lane.
         Some(_) => Vec::new(),
@@ -4178,17 +4181,20 @@ fn profile_env_handle_sets(env_prefix: &str) -> Vec<Json> {
             (
                 "env_vars",
                 string_array({
-                    let mut vars = base("OIDC_TOKEN");
-                    vars.push(format!("{env_prefix}_OIDC_TOKEN_FILE"));
-                    vars.push(format!("{env_prefix}_OIDC_TOKEN_URL"));
-                    vars.push(format!("{env_prefix}_OIDC_SCOPE"));
-                    vars.push(format!("{env_prefix}_OIDC_CLIENT_ID"));
-                    vars.push(format!("{env_prefix}_OIDC_REFRESH_BEFORE_EXPIRY_SECONDS"));
+                    let mut vars = base("WIF_PROVIDER");
+                    vars.push(format!("{env_prefix}_WIF_TOKEN"));
+                    vars.push(format!("{env_prefix}_WIF_TOKEN_FILE"));
+                    vars.push(format!("{env_prefix}_WIF_REFRESH_BEFORE_EXPIRY_SECONDS"));
                     vars
                 }),
             ),
-            ("status", json_string("quarantined")),
-            ("detail", json_string(WORKLOAD_IDENTITY_QUARANTINE)),
+            ("status", json_string("supported")),
+            (
+                "detail",
+                json_string(
+                    "Set WIF_PROVIDER to aws, azure, gcp, or oidc, and exactly one of WIF_TOKEN or WIF_TOKEN_FILE. OIDC_TOKEN/OIDC_TOKEN_FILE are source aliases. The SQL API receives WIF.<provider>.<token> directly; token-exchange URL/scope/client settings are refused.",
+                ),
+            ),
         ]),
     ]
 }
@@ -6768,6 +6774,7 @@ mod dataset_mode;
 mod health;
 mod local_store;
 mod query_options;
+mod wif_profile;
 
 fn toon_output_available() -> bool {
     cfg!(feature = "toon")
@@ -9092,40 +9099,55 @@ mod tests {
         assert!(!under.contains("warning"), "{under}");
         assert!(render(Some("key_pair_jwt"), Some("0")).contains("\"severity\":\"error\""));
         assert!(render(Some("key_pair_jwt"), Some("1h")).contains("not a whole number"));
-        assert!(render(Some("workload_identity"), None).contains("quarantined"));
+        for lane in ["workload_identity", "workload_identity_federation", "oidc"] {
+            let wif = render(Some(lane), None);
+            assert!(
+                wif.contains("provider attestations are sent directly"),
+                "{wif}"
+            );
+            assert!(
+                wif.contains("reread before expiry and once after a 401"),
+                "{wif}"
+            );
+        }
         assert_eq!(render(Some("bogus_lane"), None), "[]");
     }
 
-    /// Reality-check bead C7a: the workload-identity lane is quarantined (its
-    /// token exchange is not Snowflake's documented SQL API protocol). It is no
-    /// longer advertised as supported, its handle set is marked quarantined, and
-    /// a profile that selects it gets a failing lane check.
     #[test]
-    fn workload_identity_lane_is_quarantined_not_advertised() {
-        let rendered = render_json(&envelope_for(&["profile", "validate", "demo-prod"]));
-        assert!(rendered.contains("\"command_id\":\"profile.validate\""));
-        assert!(
-            rendered
-                .contains("\"supported_auth_lanes\":[\"pat\",\"key_pair_jwt\",\"oauth_bearer\"]"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("\"status\":\"quarantined\""),
-            "{rendered}"
-        );
+    fn workload_identity_profiles_advertise_direct_auth_and_validate_configuration() {
         assert_eq!(
             classify_auth_lane("workload_identity"),
-            AuthLaneStatus::Quarantined
+            AuthLaneStatus::Supported
         );
-        assert_eq!(classify_auth_lane("oidc"), AuthLaneStatus::Quarantined);
+        assert_eq!(classify_auth_lane("oidc"), AuthLaneStatus::Supported);
         assert_eq!(classify_auth_lane("pat"), AuthLaneStatus::Supported);
         assert_eq!(classify_auth_lane("bogus_lane"), AuthLaneStatus::Unknown);
-        let presence = health::HandlePresence {
+        let lanes = render_json(&health::supported_auth_lanes());
+        assert!(lanes.contains("workload_identity"), "{lanes}");
+        let mut presence = health::HandlePresence {
             auth_lane: Some("workload_identity".to_owned()),
             required_missing: vec![],
             handles: vec![],
             account_error: None,
+            auth_config_error: None,
+            auth_config_detail: Some("direct oidc provider token from file".to_owned()),
         };
+        let data = render_json(&profile_diagnostics_data(
+            "demo-prod",
+            false,
+            "validated",
+            &presence,
+        ));
+        assert!(
+            data.contains("\"name\":\"auth_lane\",\"status\":\"pass\""),
+            "{data}"
+        );
+        assert!(
+            data.contains("direct oidc provider token from file"),
+            "{data}"
+        );
+        assert!(!data.contains("quarantined"), "{data}");
+        presence.auth_config_error = Some("multiple workload identity token sources".to_owned());
         let data = render_json(&profile_diagnostics_data(
             "demo-prod",
             false,
@@ -9136,7 +9158,10 @@ mod tests {
             data.contains("\"name\":\"auth_lane\",\"status\":\"fail\""),
             "{data}"
         );
-        assert!(data.contains("not Snowflake's documented"), "{data}");
+        assert!(
+            data.contains("multiple workload identity token sources"),
+            "{data}"
+        );
     }
 
     #[test]

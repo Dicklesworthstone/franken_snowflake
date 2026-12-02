@@ -205,7 +205,7 @@ fn lane(value: &str) -> Option<(AuthLaneContract, &'static str)> {
             Some((AuthLaneContract::OAuthBearer, "OAUTH_BEARER"))
         }
         "workload_identity" | "workload_identity_federation" | "oidc" => {
-            Some((AuthLaneContract::WorkloadIdentityFederation, "OIDC_TOKEN"))
+            Some((AuthLaneContract::WorkloadIdentityFederation, "WIF_TOKEN"))
         }
         _ => None,
     }
@@ -252,7 +252,7 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
             return Err(SnowflakeError::new(
                 SnowflakeErrorCode::ProfileInvalid,
                 format!(
-                    "{prefix}_AUTH is unset or names an unsupported lane; use pat, key_pair_jwt, or oauth_bearer"
+                    "{prefix}_AUTH is unset or names an unsupported lane; use pat, key_pair_jwt, oauth_bearer, or workload_identity"
                 ),
             ));
         };
@@ -261,10 +261,16 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
             .filter(|key| handle(key).is_none())
             .map(|key| format!("{prefix}_{key}"))
             .collect();
-        let secret_present = handle(secret_key).is_some()
-            || (secret_key == "OIDC_TOKEN" && handle("OIDC_TOKEN_FILE").is_some());
-        if !secret_present {
-            missing.push(format!("{prefix}_{secret_key}"));
+        let credential_handle = if auth_lane == AuthLaneContract::WorkloadIdentityFederation {
+            crate::wif_profile::resolve(&prefix, &|name| self.handle(name), &|name| {
+                self.handle(name).is_some()
+            })?
+            .source_handle
+        } else {
+            format!("{prefix}_{secret_key}")
+        };
+        if self.handle(&credential_handle).is_none() {
+            missing.push(credential_handle.clone());
         }
         let status = if missing.is_empty() {
             ProfileDiagnosticStatus::Valid
@@ -284,7 +290,7 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
                 auth_lane,
                 credential_ref: CredentialRefContract {
                     kind: CredentialRefKind::Env,
-                    handle: format!("{prefix}_{secret_key}"),
+                    handle: credential_handle,
                 },
                 account_ref_redacted: "[redacted-account]".to_owned(),
                 required_rights_class: RightsClass::Private,
@@ -547,6 +553,71 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wif_adapter(extra: &[(&str, &str)]) -> LocalStoreAdapter {
+        let settings: std::collections::BTreeMap<String, String> = [
+            ("ACCOUNT", "org-account"),
+            ("USER", "SERVICE_USER"),
+            ("AUTH", "workload_identity"),
+            ("WAREHOUSE", "COMPUTE_WH"),
+            ("WIF_PROVIDER", "oidc"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(name, value)| (format!("FRANKEN_SNOWFLAKE_WIF_{name}"), value.to_owned()))
+        .collect();
+        LocalStoreAdapter {
+            store: Store {
+                cache: Box::new(franken_snowflake_cache::InMemoryCache::new()),
+                backend: local_store::StoreBackend::File,
+                skipped_lines: 0,
+                dir: std::path::PathBuf::new(),
+            },
+            env: Box::new(move |name| settings.get(name).cloned()),
+        }
+    }
+
+    #[test]
+    fn workload_identity_diagnostics_share_live_configuration_rules() {
+        for key in [
+            "WIF_TOKEN",
+            "WIF_TOKEN_FILE",
+            "OIDC_TOKEN",
+            "OIDC_TOKEN_FILE",
+        ] {
+            let adapter = wif_adapter(&[(key, "source-value-must-not-escape")]);
+            let diagnostic = adapter
+                .profile_diagnostics(&ProfileName::new("wif"))
+                .expect("configured direct token source");
+            assert_eq!(diagnostic.data.status, ProfileDiagnosticStatus::Valid);
+            assert_eq!(
+                diagnostic.data.auth_lane,
+                AuthLaneContract::WorkloadIdentityFederation
+            );
+            assert_eq!(
+                diagnostic.data.credential_ref.handle,
+                format!("FRANKEN_SNOWFLAKE_WIF_{key}")
+            );
+            assert!(
+                !serde_json::to_string(&diagnostic)
+                    .expect("serialize")
+                    .contains("source-value-must-not-escape")
+            );
+        }
+        for settings in [
+            vec![("WIF_TOKEN", "secret"), ("WIF_TOKEN_FILE", "/token")],
+            vec![
+                ("WIF_TOKEN", "secret"),
+                ("OIDC_TOKEN_URL", "https://untrusted.invalid"),
+            ],
+            vec![("WIF_TOKEN", "secret"), ("WIF_PROVIDER", "unknown")],
+        ] {
+            let result = wif_adapter(&settings).profile_diagnostics(&ProfileName::new("wif"));
+            assert!(
+                matches!(result, Err(error) if error.code == SnowflakeErrorCode::ProfileInvalid)
+            );
+        }
+    }
 
     #[test]
     fn contract_mappings_cover_every_catalog_class() {

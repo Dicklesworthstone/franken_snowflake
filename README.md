@@ -465,7 +465,7 @@ fsnow agent-handbook --json
 
 | Command | What it does |
 |---|---|
-| `fsnow profile validate <profile> --json` | Validate the profile id and report which env-var handles are set, by name only (exit 1 lists the missing ones with exact `export` repair commands; exit 3 / `FSNOW-2002` when the live path would refuse the profile: an `_ACCOUNT` that does not form a canonical `https://<account>.snowflakecomputing.com` endpoint, or an unknown or quarantined auth lane) |
+| `fsnow profile validate <profile> --json` | Validate the profile id and report which env-var handles are set, by name only (exit 1 lists the missing ones with exact `export` repair commands; exit 3 / `FSNOW-2002` when the live path would refuse the profile: an `_ACCOUNT` that does not form a canonical `https://<account>.snowflakecomputing.com` endpoint, an unknown auth lane, or invalid workload identity configuration) |
 | `fsnow profile doctor <profile> --json` | Inspect profile readiness offline |
 | `fsnow profile doctor <profile> --online --json` | Attempt a minimal live probe (`SELECT CURRENT_VERSION()`) and report the credential's remaining lifetime where knowable (a JWT OAuth bearer's `exp`; the PAT lane's active tokens from `SHOW USER PROGRAMMATIC ACCESS TOKENS`); requires the `live` feature and credentials |
 
@@ -919,15 +919,21 @@ is never stored in config and never read into a diagnostic message.
 | `pat` (programmatic access token) | `<PREFIX>_PAT` |
 | `oauth_bearer` | `<PREFIX>_OAUTH_BEARER` |
 | `key_pair_jwt` | `<PREFIX>_PRIVATE_KEY_PEM`, optional `<PREFIX>_PRIVATE_KEY_PASSPHRASE`, optional `<PREFIX>_JWT_VALIDITY_SECONDS` |
+| `workload_identity` | `<PREFIX>_WIF_PROVIDER`, exactly one of `<PREFIX>_WIF_TOKEN` or `<PREFIX>_WIF_TOKEN_FILE`, optional `<PREFIX>_WIF_REFRESH_BEFORE_EXPIRY_SECONDS` |
 
-Auth lanes are implemented in this order: programmatic access token (PAT) for
-fast administrator-managed onboarding, key-pair JWT for long-lived service users
-and rotation, OAuth bearer where an OAuth flow already exists, and workload
-identity federation only after the first three are stable. The
-`workload_identity` lane is quarantined: its library code performs an OIDC token
-exchange that is not Snowflake's documented `WIF.<provider>.<token>` bearer
-scheme, so `profile validate` reports it as unusable (exit 3) and the live path
-refuses it before any request.
+Authentication supports programmatic access tokens, key-pair JWT, OAuth bearer
+tokens, and direct workload identity federation. The workload identity path uses
+Snowflake's documented `WIF.<provider>.<token>` SQL API bearer protocol. The
+workload supplies the provider attestation; no OAuth token exchange or cloud SDK
+is involved. Normal profiles reject legacy exchange URL, scope, and client
+settings before reading credentials or opening a socket.
+
+Workload identity rereads its configured environment handle or projected token
+file before expiry and once after an unauthorized response, within the driver's
+existing retry limit. A missing, malformed, unsigned, oversized, or expired
+replacement token is refused. Tokens and token-file paths remain out of
+authentication diagnostics and receipts. The implementation has no-account
+regression coverage; credentialed provider verification remains outstanding.
 
 The bearer is re-derived before every SQL API request, so a key-pair JWT that
 approaches its validity window during a long poll is re-signed before the next
@@ -957,6 +963,36 @@ fsnow profile validate demo-prod --json
 # With a live build, probe connectivity without emitting any secret:
 fsnow profile doctor demo-prod --online --json
 ```
+
+### Example: a keyless workload with a rotating OIDC token file
+
+Configure the Snowflake service user's workload identity and arrange for the
+workload's identity provider to refresh the projected token file. Then use:
+
+```bash
+export FRANKEN_SNOWFLAKE_WORKLOAD_ACCOUNT="myorg-myaccount"
+export FRANKEN_SNOWFLAKE_WORKLOAD_USER="SVC_WORKLOAD"
+export FRANKEN_SNOWFLAKE_WORKLOAD_AUTH="workload_identity"
+export FRANKEN_SNOWFLAKE_WORKLOAD_WAREHOUSE="COMPUTE_WH"
+export FRANKEN_SNOWFLAKE_WORKLOAD_WIF_PROVIDER="oidc"
+export FRANKEN_SNOWFLAKE_WORKLOAD_WIF_TOKEN_FILE="/run/identity/token"
+fsnow profile validate workload --json
+fsnow query run --profile workload --sql "select current_version()" --json
+```
+
+`WIF_PROVIDER` is required and accepts `aws`, `azure`, `gcp`, or `oidc`. Set
+exactly one of `<PREFIX>_WIF_TOKEN` or `<PREFIX>_WIF_TOKEN_FILE`; the existing
+`OIDC_TOKEN` and `OIDC_TOKEN_FILE` names are accepted as source aliases, with
+conflicting sources refused. The optional `WIF_REFRESH_BEFORE_EXPIRY_SECONDS`
+window is 0–3600 seconds and defaults to 60. Files must contain one signed JWT
+attestation and are limited to 64 KiB. Snowflake verifies the signature and
+configured identity; local checks validate token shape and expiration.
+
+The connector consumes tokens supplied by the workload. It does not fetch
+credentials from AWS, Azure, GCP, or Kubernetes metadata services. Provider token
+requirements and service-user setup are described in the
+[official SQL API authentication guide](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating#using-workload-identity-federation)
+(consulted 2026-12-01).
 
 ### Offline contracts and live data
 

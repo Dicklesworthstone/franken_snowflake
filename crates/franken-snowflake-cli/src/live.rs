@@ -33,7 +33,8 @@ use asupersync::{Cx, Outcome};
 use franken_snowflake_auth::{
     AuthLane, AuthMechanism, AuthProfile, CredentialLifetime, KEYPAIR_JWT_TOKEN_TYPE,
     OAUTH_TOKEN_TYPE, OidcTokenSource, PROGRAMMATIC_ACCESS_TOKEN_TYPE, ProcessSecretResolver,
-    ReauthDecision, SecretSource, SnowflakeAuth,
+    ReauthDecision, SecretSource, SnowflakeAuth, WORKLOAD_IDENTITY_FEDERATION_TOKEN_TYPE,
+    WifProvider,
 };
 use franken_snowflake_cache::{
     CatalogSnapshotRecord, ContentAddress as CacheAddress, ExportKind, ExportRecord,
@@ -3699,7 +3700,7 @@ impl LiveConn {
 
         let account = env_value(&name(&prefix, "ACCOUNT"));
         let user = env_value(&name(&prefix, "USER"));
-        let auth_lane = env_value(&name(&prefix, "AUTH"));
+        let auth_lane = env_value(&name(&prefix, "AUTH")).map(|value| value.to_ascii_lowercase());
         let warehouse = overrides
             .warehouse
             .clone()
@@ -3720,14 +3721,17 @@ impl LiveConn {
         }
 
         let lane = auth_lane.clone().unwrap_or_default();
-        // Refused before any credential is read or any socket opens.
-        if crate::classify_auth_lane(&lane) == crate::AuthLaneStatus::Quarantined {
-            return Err(SnowflakeError::new(
-                SnowflakeErrorCode::ProfileInvalid,
-                crate::WORKLOAD_IDENTITY_QUARANTINE,
-            ));
-        }
-        let secret_env = secret_env_for_lane(&prefix, &lane);
+        // Resolve the direct WIF protocol and exactly one source before opening
+        // a socket or reading credentials. Legacy exchange settings are refused.
+        let wif_config = if crate::wif_profile::is_wif_lane(&lane) {
+            Some(crate::wif_profile::from_env(&prefix)?)
+        } else {
+            None
+        };
+        let secret_env = wif_config
+            .as_ref()
+            .map(|config| config.source_handle.clone())
+            .or_else(|| secret_env_for_lane(&prefix, &lane));
         if let Some(secret_env) = &secret_env
             && env_value(secret_env).is_none()
         {
@@ -3828,8 +3832,8 @@ impl LiveConn {
 }
 
 /// The resolved auth mechanism as the driver's [`AuthProvider`]: every request
-/// re-derives its bearer (so a key-pair JWT is re-signed near expiry while a
-/// statement keeps polling) and a `401` re-signs once for the JWT lane.
+/// re-derives its bearer (re-signing key-pair JWTs or reloading workload
+/// attestations near expiry) and a `401` requests one bounded credential refresh.
 struct MechanismAuth {
     mechanism: AuthMechanism,
 }
@@ -3891,33 +3895,10 @@ where
             Some(recorder) => client.capturing(recorder),
             None => client,
         };
-        let mut mechanism = conn
+        let mechanism = conn
             .auth_profile
             .resolve(&ProcessSecretResolver, &conn.account, &conn.user)
-            .map_err(|error| {
-                let code = match error.stable_code() {
-                    "FSNOW-2004" => SnowflakeErrorCode::CredentialExpired,
-                    _ => SnowflakeErrorCode::CredentialMissing,
-                };
-                SnowflakeError::new(code, error.to_string())
-            })?;
-        if let AuthMechanism::WorkloadIdentityFederation(ref mut wif) = mechanism {
-            let http_client = asupersync::http::Client::default_for_runtime(&cx);
-            wif.token_for_poll_at(
-                &cx,
-                &http_client,
-                &ProcessSecretResolver,
-                now_unix_seconds(),
-            )
-            .await
-            .map_err(|error| {
-                let code = match error.stable_code() {
-                    "FSNOW-2004" => SnowflakeErrorCode::CredentialExpired,
-                    _ => SnowflakeErrorCode::CredentialMissing,
-                };
-                SnowflakeError::new(code, error.to_string())
-            })?;
-        }
+            .map_err(authentication_error)?;
         let mut auth = MechanismAuth { mechanism };
         // Resolve once up front so a missing/invalid credential fails before
         // any request is built, with the same typed error as before.
@@ -5048,6 +5029,7 @@ fn transcript_recorder(conn: &LiveConn) -> Option<Arc<TranscriptRecorder>> {
         "PAT",
         "OAUTH_BEARER",
         "PRIVATE_KEY_PASSPHRASE",
+        "WIF_TOKEN",
         "OIDC_TOKEN",
     ]
     .iter()
@@ -5091,13 +5073,6 @@ fn secret_env_for_lane(prefix: &str, lane: &str) -> Option<String> {
         "pat" | "programmatic_access_token" => Some(name(prefix, "PAT")),
         "oauth" | "oauth_bearer" | "oauth_bearer_token" => Some(name(prefix, "OAUTH_BEARER")),
         "key_pair_jwt" | "jwt" => Some(name(prefix, "PRIVATE_KEY_PEM")),
-        "workload_identity" | "workload_identity_federation" | "oidc" => {
-            if env_value(&name(prefix, "OIDC_TOKEN_FILE")).is_some() {
-                Some(name(prefix, "OIDC_TOKEN_FILE"))
-            } else {
-                Some(name(prefix, "OIDC_TOKEN"))
-            }
-        }
         _ => None,
     }
 }
@@ -5124,32 +5099,19 @@ fn build_auth_profile(prefix: &str, lane: &str) -> Result<AuthProfile, Snowflake
             env_u64(&name(prefix, "JWT_VALIDITY_SECONDS")).unwrap_or(3600),
         )),
         "workload_identity" | "workload_identity_federation" | "oidc" => {
-            let token_source = if let Some(path) = env_value(&name(prefix, "OIDC_TOKEN_FILE")) {
-                OidcTokenSource::file(path)
-            } else if env_value(&name(prefix, "OIDC_TOKEN")).is_some() {
-                OidcTokenSource::env_var(name(prefix, "OIDC_TOKEN"))
-            } else {
-                return Err(SnowflakeError::new(
-                    SnowflakeErrorCode::CredentialMissing,
-                    format!(
-                        "either {}_OIDC_TOKEN_FILE or {}_OIDC_TOKEN must be set",
-                        prefix, prefix
-                    ),
-                ));
+            let config = crate::wif_profile::from_env(prefix)?;
+            let provider = WifProvider::parse(&config.provider).map_err(|error| {
+                SnowflakeError::new(SnowflakeErrorCode::ProfileInvalid, error.to_string())
+            })?;
+            let source = match config.source_file {
+                Some(path) => OidcTokenSource::file(path),
+                None => OidcTokenSource::env_var(config.source_handle),
             };
-            let token_url = env_value(&name(prefix, "OIDC_TOKEN_URL"))
-                .or_else(|| env_value(&name(prefix, "TOKEN_URL")));
-            let scope = env_value(&name(prefix, "OIDC_SCOPE"));
-            let client_id = env_value(&name(prefix, "OIDC_CLIENT_ID"));
-            let refresh_before_expiry_seconds =
-                env_u64(&name(prefix, "OIDC_REFRESH_BEFORE_EXPIRY_SECONDS"));
-            Ok(AuthProfile::WorkloadIdentityFederation {
-                token_source,
-                token_url,
-                scope,
-                client_id,
-                refresh_before_expiry_seconds,
-            })
+            Ok(AuthProfile::documented_workload_identity(
+                provider,
+                source,
+                Some(config.refresh_before_expiry_seconds),
+            ))
         }
         other => Err(SnowflakeError::new(
             SnowflakeErrorCode::ProfileInvalid,
@@ -5269,12 +5231,21 @@ fn validate_bindings(bindings: &BTreeMap<String, Binding>) -> Result<(), Snowfla
     )
 }
 
+fn authentication_error(error: franken_snowflake_auth::AuthError) -> SnowflakeError {
+    let code = match error.stable_code() {
+        "FSNOW-2004" => SnowflakeErrorCode::CredentialExpired,
+        "FSNOW-2002" => SnowflakeErrorCode::ProfileInvalid,
+        _ => SnowflakeErrorCode::CredentialMissing,
+    };
+    SnowflakeError::new(code, error.to_string())
+}
+
 fn authorization_descriptor(
     mechanism: &mut impl SnowflakeAuth,
 ) -> Result<AuthorizationDescriptor, SnowflakeError> {
-    let headers = mechanism.headers_at(now_unix_seconds()).map_err(|error| {
-        SnowflakeError::new(SnowflakeErrorCode::CredentialMissing, error.to_string())
-    })?;
+    let headers = mechanism
+        .headers_at(now_unix_seconds())
+        .map_err(authentication_error)?;
     let bearer = headers
         .authorization_value()
         .strip_prefix("Bearer ")
@@ -5288,6 +5259,9 @@ fn authorization_descriptor(
         PROGRAMMATIC_ACCESS_TOKEN_TYPE => SnowflakeAuthTokenType::ProgrammaticAccessToken,
         KEYPAIR_JWT_TOKEN_TYPE => SnowflakeAuthTokenType::KeypairJwt,
         OAUTH_TOKEN_TYPE => SnowflakeAuthTokenType::OAuth,
+        WORKLOAD_IDENTITY_FEDERATION_TOKEN_TYPE => {
+            SnowflakeAuthTokenType::WorkloadIdentityFederation
+        }
         other => {
             return Err(SnowflakeError::new(
                 SnowflakeErrorCode::Internal,

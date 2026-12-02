@@ -1340,6 +1340,8 @@ pub enum SnowflakeAuthTokenType {
     KeypairJwt,
     /// OAuth bearer token.
     OAuth,
+    /// Direct provider attestation for Snowflake workload identity federation.
+    WorkloadIdentityFederation,
 }
 
 impl SnowflakeAuthTokenType {
@@ -1350,6 +1352,7 @@ impl SnowflakeAuthTokenType {
             Self::ProgrammaticAccessToken => "PROGRAMMATIC_ACCESS_TOKEN",
             Self::KeypairJwt => "KEYPAIR_JWT",
             Self::OAuth => "OAUTH",
+            Self::WorkloadIdentityFederation => "WORKLOAD_IDENTITY_FEDERATION",
         }
     }
 }

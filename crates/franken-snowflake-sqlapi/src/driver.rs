@@ -1323,6 +1323,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
         .with_prior_result_bytes(prior_result_bytes);
     // A statement resumed by its handle has already run: poll it at once.
     let mut poll_now = false;
+    // A successful reauthentication has already derived the next poll's bearer.
+    // Consume it once; later accepted-202 polls resume normal expiry refresh.
+    let mut poll_auth_ready = false;
     let mut submit_interruption = None;
     let mut progress = match start {
         Start::Handle(handle) => {
@@ -1496,14 +1499,17 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     return cancel_locally(cx, client, &auth, &handle, reason).await;
                 }
                 stats.polls = stats.polls.saturating_add(1);
-                // Re-derive the bearer so a near-expiry JWT is re-signed before
-                // the GET instead of after a 401.
-                auth = match provider.descriptor() {
-                    Ok(fresh) => fresh,
-                    Err(error) => {
-                        return abandon_with_error(cx, client, &auth, &handle, error).await;
-                    }
-                };
+                // Normal polls refresh before expiry. The immediate 401 retry
+                // uses the descriptor just returned by reauthentication; a
+                // second derivation could read a rotating token source twice.
+                if !std::mem::take(&mut poll_auth_ready) {
+                    auth = match provider.descriptor() {
+                        Ok(fresh) => fresh,
+                        Err(error) => {
+                            return abandon_with_error(cx, client, &auth, &handle, error).await;
+                        }
+                    };
+                }
                 guard.track(&auth);
                 let poll = within_execution_bounds(
                     cx,
@@ -1556,6 +1562,8 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         Ok(fresh) => {
                             auth = fresh;
                             guard.track(&auth);
+                            poll_auth_ready = true;
+                            poll_now = true;
                             progress = Progress::PollAgain(handle);
                             continue;
                         }
@@ -3249,6 +3257,30 @@ mod tests {
         }
     }
 
+    /// Models a rotating credential source: every derivation can yield a new
+    /// bearer. The transport log therefore exposes unused, duplicate reads.
+    #[derive(Default)]
+    struct RotatingAuth {
+        descriptors: u32,
+        resigns: u32,
+    }
+
+    impl AuthProvider for RotatingAuth {
+        fn descriptor(&mut self) -> Result<AuthorizationDescriptor, SnowflakeError> {
+            self.descriptors += 1;
+            Ok(AuthorizationDescriptor::bearer(
+                SnowflakeAuthTokenType::KeypairJwt,
+                format!("token-derived-{}", self.descriptors),
+                format!("cred_derived{}", self.descriptors),
+            ))
+        }
+
+        fn on_unauthorized(&mut self) -> Result<bool, SnowflakeError> {
+            self.resigns += 1;
+            Ok(true)
+        }
+    }
+
     fn unauthorized() -> Scripted {
         Scripted::Ok(
             StatusClass::Unauthorized,
@@ -3292,6 +3324,62 @@ mod tests {
             assert!(transport.orphan_cancels.borrow().is_empty());
             assert!(transport.cancels_after_local.borrow().is_empty());
         });
+    }
+
+    #[test]
+    fn poll_401_reuses_the_refresh_once_then_rotates_on_later_polls() {
+        for quota in [1, 2, 3] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                *transport.polls.borrow_mut() = vec![
+                    unauthorized(),
+                    Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+                    Scripted::Ok(
+                        StatusClass::Completed,
+                        response_for_handle(RESP_200_SINGLE, &fixture_handle()),
+                    ),
+                ];
+                let mut auth = RotatingAuth::default();
+                let (outcome, stats) = run_statement_with_auth(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut auth,
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(quota),
+                )
+                .await;
+                if quota == 3 {
+                    assert!(matches!(&outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                    assert!(transport.cancels_after_local.borrow().is_empty());
+                } else {
+                    assert!(
+                        matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                            if reason.kind == CancelKind::PollQuota),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(
+                        transport.cancels_after_local.borrow().as_slice(),
+                        [(fixture_handle(), CancelKind::PollQuota)],
+                    );
+                }
+                assert_eq!(auth.resigns, 1);
+                assert_eq!(auth.descriptors, if quota == 3 { 4 } else { 3 });
+                assert_eq!(stats.polls, quota);
+                assert_eq!(stats.poll_quota, quota);
+                assert_eq!(transport.polls.borrow().len(), (3 - quota) as usize);
+                assert_eq!(
+                    *transport.auth_seen.borrow(),
+                    (1..=quota + 1)
+                        .map(|index| format!("cred_derived{index}"))
+                        .collect::<Vec<_>>(),
+                    "the retry uses derived3; the next ordinary poll derives4"
+                );
+                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            });
+        }
     }
 
     #[test]
@@ -3398,7 +3486,7 @@ mod tests {
                 FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
             transport.polls.borrow_mut().push(unauthorized());
             transport.polls.borrow_mut().push(unauthorized());
-            let mut auth = FakeAuth::resigning();
+            let mut auth = RotatingAuth::default();
             let cx = Cx::for_testing();
             let (outcome, stats) = run_statement_with_auth(
                 &cx,
@@ -3426,8 +3514,14 @@ mod tests {
                 error.message
             );
             assert_eq!(auth.resigns, 1, "exactly one re-sign, no loop");
+            assert_eq!(auth.descriptors, 3, "no extra derivation before the retry");
             assert_eq!(stats.polls, 2);
             assert_eq!(transport.orphan_cancels.borrow().len(), 1);
+            assert_eq!(
+                *transport.orphan_cancel_auth.borrow(),
+                ["cred_derived3"],
+                "cleanup keeps the same refreshed credential"
+            );
             assert!(transport.polls.borrow().is_empty());
         });
     }
@@ -4776,7 +4870,7 @@ mod tests {
                             RESP_202.to_vec(),
                         ));
                         transport
-                            .polls
+                           .polls
                             .borrow_mut()
                             .push(Scripted::Ok(StatusClass::Completed, body));
                         transport
