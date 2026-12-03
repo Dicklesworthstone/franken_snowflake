@@ -789,7 +789,9 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                             retry_after_ms,
                             retry_spent_ms,
                         ) {
-                            if let Err(reason) = wait_retry_delay(cx, retry.delay).await {
+                            if let Err(reason) =
+                                wait_retry_delay(cx, retry.delay, attempt_budget).await
+                            {
                                 return TransportOutcome::cancelled(reason);
                             }
                             attempt = attempt.saturating_add(1);
@@ -834,7 +836,8 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                             retry_spent_ms,
                         )
                     {
-                        if let Err(reason) = wait_retry_delay(cx, retry.delay).await {
+                        if let Err(reason) = wait_retry_delay(cx, retry.delay, attempt_budget).await
+                        {
                             return TransportOutcome::cancelled(reason);
                         }
                         attempt = attempt.saturating_add(1);
@@ -2123,11 +2126,20 @@ fn cancel_reason_or(cx: &Cx, fallback: fn() -> CancelReason) -> CancelReason {
     cx.cancel_reason().unwrap_or_else(fallback)
 }
 
-async fn wait_retry_delay(cx: &Cx, delay: Duration) -> Result<(), CancelReason> {
+/// Backoff is query work too: a partition's tighter child deadline must bound
+/// both the exchange and its retry delay. Sleeping against only the ambient
+/// context can keep a cancelled child waiting for a long `Retry-After` before
+/// the next attempt notices its exhausted budget.
+async fn wait_retry_delay(cx: &Cx, delay: Duration, budget: Budget) -> Result<(), CancelReason> {
     if cx.checkpoint().is_err() {
         return Err(cancel_reason_or(cx, CancelReason::parent_cancelled));
     }
-    if asupersync::time::budget_sleep(cx, delay, cx.now_for_observability())
+    let now = cx.now_for_observability();
+    if let Some(reason) = budget_exhaustion_reason_at(budget, now) {
+        return Err(reason);
+    }
+    let delay = budget_timeout_at(budget, now).map_or(delay, |remaining| delay.min(remaining));
+    if asupersync::time::budget_sleep(cx, delay, now)
         .await
         .is_err()
     {
@@ -2135,6 +2147,9 @@ async fn wait_retry_delay(cx: &Cx, delay: Duration) -> Result<(), CancelReason> 
     }
     if cx.checkpoint().is_err() {
         return Err(cancel_reason_or(cx, CancelReason::parent_cancelled));
+    }
+    if let Some(reason) = budget_exhaustion_reason_at(budget, cx.now_for_observability()) {
+        return Err(reason);
     }
     Ok(())
 }
@@ -2717,8 +2732,8 @@ impl std::error::Error for TransportError {}
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::Mutex;
 
     fn endpoint() -> SnowflakeEndpoint {
         SnowflakeEndpoint {
@@ -3609,8 +3624,8 @@ mod tests {
     /// A scripted raw transport: answers each `send` from a queue and records
     /// every request the retry loop actually issued.
     struct ScriptedRaw {
-        responses: RefCell<VecDeque<Result<Response, AsupersyncClientError>>>,
-        requests: RefCell<Vec<RecordedRequest>>,
+        responses: Mutex<VecDeque<Result<Response, AsupersyncClientError>>>,
+        requests: Mutex<Vec<RecordedRequest>>,
         /// Cancel this context from inside `send` (an in-flight cancellation).
         cancel_in_flight: Option<Cx>,
     }
@@ -3629,14 +3644,14 @@ mod tests {
     impl ScriptedRaw {
         fn new(responses: Vec<Result<Response, AsupersyncClientError>>) -> Self {
             Self {
-                responses: RefCell::new(responses.into()),
-                requests: RefCell::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
                 cancel_in_flight: None,
             }
         }
 
         fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.borrow().clone()
+            self.requests.lock().expect("request log lock").clone()
         }
     }
 
@@ -3650,26 +3665,33 @@ mod tests {
             body: Vec<u8>,
             timeout: Option<Duration>,
         ) -> Result<Response, AsupersyncClientError> {
-            self.requests.borrow_mut().push(RecordedRequest {
-                cx: cx.clone(),
-                ambient_capabilities: Cx::current().map(|cx| cx.capabilities()),
-                method,
-                url,
-                headers,
-                body,
-                timeout,
-            });
+            self.requests
+                .lock()
+                .expect("request log lock")
+                .push(RecordedRequest {
+                    cx: cx.clone(),
+                    ambient_capabilities: Cx::current().map(|cx| cx.capabilities()),
+                    method,
+                    url,
+                    headers,
+                    body,
+                    timeout,
+                });
             if let Some(cx) = &self.cancel_in_flight {
                 cx.cancel_with(
                     CancelKind::User,
                     Some("cancelled while the request was in flight"),
                 );
             }
-            self.responses.borrow_mut().pop_front().unwrap_or_else(|| {
-                Err(AsupersyncClientError::Io(std::io::Error::other(
-                    "scripted transport exhausted",
-                )))
-            })
+            self.responses
+                .lock()
+                .expect("response script lock")
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(AsupersyncClientError::Io(std::io::Error::other(
+                        "scripted transport exhausted",
+                    )))
+                })
         }
     }
 
@@ -4194,8 +4216,8 @@ mod tests {
                 .expect("valid cleanup limit");
             cx.set_request_id("lab-cleanup");
             let client = scripted_client(4, vec![ok_json(200, "{}")]);
-            // Complete synchronously so the RefCell-based script need not be
-            // Send. The actual HTTP cleanup executes inside the lab task.
+            // This response is ready on its first poll. The actual HTTP
+            // cleanup executes inside the lab task.
             let outcome = poll_ready(client.cancel_orphaned_statement(
                 &cx,
                 auth(),
@@ -4629,6 +4651,8 @@ mod tests {
                     CancelKind::User,
                 ),
                 (ok_json(200, r#"[["late data"]]"#), true, CancelKind::User),
+                (ok_json(429, "{}"), true, CancelKind::User),
+                (ok_json(503, "{}"), true, CancelKind::User),
                 (network_error(), true, CancelKind::User),
                 (
                     Err(AsupersyncClientError::DeadlineExceeded),
@@ -4639,7 +4663,7 @@ mod tests {
                 let cx = Cx::for_testing();
                 let mut raw = ScriptedRaw::new(vec![response, ok_json(200, "{}")]);
                 raw.cancel_in_flight = cancel_in_flight.then(|| cx.clone());
-                let client = SnowflakeHttpClient::new(fast_retry_config(1), raw);
+                let client = SnowflakeHttpClient::new(fast_retry_config(4), raw);
                 let request = PartitionStreamRequest {
                     seed_partitions: Vec::new(),
                     ..partition_stream_request()
@@ -4722,6 +4746,133 @@ mod tests {
             assert_eq!(requests[0].method, Method::Post);
             assert!(requests[0].url.ends_with("/stmt-stream/cancel"));
         });
+    }
+
+    #[test]
+    fn partition_retry_backoff_stops_at_the_child_deadline_and_cleans_up() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        // Exercise both retry branches through the public stream API. The
+        // ambient task is unbounded; only the partition child has a deadline.
+        // A long Retry-After, exponential 503 backoff and a network failure
+        // must all stop at that deadline, before another GET or sink delivery.
+        for first_status in [Some(429), Some(503), None] {
+            let mut runtime = LabRuntime::new(LabConfig::new(23));
+            let region = runtime.state.create_root_region(Budget::INFINITE);
+            let (task, mut handle) = runtime
+                .state
+                .create_task(region, Budget::INFINITE, async move {
+                    let cx = Cx::current().expect("active lab task");
+                    let started = cx.now_for_observability();
+                    let child_deadline = started + Duration::from_millis(25);
+                    let first_response = match first_status {
+                        Some(429) => Ok(Response::new(429, "rate limited", Vec::new())
+                            .with_header("Retry-After", "30")),
+                        Some(status) => ok_json(status, "{}"),
+                        None => network_error(),
+                    };
+                    let mut config = fast_retry_config(4);
+                    config.retry.base_delay_ms = 10_000;
+                    config.retry.max_delay_ms = 10_000;
+                    config.retry.total_budget_ms = 60_000;
+                    config.retry.deterministic_jitter = false;
+                    let client = SnowflakeHttpClient::new(
+                        config,
+                        ScriptedRaw::new(vec![first_response, ok_json(200, "{}")]),
+                    );
+                    let request = PartitionStreamRequest {
+                        child_budget: Budget::new().with_deadline(child_deadline),
+                        seed_partitions: Vec::new(),
+                        ..partition_stream_request()
+                    };
+                    let mut sink = RecordingPartitionSink::default();
+                    let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                    assert!(
+                        matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                            if reason.kind == CancelKind::Deadline),
+                        "first_status={first_status:?}: {outcome:?}",
+                    );
+                    assert_eq!(cx.now_for_observability(), child_deadline);
+                    assert!(sink.accepted.is_empty());
+                    let requests = client.client.requests();
+                    assert_eq!(requests.len(), 2, "one fetch and one cleanup");
+                    assert_eq!(requests[0].method, Method::Get);
+                    assert!(requests[0].url.ends_with("/stmt-stream?partition=1"));
+                    assert_eq!(requests[0].timeout, Some(Duration::from_millis(25)));
+                    assert_eq!(requests[1].method, Method::Post);
+                    assert!(requests[1].url.ends_with("/stmt-stream/cancel"));
+                    assert!(requests[1].timeout.is_some_and(
+                        |limit| !limit.is_zero() && limit <= DEFAULT_CANCEL_ATTEMPT_TIMEOUT
+                    ));
+                    assert!(cx.cancel_reason().is_none(), "child does not cancel parent");
+                })
+                .expect("spawn partition stream");
+            runtime.scheduler.lock().schedule(task, 0);
+            runtime.run_until_idle();
+            assert!(matches!(handle.try_join(), Ok(None)));
+            runtime.advance_time(24_000_000);
+            runtime.run_until_idle();
+            assert!(
+                matches!(handle.try_join(), Ok(None)),
+                "deadline has not elapsed"
+            );
+            runtime.advance_time(1_000_000);
+            runtime.run_until_quiescent();
+            assert!(matches!(handle.try_join(), Ok(Some(()))));
+            assert!(runtime.is_quiescent());
+            assert!(runtime.check_invariants().is_empty());
+        }
+    }
+
+    #[test]
+    fn partition_retry_before_the_child_deadline_still_delivers_the_result() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        let mut runtime = LabRuntime::new(LabConfig::new(29));
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        let (task, mut handle) = runtime
+            .state
+            .create_task(region, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("active lab task");
+                let started = cx.now_for_observability();
+                let mut config = fast_retry_config(4);
+                config.retry.base_delay_ms = 10;
+                config.retry.max_delay_ms = 10;
+                config.retry.deterministic_jitter = false;
+                let client = SnowflakeHttpClient::new(
+                    config,
+                    ScriptedRaw::new(vec![ok_json(503, "{}"), ok_json(200, r#"[["row"]]"#)]),
+                );
+                let request = PartitionStreamRequest {
+                    child_budget: Budget::new().with_deadline(started + Duration::from_millis(100)),
+                    end_partition_exclusive: 2,
+                    seed_partitions: Vec::new(),
+                    ..partition_stream_request()
+                };
+                let mut sink = RecordingPartitionSink::default();
+                let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                assert!(matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+                assert_eq!(
+                    cx.now_for_observability().duration_since(started),
+                    10_000_000
+                );
+                assert_eq!(sink.accepted.len(), 1);
+                assert_eq!(sink.accepted[0].body, br#"[["row"]]"#);
+                let requests = client.client.requests();
+                assert_eq!(requests.len(), 2);
+                assert!(requests.iter().all(|request| request.method == Method::Get));
+                assert_eq!(requests[0].timeout, Some(Duration::from_millis(100)));
+                assert_eq!(requests[1].timeout, Some(Duration::from_millis(90)));
+            })
+            .expect("spawn partition stream");
+        runtime.scheduler.lock().schedule(task, 0);
+        runtime.run_until_idle();
+        assert!(matches!(handle.try_join(), Ok(None)));
+        runtime.advance_time(10_000_000);
+        runtime.run_until_quiescent();
+        assert!(matches!(handle.try_join(), Ok(Some(()))));
+        assert!(runtime.is_quiescent());
+        assert!(runtime.check_invariants().is_empty());
     }
 
     struct CancellingSink {
