@@ -81,6 +81,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT 1","statement_timeout":120}}}"#,
         r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"query_run","arguments":{"dataset_id":"never_scanned_b3_0000","bindings_env":"UNSET_DATASET_BINDINGS"}}}"#,
         r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"query_run","arguments":{"dataset_id":"never_scanned_b3_0000","allow_multiple_statements":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"../invalid","profile":"demo","out":"download.csv"}}}"#,
+        r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"accepted-handle","profile":"demo","out":"download.parquet","format":"parquet","wait_timeout":120}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -93,7 +95,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 16 && std::time::Instant::now() < deadline {
+    while responses.len() < 18 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -112,8 +114,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        16,
-        "expected 16 responses, got {responses:?}"
+        18,
+        "expected 18 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -134,7 +136,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 31, "{names:?}");
+    assert_eq!(tools.len(), 32, "{names:?}");
     for expected in [
         "capabilities",
         "onboard",
@@ -163,6 +165,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "receipt_refetch",
         "export_plan",
         "export_run",
+        "export_fetch",
         "dataset_profile",
         "profile_doctor",
         "text_index",
@@ -185,6 +188,9 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert_eq!(hint("query_submit", "readOnlyHint"), Some(true.into()));
     assert_eq!(hint("query_submit", "idempotentHint"), Some(false.into()));
     assert_eq!(hint("export_run", "destructiveHint"), Some(true.into()));
+    assert_eq!(hint("export_fetch", "readOnlyHint"), Some(false.into()));
+    assert_eq!(hint("export_fetch", "destructiveHint"), Some(true.into()));
+    assert_eq!(hint("export_fetch", "idempotentHint"), Some(false.into()));
     assert_eq!(hint("text_index", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("text_search", "readOnlyHint"), Some(true.into()));
 
@@ -428,6 +434,61 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             .expect("CLI submit");
         let via_cli: serde_json::Value =
             serde_json::from_slice(&cli.stdout).expect("CLI submit JSON");
+        assert_eq!(stable(via_mcp), stable(via_cli));
+    }
+
+    // Existing-handle exports use the same parser and credential gate via
+    // MCP, with the server's sandbox boundary unconditionally installed.
+    for (id, args) in [
+        (
+            17,
+            vec![
+                "export",
+                "fetch",
+                "../invalid",
+                "--profile",
+                "demo",
+                "--out",
+                "download.csv",
+                "--sandbox-out",
+                "--json",
+            ],
+        ),
+        (
+            18,
+            vec![
+                "export",
+                "fetch",
+                "accepted-handle",
+                "--profile",
+                "demo",
+                "--format",
+                "parquet",
+                "--out",
+                "download.parquet",
+                "--wait-timeout",
+                "120",
+                "--sandbox-out",
+                "--json",
+            ],
+        ),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("export fetch refusal envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("export fetch JSON");
+        assert_eq!(via_mcp["command_id"], "export.fetch");
+        assert_eq!(via_mcp["output_contract_id"], "fsnow.export.fetch.v1");
+        assert_eq!(via_mcp["ok"], false);
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI export fetch");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI export fetch JSON");
         assert_eq!(stable(via_mcp), stable(via_cli));
     }
 }

@@ -1219,7 +1219,7 @@ SQL mode is the expert path. Both modes share one planner.
 ## MCP surface
 
 With the `mcp` feature compiled in, `fsnow mcp serve` exposes the connector's
-read verbs, plus `query_cancel`, `export_run` and `text_index`, as MCP tools backed by the same
+read verbs, plus `query_cancel`, `export_run`, `export_fetch` and `text_index`, as MCP tools backed by the same
 CLI handlers and the same JSON envelope, so the CLI and the MCP server cannot
 diverge into two contracts. The server runs over stdio or HTTP and is
 stdio-first by design; data writes go through the CLI `query write` ladder. A
@@ -1237,19 +1237,43 @@ catalog_graph         catalog_diff          catalog_search
 catalog_relates       catalog_lineage       catalog_cycles
 dataset_inspect       dataset_profile       dataset_validate_manifest
 dataset_describe_operator                   query_plan
-query_run             query_cancel          receipt_show
+query_run             query_submit          query_fetch
+query_status          query_cancel          receipt_show
 receipt_refetch       export_plan           export_run
-text_index            text_search
+export_fetch          text_index            text_search
 ```
 
-`query_cancel`, `export_run` and `text_index` are not read-only (the first
+`query_cancel`, `export_run`, `export_fetch` and `text_index` are not read-only (the first
 cancels a remote statement, the others write local files), and their MCP
 annotations say so. `text_index` takes its columns comma-separated
 (`columns: "BODY,TITLE"`); `text_search` and `text_index` answer with a typed
 refusal in a build without `frankensearch`.
-`export_run` from MCP is confined to the `exports/` directory under the data
+`export_run` and `export_fetch` from MCP are confined to the `exports/` directory under the data
 directory: its `out` must be a relative path without `..` or symlinked
 components, and an existing file is replaced only with `overwrite: true`.
+
+`export_fetch` accepts `statement_handle` and `out`, with optional `profile`,
+`format`, `compression`, `max_rows` (a decimal string), `wait_timeout` (an integer
+from 1 to 86400), `overwrite`, `require_live`, and `progress`. It uses the same
+GET-only streaming handler as the CLI; no SQL, dataset, session, or binding
+arguments are accepted. A cancelled download leaves the existing statement
+running and the destination intact. Once the complete artifact has been
+published, the MCP adapter preserves its successful receipt through its final
+cancellation checkpoint.
+
+For example, an agent can pass the handle returned by `query_submit` to
+`export_fetch` with these arguments:
+
+```json
+{
+  "statement_handle": "01b2c3d4-0000-abcd-0000-000000000001",
+  "profile": "demo-prod",
+  "out": "events.parquet",
+  "format": "parquet",
+  "max_rows": "2000000",
+  "wait_timeout": 300
+}
+```
 
 Over HTTP the server listens on `/mcp` and refuses, before dispatch, any
 request that lacks `Authorization: Bearer $FRANKEN_SNOWFLAKE_MCP_TOKEN` (401),

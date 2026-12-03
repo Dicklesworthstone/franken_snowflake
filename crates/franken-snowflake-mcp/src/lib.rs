@@ -278,6 +278,7 @@ mod fastmcp_surface {
         ReceiptRefetch,
         ExportPlan,
         ExportRun,
+        ExportFetch,
         TextIndex,
         TextSearch,
     }
@@ -312,6 +313,7 @@ mod fastmcp_surface {
         ReadVerb::ReceiptRefetch,
         ReadVerb::ExportPlan,
         ReadVerb::ExportRun,
+        ReadVerb::ExportFetch,
         ReadVerb::TextIndex,
         ReadVerb::TextSearch,
     ];
@@ -759,6 +761,14 @@ mod fastmcp_surface {
                     params: export_params(false),
                     tags: &["export", "snowflake"],
                 },
+                Self::ExportFetch => ToolSpec {
+                    name: "export_fetch",
+                    description: "Stream one existing SQL API statement handle by GET into an atomic local CSV, JSONL, or Parquet artifact. No SQL is submitted; stopping this download leaves the remote statement unchanged. Records a passive observation and verified artifact receipt.",
+                    open_world_hint: true,
+                    read_only: false,
+                    params: export_fetch_params(),
+                    tags: &["export", "snowflake"],
+                },
                 Self::TextIndex => ToolSpec {
                     name: "text_index",
                     description: "Run a read-only query live and index the text of the named columns locally (Frankensearch hash + lexical), each document tied to the statement's receipt and row; `text_search` then ranks them offline. Needs a build with the frankensearch and live features.",
@@ -1037,6 +1047,7 @@ mod fastmcp_surface {
                 }
                 Self::ExportPlan => export_args("plan", arguments),
                 Self::ExportRun => export_args("run", arguments),
+                Self::ExportFetch => export_fetch_args(arguments),
                 Self::TextIndex => {
                     let mut args = vec![
                         "text".to_string(),
@@ -1408,6 +1419,92 @@ mod fastmcp_surface {
         Ok(args)
     }
 
+    fn export_fetch_params() -> Vec<ParamSpec> {
+        vec![
+            ParamSpec::string(
+                "statement_handle",
+                "One existing SQL API statement handle; export batch children separately.",
+                true,
+            ),
+            ParamSpec::string(
+                "profile",
+                "Profile whose credentials retrieve the result; defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE. No warehouse or session is required.",
+                false,
+            ),
+            ParamSpec::string(
+                "out",
+                "File path relative to <data_dir>/exports; absolute paths, .. and symlinks are refused.",
+                true,
+            ),
+            ParamSpec::string_enum(
+                "format",
+                "Artifact format (default csv). Temporal and binary values retain their wire strings because the original session encoding is unknown.",
+                false,
+                &["csv", "jsonl", "parquet"],
+            ),
+            ParamSpec::string_enum(
+                "compression",
+                "CSV/JSONL: none (default) or gzip. Parquet: snappy (default), gzip, or none.",
+                false,
+                &["none", "gzip", "snappy"],
+            ),
+            ParamSpec::string(
+                "max_rows",
+                "Refuse results exceeding this row count; never publish a truncated file (default 1000000, or the profile's EXPORT_MAX_ROWS).",
+                false,
+            ),
+            ParamSpec::bounded_integer(
+                "wait_timeout",
+                "Bound the whole local observation and download in seconds (1..86400, default 60); expiry leaves the remote statement unchanged.",
+                1,
+                86_400,
+                60,
+            ),
+            ParamSpec::boolean(
+                "overwrite",
+                "Atomically replace an existing regular file only after complete retrieval; never follow a symlink.",
+                false,
+            ),
+            ParamSpec::boolean("require_live", "Require live SQL API transport.", false),
+            ParamSpec::boolean("progress", "Emit download progress on stderr.", false),
+        ]
+    }
+
+    fn export_fetch_args(arguments: &Value) -> McpResult<Vec<String>> {
+        let mut args = vec![
+            "export".to_owned(),
+            "fetch".to_owned(),
+            required_string(arguments, "statement_handle")?,
+        ];
+        for (key, flag) in [
+            ("profile", "--profile"),
+            ("format", "--format"),
+            ("compression", "--compression"),
+            ("max_rows", "--max-rows"),
+        ] {
+            if let Some(value) = optional_string(arguments, key)? {
+                args.extend([flag.to_owned(), value]);
+            }
+        }
+        args.extend(["--out".to_owned(), required_string(arguments, "out")?]);
+        if let Some(timeout) = optional_bounded_integer(arguments, "wait_timeout", 1, 86_400)? {
+            args.extend(["--wait-timeout".to_owned(), timeout.to_string()]);
+        }
+        for (key, flag) in [
+            ("overwrite", "--overwrite"),
+            ("require_live", "--require-live"),
+            ("progress", "--progress"),
+        ] {
+            if optional_bool(arguments, key)?.unwrap_or(false) {
+                args.push(flag.to_owned());
+            }
+        }
+        // MCP callers choose a path within the server's export directory.
+        // There is no argument that can disable this boundary.
+        args.extend(["--sandbox-out".to_owned(), "--json".to_owned()]);
+        Ok(args)
+    }
+
     /// Parameters for `export_plan` (stage unload plan) and `export_run` (local file).
     fn export_params(plan: bool) -> Vec<ParamSpec> {
         let mut params = vec![
@@ -1685,9 +1782,8 @@ mod fastmcp_surface {
                 icon: None,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 tags: spec.tags.iter().map(|tag| (*tag).to_string()).collect(),
-                // Truthful hints: only the side-effecting tools (`export_run`
-                // writes a local file, `query_cancel` cancels a remote statement)
-                // are destructive and non-idempotent.
+                // Local artifact writers and remote cancellation have side
+                // effects even when their Snowflake requests only read.
                 annotations: Some(
                     ToolAnnotations::new()
                         .read_only(spec.read_only)
@@ -1719,10 +1815,15 @@ mod fastmcp_surface {
             });
             let output = self.runner.run_cli_contract(args, cancel);
             CANCELLATIONS.finish(request_id);
-            // Once submit transfers ownership, a late cancellation must not
-            // discard the caller's handle. All pre-handoff cancellation still
-            // runs through the shared CLI/driver cleanup path.
-            if self.verb != ReadVerb::QuerySubmit || !successful_submit_handoff(&output) {
+            // Preserve a completed handoff or published artifact even when
+            // cancellation arrives just after the irreversible boundary. The
+            // shared CLI checks cancellation before either boundary.
+            let completed_effect = match self.verb {
+                ReadVerb::QuerySubmit => successful_submit_handoff(&output),
+                ReadVerb::ExportFetch => successful_export_publication(&output),
+                _ => false,
+            };
+            if !completed_effect {
                 ctx.checkpoint()?;
             }
             cli_output_to_mcp_result(self.verb, output)
@@ -1738,9 +1839,10 @@ mod fastmcp_surface {
         let mut builder = Server::new(SERVER_NAME, env!("CARGO_PKG_VERSION"))
             .instructions(
                 "Snowflake SQL API tools. Each tool delegates to the same franken-snowflake \
-                 CLI handler and returns the same deterministic envelope. `export_run` writes \
-                 a local file and `query_cancel` cancels a remote statement; every other tool \
-                 only reads.",
+                 CLI handler and returns the same deterministic envelope. `export_run` and \
+                 `export_fetch` write local artifacts, `text_index` writes a local index, and \
+                 `query_cancel` cancels a remote statement. `export_fetch` retrieves an \
+                 existing handle without submitting SQL or owning its remote execution.",
             )
             .strict_input_validation(true)
             .mask_error_details(true);
@@ -2025,6 +2127,45 @@ mod fastmcp_surface {
             })
     }
 
+    fn successful_export_publication(output: &CliContractOutput) -> bool {
+        if output.exit_code != 0 {
+            return false;
+        }
+        let Ok(envelope) = serde_json::from_str::<Value>(&output.stdout) else {
+            return false;
+        };
+        let data = &envelope["data"];
+        let receipt = &data["export_receipt"];
+        envelope["ok"] == true
+            && envelope["command_id"] == "export.fetch"
+            && envelope["output_contract_id"] == "fsnow.export.fetch.v1"
+            && envelope["outcome_kind"] == "success"
+            && data["artifact_published"] == true
+            && data["passive"] == true
+            && data["status"] == "completed"
+            && envelope["statement_handle"].as_str().is_some_and(|handle| {
+                !handle.is_empty()
+                    && handle.len() <= 128
+                    && handle
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+            && data["resolved_path"]
+                .as_str()
+                .is_some_and(|path| !path.is_empty())
+            && receipt["content_address"]["algorithm"] == "blake3"
+            && receipt["content_address"]["byte_len"].as_u64().is_some()
+            && receipt["content_address"]["digest_hex"]
+                .as_str()
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && receipt["export_id"]
+                            .as_str()
+                            .is_some_and(|id| id.strip_prefix("fsnow-export-") == Some(digest))
+                })
+    }
+
     fn cli_output_to_mcp_result(
         verb: ReadVerb,
         output: CliContractOutput,
@@ -2148,7 +2289,7 @@ mod fastmcp_surface {
                     .and_then(|annotations| annotations.read_only);
                 if matches!(
                     tool.name.as_str(),
-                    "query_cancel" | "export_run" | "text_index"
+                    "query_cancel" | "export_run" | "export_fetch" | "text_index"
                 ) {
                     assert_eq!(read_only, Some(false), "{} has side effects", tool.name);
                 } else {
@@ -2558,6 +2699,70 @@ mod fastmcp_surface {
         }
 
         #[test]
+        fn a_published_export_remains_deliverable_after_the_final_cancellation_boundary()
+        -> Result<(), String> {
+            let digest = "d".repeat(64);
+            let published = json!({
+                "ok": true, "outcome_kind": "success", "command_id": "export.fetch",
+                "output_contract_id": "fsnow.export.fetch.v1", "statement_handle": "01b2-exported",
+                "data": {
+                    "artifact_published": true, "passive": true, "status": "completed",
+                    "resolved_path": "/exports/result.csv",
+                    "export_receipt": {
+                        "export_id": format!("fsnow-export-{digest}"),
+                        "content_address": {"algorithm": "blake3", "digest_hex": digest, "byte_len": 42},
+                    },
+                },
+            });
+            let output = CliContractOutput {
+                exit_code: 0,
+                stdout: published.to_string(),
+                stderr: None,
+            };
+            assert!(successful_export_publication(&output));
+            let content = cli_output_to_mcp_result(ReadVerb::ExportFetch, output)
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                published.to_string()
+            );
+            for (pointer, value) in [
+                ("/ok", json!(false)),
+                ("/outcome_kind", json!("cancelled")),
+                ("/command_id", json!("export.run")),
+                ("/output_contract_id", json!("fsnow.query.fetch.v1")),
+                ("/statement_handle", json!("../invalid")),
+                ("/data/artifact_published", json!(false)),
+                ("/data/passive", json!(false)),
+                ("/data/status", json!("running")),
+                ("/data/resolved_path", Value::Null),
+                ("/data/export_receipt", Value::Null),
+                (
+                    "/data/export_receipt/content_address/digest_hex",
+                    json!("invalid"),
+                ),
+                ("/data/export_receipt/export_id", json!("mismatched-id")),
+            ] {
+                let mut envelope = published.clone();
+                *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
+                assert!(
+                    !successful_export_publication(&CliContractOutput {
+                        exit_code: 0,
+                        stdout: envelope.to_string(),
+                        stderr: None,
+                    }),
+                    "{pointer}"
+                );
+            }
+            assert!(!successful_export_publication(&CliContractOutput {
+                exit_code: 130,
+                stdout: published.to_string(),
+                stderr: None,
+            }));
+            Ok(())
+        }
+
+        #[test]
         fn query_tools_map_dataset_mode_and_session_flags_to_the_cli_contract() -> Result<(), String>
         {
             let dataset_settings = json!({
@@ -2769,6 +2974,152 @@ mod fastmcp_surface {
                     .iter()
                     .any(|param| param.name == "dataset_id")
             );
+            Ok(())
+        }
+
+        #[test]
+        fn export_fetch_forwards_passive_download_controls_and_always_sandboxes()
+        -> Result<(), String> {
+            let args = ReadVerb::ExportFetch
+                .cli_args(&json!({
+                    "statement_handle": "accepted-handle",
+                    "profile": "demo",
+                    "format": "parquet",
+                    "compression": "gzip",
+                    "max_rows": "2000000",
+                    "out": "results/events.parquet",
+                    "wait_timeout": 120,
+                    "overwrite": true,
+                    "require_live": true,
+                    "progress": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                vec![
+                    "export",
+                    "fetch",
+                    "accepted-handle",
+                    "--profile",
+                    "demo",
+                    "--format",
+                    "parquet",
+                    "--compression",
+                    "gzip",
+                    "--max-rows",
+                    "2000000",
+                    "--out",
+                    "results/events.parquet",
+                    "--wait-timeout",
+                    "120",
+                    "--overwrite",
+                    "--require-live",
+                    "--progress",
+                    "--sandbox-out",
+                    "--json",
+                ]
+            );
+            let minimal = ReadVerb::ExportFetch
+                .cli_args(&json!({"statement_handle": "h", "out": "x.csv"}))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                minimal,
+                vec![
+                    "export",
+                    "fetch",
+                    "h",
+                    "--out",
+                    "x.csv",
+                    "--sandbox-out",
+                    "--json"
+                ]
+            );
+
+            for key in [
+                "sql",
+                "query_id",
+                "dataset_id",
+                "role",
+                "warehouse",
+                "statement_timeout",
+                "bindings_env",
+                "query_tag",
+                "allow_multiple_statements",
+                "limit",
+                "raw_cells",
+                "sandbox_out",
+                "location",
+                "header",
+            ] {
+                let mut arguments = json!({"statement_handle": "h", "out": "x.csv"});
+                arguments[key] = json!(false);
+                assert_eq!(
+                    ReadVerb::ExportFetch
+                        .cli_args(&arguments)
+                        .expect_err("unsupported controls")
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{key}",
+                );
+            }
+            for arguments in [
+                json!({"out": "x.csv"}),
+                json!({"statement_handle": "h"}),
+                json!({"statement_handle": "h", "out": ""}),
+                json!({"statement_handle": "h", "out": "x", "wait_timeout": 0}),
+                json!({"statement_handle": "h", "out": "x", "wait_timeout": 86401}),
+                json!({"statement_handle": "h", "out": "x", "wait_timeout": "60"}),
+                json!({"statement_handle": "h", "out": "x", "wait_timeout": 1.5}),
+                json!({"statement_handle": "h", "out": "x", "overwrite": "true"}),
+                json!({"statement_handle": "h", "out": "x", "progress": 1}),
+            ] {
+                assert_eq!(
+                    ReadVerb::ExportFetch
+                        .cli_args(&arguments)
+                        .expect_err("invalid download controls")
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{arguments}",
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn export_fetch_schema_marks_local_writes_and_requires_http_opt_in() -> Result<(), String> {
+            let tools = build_mcp_server(fake_runner).tools();
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == "export_fetch")
+                .ok_or("export_fetch was not registered")?;
+            let annotations = serde_json::to_value(
+                tool.annotations
+                    .as_ref()
+                    .ok_or("missing export annotations")?,
+            )
+            .map_err(|error| error.to_string())?;
+            assert_eq!(annotations["readOnlyHint"], false);
+            assert_eq!(annotations["destructiveHint"], true);
+            assert_eq!(annotations["idempotentHint"], false);
+            assert_eq!(annotations["openWorldHint"], true);
+            assert!(!read_only_tool_names().contains(&"export_fetch"));
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            assert_eq!(
+                tool.input_schema["required"],
+                json!(["statement_handle", "out"])
+            );
+            let properties = &tool.input_schema["properties"];
+            assert_eq!(
+                properties["format"]["enum"],
+                json!(["csv", "jsonl", "parquet"])
+            );
+            assert_eq!(properties["wait_timeout"]["type"], "integer");
+            assert_eq!(properties["wait_timeout"]["minimum"], 1);
+            assert_eq!(properties["wait_timeout"]["maximum"], 86400);
+            assert_eq!(properties["overwrite"]["type"], "boolean");
+            for key in ["sql", "dataset_id", "query_id", "warehouse", "sandbox_out"] {
+                assert!(properties.get(key).is_none(), "{key}");
+            }
             Ok(())
         }
 

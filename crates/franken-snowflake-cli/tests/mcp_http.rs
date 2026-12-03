@@ -228,7 +228,9 @@ fn http_transport_refuses_the_cross_origin_exploit_and_requires_the_token() {
         .collect();
     assert!(names.contains(&"query_plan"), "{names:?}");
     assert!(
-        !names.contains(&"export_run") && !names.contains(&"query_cancel"),
+        !names.contains(&"export_run")
+            && !names.contains(&"export_fetch")
+            && !names.contains(&"query_cancel"),
         "side-effecting tools are hidden over HTTP by default: {names:?}"
     );
     let (status, _, body) = http(
@@ -239,6 +241,14 @@ fn http_transport_refuses_the_cross_origin_exploit_and_requires_the_token() {
     );
     assert_eq!(status, 200);
     assert!(body.contains("--allow-tool export_run"), "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &[host(port), bearer()],
+        r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"h1","profile":"demo","out":"x.csv"}}}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("--allow-tool export_fetch"), "{body}");
     let (status, _, body) = http(
         port,
         "POST",
@@ -289,6 +299,8 @@ fn allowed_origin_and_tool_are_honored() {
             "https://trusted.example",
             "--allow-tool",
             "export_run",
+            "--allow-tool",
+            "export_fetch",
         ],
     );
     let port = server.port;
@@ -318,6 +330,7 @@ fn allowed_origin_and_tool_are_honored() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"export_run\""), "{body}");
+    assert!(body.contains("\"export_fetch\""), "{body}");
     // Reality-check bead B2: even when allowed, the MCP export tool is
     // confined to the export directory; `..` is refused before any statement.
     let (status, _, body) = http(
@@ -329,6 +342,18 @@ fn allowed_origin_and_tool_are_honored() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("may not contain"), "{body}");
     assert!(!body.contains("\"ok\":true"), "{body}");
+    #[cfg(feature = "live")]
+    {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &[host(port), bearer()],
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"h1","profile":"demo","out":"../../escape.csv"}}}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("may not contain"), "{body}");
+        assert!(!body.contains("\"ok\":true"), "{body}");
+    }
 }
 
 #[test]
