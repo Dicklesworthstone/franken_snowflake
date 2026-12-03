@@ -398,6 +398,41 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         self.execute(cx, request, TransportRouteKind::Submit).await
     }
 
+    /// Recover the handle of an interrupted read using its original request ID
+    /// and body with `retry=true&async=true`. This is cleanup of a potentially
+    /// accepted submission, so an exhausted query budget must not block it.
+    /// The separate reserve is bounded and preserves the caller's capabilities
+    /// and explicit cleanup limits. It never authorizes a mutating statement.
+    pub async fn recover_read_submission(
+        &self,
+        cx: &Cx,
+        request: SubmitHttpRequest,
+    ) -> TransportOutcome<SubmitHttpResponse> {
+        if let Err(error) = self
+            .config
+            .limits
+            .enforce(TransportRouteKind::Submit, request.body.len())
+        {
+            return TransportOutcome::err(error.into_snowflake_error());
+        }
+        if !is_read_recovery_request(&request) {
+            return TransportOutcome::err(
+                TransportError::new(
+                    TransportErrorCode::NonIdempotentSubmitRetryRefused,
+                    "submission cleanup requires side-effect-free read SQL and an unambiguous requestId, retry=true, and async=true",
+                )
+                .into_snowflake_error(),
+            );
+        }
+        let limit = self
+            .config
+            .attempt_timeout_for(TransportRouteKind::Submit)
+            .unwrap_or(DEFAULT_SUBMIT_RECOVERY_TIMEOUT)
+            .min(DEFAULT_SUBMIT_RECOVERY_TIMEOUT);
+        self.execute_with_cleanup_budget(cx, request, TransportRouteKind::Submit, limit)
+            .await
+    }
+
     /// Poll a submitted statement handle.
     pub async fn poll_statement(
         &self,
@@ -495,6 +530,23 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             .attempt_timeout_for(TransportRouteKind::Cancel)
             .unwrap_or(DEFAULT_CANCEL_ATTEMPT_TIMEOUT)
             .min(DEFAULT_CANCEL_ATTEMPT_TIMEOUT);
+        self.execute_with_cleanup_budget(cx, request, TransportRouteKind::Cancel, limit)
+            .await
+    }
+
+    /// Only cancellation and validated read-handle recovery may use a fresh
+    /// cleanup reserve. Normal submission/polling stays on the query budget.
+    async fn execute_with_cleanup_budget<R, T>(
+        &self,
+        cx: &Cx,
+        request: R,
+        route_kind: TransportRouteKind,
+        limit: Duration,
+    ) -> TransportOutcome<T>
+    where
+        R: Into<PlannedTransportRequest>,
+        T: FromResponseBody,
+    {
         let (cleanup_cx, cleanup_budget) = match bounded_cleanup_context(cx, limit) {
             Ok(context) => context,
             Err(error) => return TransportOutcome::err(error.into_snowflake_error()),
@@ -503,10 +555,9 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         let limit = budget_timeout_at(cleanup_budget, now)
             .unwrap_or(limit)
             .min(limit);
-        let mut planned = PlannedTransportRequest::from(request);
+        let mut planned = request.into();
         planned.budget = cleanup_budget;
-        let exchange =
-            std::pin::pin!(self.execute(&cleanup_cx, planned, TransportRouteKind::Cancel,));
+        let exchange = std::pin::pin!(self.execute(&cleanup_cx, planned, route_kind));
         let mut bounded = std::pin::pin!(asupersync::time::timeout(now, limit, exchange));
         let result = std::future::poll_fn(|task| {
             // Install the narrowed context only for this poll. Keeping the
@@ -909,6 +960,11 @@ pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 /// answers at once; a stalled one must not hold a command that is already
 /// ending (Ctrl-C, a deadline, a credit cap) for the full exchange bound.
 pub const DEFAULT_CANCEL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest cleanup lookup for an interrupted idempotent read may take,
+/// including retries and backoff. The driver also shares this bound across
+/// authentication refreshes before cancelling any recovered running handle.
+pub const DEFAULT_SUBMIT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Immutable transport configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1630,6 +1686,35 @@ fn submit_query_has_retry_contract(query: &[(&'static str, String)]) -> bool {
             .any(|(key, value)| *key == "retry" && value == "true")
 }
 
+/// Recovery can run after the query budget ends, so validate that this narrow
+/// path cannot be used to submit writes, omit idempotency, or provide conflicting
+/// query parameters. Deserialize only the SQL field; the SQL API crate retains
+/// ownership of the full submission schema and the original bytes are replayed.
+fn is_read_recovery_request(request: &SubmitHttpRequest) -> bool {
+    #[derive(Deserialize)]
+    struct ReadSubmission {
+        statement: String,
+    }
+
+    let TransportRoute::SubmitWithQuery { query } = &request.route else {
+        return false;
+    };
+    let one_value = |name: &str| {
+        let mut values = query
+            .iter()
+            .filter_map(|(key, value)| (*key == name).then_some(value.as_str()));
+        let value = values.next();
+        (values.next().is_none()).then_some(value).flatten()
+    };
+    request.retry_resubmit
+        && one_value("requestId").is_some_and(|value| !value.is_empty())
+        && one_value("retry") == Some("true")
+        && one_value("async") == Some("true")
+        && serde_json::from_slice::<ReadSubmission>(&request.body).is_ok_and(|body| {
+            franken_snowflake_core::sql_lexer::is_side_effect_free_read(&body.statement)
+        })
+}
+
 /// Coarse transport route kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2166,7 +2251,7 @@ pub async fn run_with_cancellation_mask<T>(cx: &Cx, future: impl Future<Output =
 /// Derive a cleanup-only context using the active executor, never manufacture a
 /// detached context. Masking the query context is insufficient: both this transport
 /// and Asupersync's pooled HTTP client independently enforce its expired budget.
-/// The reserve renews execution time only for cancellation, never query work;
+/// The reserve renews time only for cancellation and read-handle recovery;
 /// explicit resource/cleanup limits and diagnostic correlation are preserved.
 ///
 /// Executors such as LabRuntime provide an active Cx and timer without a
@@ -2183,7 +2268,7 @@ fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), Tra
     let capabilities = cx.capabilities();
     if !capabilities.io || !capabilities.time {
         return Err(refused(
-            "remote cancellation requires the caller's IO and TIME capabilities",
+            "statement cleanup requires the caller's IO and TIME capabilities",
         ));
     }
     let active = Cx::current();
@@ -2200,7 +2285,7 @@ fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), Tra
     };
     cx.plan_child_capability_budget(resources, requirements)
         .map_err(|_| {
-            refused("remote cancellation exceeds the caller's resource or cleanup limits")
+            refused("statement cleanup exceeds the caller's resource or cleanup limits")
         })?;
     let reserve = Budget::new()
         .with_deadline(now + limit)
@@ -2211,11 +2296,11 @@ fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), Tra
     let cleanup = if let Some(runtime) = Runtime::current_handle() {
         let cleanup = runtime
             .try_request_cx_with_budget(budget)
-            .map_err(|_| refused("runtime unavailable while reserving remote cancellation"))?;
+            .map_err(|_| refused("runtime unavailable while reserving statement cleanup"))?;
         cleanup
             .apply_child_capability_budget(resources, requirements)
             .map_err(|_| {
-                refused("remote cancellation exceeds the caller's resource or cleanup limits")
+                refused("statement cleanup exceeds the caller's resource or cleanup limits")
             })?;
         cleanup.set_diagnostic_context(
             cx.diagnostic_context()
@@ -2230,13 +2315,13 @@ fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), Tra
         }) || cx.timer_driver().is_none()
         {
             return Err(refused(
-                "remote cancellation requires the caller's active task and timer driver",
+                "statement cleanup requires the caller's active task and timer driver",
             ));
         }
         budget = budget.meet(cx.budget());
         if budget_exhaustion_reason_at(budget, now).is_some() {
             return Err(refused(
-                "remote cancellation cannot reserve a fresh budget on this executor",
+                "statement cleanup cannot reserve a fresh budget on this executor",
             ));
         }
         cx.clone()
@@ -2246,8 +2331,7 @@ fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), Tra
     let _restricted = cleanup
         .restrict::<CapSet<false, true, false, true, false>>()
         .set_current_restricted();
-    let cleanup =
-        Cx::current().ok_or_else(|| refused("remote cancellation context unavailable"))?;
+    let cleanup = Cx::current().ok_or_else(|| refused("statement cleanup context unavailable"))?;
     Ok((cleanup, budget))
 }
 
@@ -4087,6 +4171,184 @@ mod tests {
                     assert_eq!(cx.cancel_reason().map(|reason| reason.kind), Some(kind));
                 }
             }
+        });
+    }
+
+    fn read_recovery_request() -> SubmitHttpRequest {
+        SubmitHttpRequest {
+            route: TransportRoute::SubmitWithQuery {
+                query: vec![
+                    ("requestId", "11111111-1111-4111-8111-111111111111".to_owned()),
+                    ("retry", "true".to_owned()),
+                    ("async", "true".to_owned()),
+                    ("nullable", "true".to_owned()),
+                ],
+            },
+            auth: auth(),
+            body: br#"{"statement":"select ?","bindings":{"1":{"type":"TEXT","value":"original value"}}}"#.to_vec(),
+            retry_resubmit: true,
+        }
+    }
+
+    #[test]
+    fn read_submission_recovery_survives_exhausted_query_budgets() {
+        asupersync::test_utils::run_test(|| async {
+            for (budget, kind) in [
+                (
+                    Budget::new().with_deadline(Time::ZERO),
+                    CancelKind::Deadline,
+                ),
+                (Budget::new().with_poll_quota(0), CancelKind::PollQuota),
+                (Budget::new().with_cost_quota(0), CancelKind::CostBudget),
+                (Budget::new(), CancelKind::User),
+            ] {
+                let cx = Cx::for_testing_with_budget(budget);
+                cx.cancel_with(kind, Some("query budget ended"));
+                cx.set_request_id("interrupted-read");
+                let client = scripted_client(4, vec![ok_json(202, "{}")]);
+                let request = read_recovery_request();
+                assert!(matches!(
+                    client.submit_statement(&cx, request.clone()).await,
+                    TransportOutcome::Cancelled(_)
+                ));
+                assert!(client.client.requests().is_empty());
+
+                let outcome = client.recover_read_submission(&cx, request.clone()).await;
+                assert!(
+                    matches!(outcome, TransportOutcome::Ok(_)),
+                    "{kind:?}: {outcome:?}"
+                );
+                let sent = client.client.requests();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].body, request.body);
+                assert_eq!(sent[0].url, endpoint().route_url(&request.route));
+                assert_eq!(sent[0].method, Method::Post);
+                assert!(
+                    sent[0]
+                        .timeout
+                        .is_some_and(|timeout| timeout <= DEFAULT_SUBMIT_RECOVERY_TIMEOUT)
+                );
+                assert_eq!(sent[0].cx.request_id().as_deref(), Some("interrupted-read"));
+                let caps = sent[0].cx.capabilities();
+                assert!(caps.io && caps.time);
+                assert!(!caps.spawn && !caps.entropy && !caps.remote);
+                assert_eq!(sent[0].ambient_capabilities, Some(caps));
+                assert_eq!(cx.budget(), budget, "query authority must stay exhausted");
+                assert_eq!(cx.cancel_reason().map(|reason| reason.kind), Some(kind));
+            }
+        });
+    }
+
+    #[test]
+    fn read_submission_recovery_refuses_mutation_or_ambiguous_replay() {
+        asupersync::test_utils::run_test(|| async {
+            let mut invalid = Vec::new();
+            for body in [
+                br#"{"statement":"insert into t values (1)"}"#.as_slice(),
+                br#"{"statement":"select my_seq.nextval"}"#,
+                br#"{"statement":"select * from table(to_query(?))"}"#,
+                br#"{"statement":"select 1; delete from t"}"#,
+                br#"{"statement":"select 1","statement":"delete from t"}"#,
+                br#"{"statement":null}"#,
+                br#"{}"#,
+                b"not JSON",
+            ] {
+                let mut request = read_recovery_request();
+                request.body = body.to_vec();
+                invalid.push(request);
+            }
+            for (key, value) in [
+                ("requestId", "different-id"),
+                ("retry", "false"),
+                ("async", "false"),
+            ] {
+                let mut request = read_recovery_request();
+                let TransportRoute::SubmitWithQuery { query } = &mut request.route else {
+                    unreachable!("fixture route");
+                };
+                query.push((key, value.to_owned()));
+                invalid.push(request);
+            }
+            for missing in ["requestId", "retry", "async"] {
+                let mut request = read_recovery_request();
+                let TransportRoute::SubmitWithQuery { query } = &mut request.route else {
+                    unreachable!("fixture route");
+                };
+                query.retain(|(key, _)| *key != missing);
+                invalid.push(request);
+            }
+            let mut not_a_retry = read_recovery_request();
+            not_a_retry.retry_resubmit = false;
+            invalid.push(not_a_retry);
+
+            for request in invalid {
+                let client = scripted_client(4, vec![ok_json(202, "{}")]);
+                let cx = Cx::for_testing_with_budget(Budget::new().with_cost_quota(0));
+                let outcome = client.recover_read_submission(&cx, request).await;
+                assert!(matches!(outcome, TransportOutcome::Err(_)), "{outcome:?}");
+                assert!(client.client.requests().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn read_submission_recovery_respects_cleanup_limits_and_bounds_stalled_io() {
+        use asupersync::cx::cap::CapSet;
+        use asupersync::{CapabilityBudget, CapabilityBudgetRequirements};
+
+        asupersync::test_utils::run_test(|| async {
+            for resources in [
+                CapabilityBudget::new().with_io_bytes(0),
+                CapabilityBudget::new().with_cleanup_budget(Budget::new().with_cost_quota(0)),
+                CapabilityBudget::new().with_cleanup_budget(Budget::new().with_poll_quota(0)),
+                CapabilityBudget::new()
+                    .with_cleanup_budget(Budget::new().with_deadline(Time::ZERO)),
+            ] {
+                let cx = Cx::for_testing();
+                cx.apply_child_capability_budget(resources, CapabilityBudgetRequirements::NONE)
+                    .expect("test resource limits");
+                let client = scripted_client(4, vec![ok_json(202, "{}")]);
+                let outcome = client
+                    .recover_read_submission(&cx, read_recovery_request())
+                    .await;
+                assert!(!matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+                assert!(client.client.requests().is_empty());
+            }
+            let parent = Cx::for_testing();
+            let cx = {
+                let _guard = parent
+                    .restrict::<CapSet<false, true, false, false, false>>()
+                    .set_current_restricted();
+                Cx::current().expect("no IO context")
+            };
+            let client = scripted_client(4, vec![ok_json(202, "{}")]);
+            assert!(matches!(
+                client
+                    .recover_read_submission(&cx, read_recovery_request())
+                    .await,
+                TransportOutcome::Err(_)
+            ));
+            assert!(client.client.requests().is_empty());
+
+            let cx = Cx::for_testing_with_budget(Budget::new().with_deadline(Time::ZERO));
+            let mut config = fast_retry_config(4);
+            config.attempt_timeout = Some(Duration::from_millis(25));
+            let client = SnowflakeHttpClient::new(
+                config,
+                UnresponsiveRaw(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let started = std::time::Instant::now();
+            let outcome = client
+                .recover_read_submission(&cx, read_recovery_request())
+                .await;
+            assert!(
+                matches!(outcome, TransportOutcome::Cancelled(ref reason) if reason.kind == CancelKind::Deadline)
+            );
+            assert_eq!(
+                client.client.0.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
         });
     }
 

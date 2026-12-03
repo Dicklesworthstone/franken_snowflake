@@ -59,6 +59,17 @@ pub trait StatementTransport {
         cx: &Cx,
         request: SubmitHttpRequest,
     ) -> impl Future<Output = TransportOutcome<SubmitHttpResponse>>;
+    /// Look up an interrupted, idempotent read's handle for cleanup. The
+    /// request retains its original ID and body with `retry=true&async=true`.
+    /// Production transports reserve bounded cleanup time even if the query's
+    /// budget is exhausted; the default retains custom transports' submit path.
+    fn recover_read_submission(
+        &self,
+        cx: &Cx,
+        request: SubmitHttpRequest,
+    ) -> impl Future<Output = TransportOutcome<SubmitHttpResponse>> {
+        self.submit_statement(cx, request)
+    }
     /// `GET /api/v2/statements/{handle}`.
     fn poll_statement(
         &self,
@@ -112,6 +123,14 @@ impl<H: RawHttp> StatementTransport for SnowflakeHttpClient<H> {
         request: SubmitHttpRequest,
     ) -> TransportOutcome<SubmitHttpResponse> {
         Self::submit_statement(self, cx, request).await
+    }
+
+    async fn recover_read_submission(
+        &self,
+        cx: &Cx,
+        request: SubmitHttpRequest,
+    ) -> TransportOutcome<SubmitHttpResponse> {
+        Self::recover_read_submission(self, cx, request).await
     }
 
     async fn poll_statement(
@@ -188,7 +207,8 @@ const DROPPED_SUBMIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A cooperative cancellation must not wait for the normal submit timeout
 /// (which can be several minutes) while asking for the abandoned read's handle.
-const SUBMIT_HANDLE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBMIT_HANDLE_RECOVERY_TIMEOUT: Duration =
+    franken_snowflake_http::DEFAULT_SUBMIT_RECOVERY_TIMEOUT;
 
 /// Learn the handle of an abandoned idempotent read, then cancel it if it is
 /// still running. A completed/failed response needs no cancel, and a malformed
@@ -1616,6 +1636,20 @@ impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
         self.inner.submit_statement(cx, request).await
     }
 
+    async fn recover_read_submission(
+        &self,
+        cx: &Cx,
+        request: SubmitHttpRequest,
+    ) -> TransportOutcome<SubmitHttpResponse> {
+        if !self.can_submit || !self.owns_statement {
+            return TransportOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::MutationRefused,
+                "existing-handle observation cannot recover or rerun SQL",
+            ));
+        }
+        self.inner.recover_read_submission(cx, request).await
+    }
+
     async fn poll_statement(
         &self,
         cx: &Cx,
@@ -1853,7 +1887,13 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         // Unmasked, the cancel would abandon the answer and orphan the
         // statement until its server-side timeout. A read abandons it instead
         // and asks for the handle with the async resubmit.
-        let exchange = run_with_cancellation_mask(cx, client.submit_statement(cx, submit));
+        let exchange = run_with_cancellation_mask(cx, async {
+            if learn_handle {
+                client.recover_read_submission(cx, submit).await
+            } else {
+                client.submit_statement(cx, submit).await
+            }
+        });
         let answer = if recoverable_read && !learn_handle {
             match within_execution_bounds(cx, bounds, answered_before_cancel(cx, exchange))
                 .await
@@ -1921,6 +1961,20 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
             }
             SnowflakeOutcome::Err(error) => {
                 return failed_submit_outcome(interrupted.as_ref(), SnowflakeOutcome::err(error));
+            }
+            SnowflakeOutcome::Cancelled(reason) if recoverable_read && !learn_handle => {
+                // An HTTP deadline can return Cancelled before the outer
+                // cancellation watcher observes a pending future. Acceptance is
+                // just as uncertain: await the same bounded handle recovery,
+                // rather than losing its acknowledgement to detached cleanup.
+                interrupted = Some(if cx.is_cancel_requested() {
+                    local_cancel_reason(cx)
+                } else {
+                    reason
+                });
+                learn_handle = true;
+                recovery_deadline =
+                    Some(cx.now_for_observability() + SUBMIT_HANDLE_RECOVERY_TIMEOUT);
             }
             SnowflakeOutcome::Cancelled(reason) => {
                 return failed_submit_outcome(
@@ -9573,6 +9627,11 @@ mod tests {
                         PollPlan::default(),
                     )
                     .await;
+                    let attempted = if matches!(scripted, Scripted::Cancelled(_)) {
+                        2
+                    } else {
+                        1
+                    };
                     match scripted {
                         Scripted::Panicked(message) => assert!(
                             matches!(&outcome, SnowflakeOutcome::Panicked(payload) if payload.message() == message),
@@ -9592,7 +9651,10 @@ mod tests {
                             assert!(matches!(&outcome, SnowflakeOutcome::Err(_)), "{outcome:?}")
                         }
                     }
-                    assert_eq!(transport.submit_queries.borrow().len(), 1);
+                    // A transport cancellation now gets one awaited lookup
+                    // before the unresolved acceptance falls back to the
+                    // detached guard; other ambiguous failures keep that guard.
+                    assert_eq!(transport.submit_queries.borrow().len(), attempted);
                     let pending = transport.dropped_submits.borrow();
                     assert_eq!(pending.len(), 1, "recover the unresolved submission once");
                     assert_eq!(pending[0].body, body);
@@ -9608,6 +9670,53 @@ mod tests {
                     assert!(transport.cancels_after_local.borrow().is_empty());
                     assert!(transport.orphan_cancels.borrow().is_empty());
                     assert!(transport.dropped_cancels.borrow().is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn transport_cancelled_reads_await_handle_recovery_before_returning() {
+        for reason in [
+            CancelReason::deadline(),
+            CancelReason::cost_budget(),
+            CancelReason::poll_quota(),
+            CancelReason::user("caller cancelled"),
+        ] {
+            for asynchronous in [false, true] {
+                asupersync::test_utils::run_test(|| async {
+                    let transport =
+                        FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                    *transport.submit_first.borrow_mut() =
+                        Some(Scripted::Cancelled(reason.clone()));
+                    let (outcome, stats) = run_statement_with_stats(
+                        &Cx::for_testing(),
+                        &transport,
+                        fake_auth(),
+                        SubmitStatementRequest::new("select 1"),
+                        SubmitQueryParams {
+                            asynchronous,
+                            ..idempotent_params()
+                        },
+                        PollPlan::default(),
+                    )
+                    .await;
+                    assert!(
+                        matches!(outcome, SnowflakeOutcome::Cancelled(ref actual) if actual.kind == reason.kind)
+                    );
+                    let queries = transport.submit_queries.borrow();
+                    assert_eq!(queries.len(), 2);
+                    assert_eq!(queries[0][0], queries[1][0], "the request ID is unchanged");
+                    assert!(queries[1].contains(&("retry", "true".to_owned())));
+                    assert!(queries[1].contains(&("async", "true".to_owned())));
+                    assert_eq!(
+                        *transport.cancels_after_local.borrow(),
+                        [(fixture_handle(), reason.kind)]
+                    );
+                    assert!(transport.dropped_submits.borrow().is_empty());
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                    assert_eq!(stats.polls, 0);
+                    assert_eq!(stats.partitions_fetched, 0);
                 });
             }
         }
