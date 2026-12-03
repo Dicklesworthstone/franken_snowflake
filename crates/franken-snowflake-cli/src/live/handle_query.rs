@@ -270,17 +270,17 @@ pub(crate) fn run_query_handle_outcome(
     }
 }
 
-struct ObservationContext<'a> {
-    conn: &'a LiveConn,
-    request_id: &'a str,
-    command_id: &'static str,
-    statement_handle: &'a str,
-    wait_seconds: u32,
-    stats: DriverStats,
+pub(super) struct ObservationContext<'a> {
+    pub(super) conn: &'a LiveConn,
+    pub(super) request_id: &'a str,
+    pub(super) command_id: &'static str,
+    pub(super) statement_handle: &'a str,
+    pub(super) wait_seconds: u32,
+    pub(super) stats: DriverStats,
 }
 
 impl ObservationContext<'_> {
-    fn record(
+    pub(super) fn record(
         &self,
         rows: Option<&LiveRows>,
         completeness: Option<ResultCompleteness>,
@@ -319,7 +319,11 @@ impl ObservationContext<'_> {
             role: None,
             statement_timeout_seconds: 0,
             polls: u64::from(self.stats.polls),
-            event_kind: "statement_observed",
+            event_kind: if self.command_id == "export.fetch" && error.is_none() {
+                "export_written"
+            } else {
+                "statement_observed"
+            },
             extra: serde_json::json!({
                 "wait_timeout_seconds": self.wait_seconds,
                 "observation_ms": self.stats.execution.map(|elapsed| {
@@ -348,7 +352,7 @@ impl ObservationContext<'_> {
         }
     }
 
-    fn stamp(
+    pub(super) fn stamp(
         &self,
         outcome: &mut crate::Outcome,
         status: &str,

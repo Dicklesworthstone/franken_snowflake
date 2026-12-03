@@ -104,10 +104,12 @@ use crate::{
     json_object, json_object_owned, json_string, option_json,
 };
 
+mod export_fetch;
 mod handle_query;
 mod parquet_export;
 mod submit_query;
 
+pub(crate) use export_fetch::export_fetch_outcome;
 pub(crate) use handle_query::run_query_handle_outcome;
 pub(crate) use submit_query::submit_query_outcome;
 
@@ -154,10 +156,115 @@ impl QueryRequestOptions {
     }
 }
 
-/// The exact SQL and typed options shared by every local export writer.
-struct ExportQuery<'a> {
-    sql: &'a str,
-    options: QueryRequestOptions,
+/// Every writer receives either an owned execution or a passive existing handle.
+/// The latter never acquires the remote statement's cancellation obligation.
+enum ExportQuery<'a> {
+    Sql {
+        sql: &'a str,
+        options: QueryRequestOptions,
+    },
+    Existing {
+        statement_handle: &'a str,
+        poll_plan: PollPlan,
+        stats: &'a mut DriverStats,
+    },
+}
+
+impl ExportQuery<'_> {
+    fn is_passive(&self) -> bool {
+        matches!(self, Self::Existing { .. })
+    }
+
+    fn publication_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Existing { poll_plan, .. } => poll_plan
+                .execution_timeout
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
+            Self::Sql { .. } => None,
+        }
+    }
+}
+
+fn execute_export_streaming<S: RowSink + 'static>(
+    conn: &LiveConn,
+    query: ExportQuery<'_>,
+    sink: S,
+) -> Result<(LiveRows, S), SnowflakeError> {
+    match query {
+        ExportQuery::Sql { sql, options } => execute_streaming(conn, sql, options, sink),
+        ExportQuery::Existing {
+            statement_handle,
+            poll_plan,
+            stats,
+        } => export_fetch::fetch_streaming(conn, statement_handle, poll_plan, stats, sink),
+    }
+}
+
+/// Original output parameters are unknown for attached statements. Preserve
+/// temporal/binary cells as text instead of interpreting plausible wire values
+/// using an unverified epoch, timezone, or binary encoding.
+fn passive_export_uses_wire(type_name: &str, precision: Option<i64>, scale: Option<i64>) -> bool {
+    type_name
+        .trim()
+        .split('(')
+        .next()
+        .is_some_and(|base| base.trim().eq_ignore_ascii_case("TIMESTAMP"))
+        || matches!(
+            ColumnCodec::new(type_name, precision, scale).json_repr(),
+            JsonRepr::Date
+                | JsonRepr::Time
+                | JsonRepr::TimestampNtz
+                | JsonRepr::TimestampUtc
+                | JsonRepr::TimestampOffset
+                | JsonRepr::Hex
+        )
+}
+
+fn export_column(
+    column: &franken_snowflake_sqlapi::response::ColumnType,
+    passive: bool,
+) -> ExportColumn {
+    let wire = passive
+        && passive_export_uses_wire(
+            &column.column_type,
+            column.precision.map(i64::from),
+            column.scale.map(i64::from),
+        );
+    ExportColumn::new(
+        column.name.clone(),
+        if wire { "TEXT" } else { &column.column_type },
+    )
+    .nullable(column.nullable)
+    .precision_scale(
+        if wire {
+            None
+        } else {
+            column.precision.and_then(|p| u32::try_from(p).ok())
+        },
+        if wire {
+            None
+        } else {
+            column.scale.and_then(|s| u32::try_from(s).ok())
+        },
+    )
+}
+
+fn validate_export_result(result_set: &ResultSet, passive: bool) -> Result<(), SnowflakeError> {
+    if passive && result_set.is_multi_statement() {
+        let handles = result_set.statement_handles.as_deref().unwrap_or_default();
+        let children = handles
+            .iter()
+            .map(|handle| handle.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!(
+                "this is a multi-statement parent; export one child handle at a time with `export fetch <child-handle>`. Child handles: {children}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A column's name/type/nullability/precision/scale, projected from the
@@ -2342,7 +2449,7 @@ pub fn export_run_outcome(
         };
         match stream_text_export(
             &conn,
-            ExportQuery {
+            ExportQuery::Sql {
                 sql: &sql,
                 options: request_options,
             },
@@ -2379,7 +2486,7 @@ pub fn export_run_outcome(
         };
         match parquet_export::stream_parquet_export(
             &conn,
-            ExportQuery {
+            ExportQuery::Sql {
                 sql: &sql,
                 options: request_options,
             },
@@ -2893,6 +3000,7 @@ struct TextExportOptions {
 }
 
 struct ExportSink {
+    passive: bool,
     options: TextExportOptions,
     file: Option<crate::export_path::ArtifactFile>,
     writer: Option<StreamingTextExport<crate::export_path::ArtifactFile>>,
@@ -2904,6 +3012,7 @@ impl ExportSink {
         &mut self,
         result_set: &ResultSet,
     ) -> Result<&mut StreamingTextExport<crate::export_path::ArtifactFile>, SnowflakeError> {
+        validate_export_result(result_set, self.passive)?;
         let total_rows = u64::try_from(result_set.result_set_meta_data.num_rows).map_err(|_| {
             SnowflakeError::new(
                 SnowflakeErrorCode::UpstreamError,
@@ -2924,14 +3033,7 @@ impl ExportSink {
                 .result_set_meta_data
                 .row_type
                 .iter()
-                .map(|column| {
-                    ExportColumn::new(column.name.clone(), column.column_type.clone())
-                        .nullable(column.nullable)
-                        .precision_scale(
-                            column.precision.and_then(|p| u32::try_from(p).ok()),
-                            column.scale.and_then(|s| u32::try_from(s).ok()),
-                        )
-                })
+                .map(|column| export_column(column, self.passive))
                 .collect();
             let Some(file) = self.file.take() else {
                 return Err(SnowflakeError::new(
@@ -3126,13 +3228,16 @@ fn stream_text_export(
     target_label: &str,
     created_at_ms: u64,
 ) -> Result<(LiveRows, ExportReceipt, String), SnowflakeError> {
+    let passive = query.is_passive();
+    let deadline = query.publication_deadline();
     let sink = ExportSink {
+        passive,
         options,
         file: Some(file),
         writer: None,
         max_rows,
     };
-    let (rows, sink) = execute_streaming(conn, query.sql, query.options, sink)?;
+    let (rows, sink) = execute_export_streaming(conn, query, sink)?;
     let Some(writer) = sink.writer else {
         return Err(SnowflakeError::new(
             SnowflakeErrorCode::Internal,
@@ -3147,6 +3252,9 @@ fn stream_text_export(
             "the text export did not receive the complete result; no artifact was published",
         ));
     }
+    if passive {
+        export_fetch::publication_checkpoint(deadline)?;
+    }
     let (file, receipt, log_line) = writer
         .finish(target_label.to_owned(), created_at_ms)
         .map_err(|error| {
@@ -3155,12 +3263,16 @@ fn stream_text_export(
                 format!("local export failed: {error}"),
             )
         })?;
-    file.commit().map_err(|message| {
-        SnowflakeError::new(
-            SnowflakeErrorCode::Internal,
-            format!("could not write {target_label}: {message}"),
-        )
-    })?;
+    if passive {
+        export_fetch::commit_artifact(file, deadline, target_label)?;
+    } else {
+        file.commit().map_err(|message| {
+            SnowflakeError::new(
+                SnowflakeErrorCode::Internal,
+                format!("could not write {target_label}: {message}"),
+            )
+        })?;
+    }
     Ok((rows, receipt, log_line))
 }
 
@@ -5906,6 +6018,7 @@ mod test_support {
         submission_responses:
             VecDeque<Result<franken_snowflake_sqlapi::driver::StatementSubmission, SnowflakeError>>,
         submitted: Vec<SubmitStatementRequest>,
+        observed: Vec<(String, PollPlan)>,
         submission_params: Vec<SubmitQueryParams>,
         row_caps: Vec<Option<usize>>,
         /// The SQL API `requestId` each statement was submitted with.
@@ -6021,6 +6134,38 @@ mod test_support {
             }
         }
 
+        /// Passive test seam: record a lookup without creating SQL or a
+        /// request ID. The real transport/driver owns GET and cancel proofs.
+        pub(super) fn observe(
+            &self,
+            handle: &str,
+            poll_plan: PollPlan,
+        ) -> (Result<CompletedStatement, SnowflakeError>, DriverStats) {
+            let mut state = self.0.borrow_mut();
+            state.observed.push((handle.to_owned(), poll_plan));
+            let result = state.responses.pop_front().unwrap_or_else(|| {
+                Err(SnowflakeError::new(
+                    SnowflakeErrorCode::Internal,
+                    "scripted transport has no response left for this observation",
+                ))
+            });
+            (
+                result,
+                DriverStats {
+                    polls: 1,
+                    poll_quota: poll_plan.max_polls,
+                    result_byte_cap: poll_plan.result_byte_cap,
+                    execution_timeout: poll_plan.execution_timeout,
+                    cost_quota: poll_plan.cost_quota,
+                    ..DriverStats::default()
+                },
+            )
+        }
+
+        pub(super) fn observations(&self) -> Vec<(String, PollPlan)> {
+            self.0.borrow().observed.clone()
+        }
+
         pub(super) fn submitted(&self) -> Vec<SubmitStatementRequest> {
             self.0.borrow().submitted.clone()
         }
@@ -6068,6 +6213,7 @@ mod test_support {
             responses: responses.into(),
             submission_responses: VecDeque::new(),
             submitted: Vec::new(),
+            observed: Vec::new(),
             submission_params: Vec::new(),
             row_caps: Vec::new(),
             request_ids: Vec::new(),

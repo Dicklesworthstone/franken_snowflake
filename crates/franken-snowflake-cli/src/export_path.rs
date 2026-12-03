@@ -236,7 +236,18 @@ impl ArtifactFile {
     /// # Errors
     /// A flush, sync, destination validation or publication failure. Only this
     /// attempt's temp is removed on failure; an existing destination is retained.
-    pub fn commit(mut self) -> Result<(), String> {
+    pub fn commit(self) -> Result<(), String> {
+        self.commit_with_checkpoint(|| Ok(()))
+    }
+
+    /// Flush and sync the complete file, then let the caller check its local
+    /// cancellation/deadline immediately before the atomic publication. A
+    /// rejected checkpoint leaves the destination untouched and removes only
+    /// this attempt's temporary artifact on drop.
+    pub fn commit_with_checkpoint(
+        mut self,
+        checkpoint: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let Some(writer) = self.file.take() else {
             return Err("the export file was already closed".to_owned());
         };
@@ -249,6 +260,7 @@ impl ArtifactFile {
         let Some(temp) = self.temp.as_ref() else {
             return Err("the export temporary file was already published".to_owned());
         };
+        checkpoint()?;
         if self.target.overwrite {
             std::fs::rename(temp, &self.target.path).map_err(|error| error.to_string())?;
             self.temp = None;
@@ -297,6 +309,51 @@ impl franken_snowflake_export::ExportByteSink for ArtifactFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_publication_checks_the_flushed_file_and_preserves_destination()
+    -> Result<(), String> {
+        use franken_snowflake_export::ExportByteSink as _;
+        let dir = scratch("cancel-publication");
+        let path = dir.join("result.csv");
+        std::fs::write(&path, b"previous artifact").map_err(|error| error.to_string())?;
+        let target = resolve_out(&path.to_string_lossy(), None, true)?;
+        let mut file = open_artifact(&target)?;
+        file.write_chunk(b"complete new artifact")
+            .map_err(|error| error.to_string())?;
+        let mut checkpoint_called = false;
+        let result = file.commit_with_checkpoint(|| {
+            checkpoint_called = true;
+            assert_eq!(
+                std::fs::read(&path).map_err(|error| error.to_string())?,
+                b"previous artifact"
+            );
+            let temp = std::fs::read_dir(&dir)
+                .map_err(|error| error.to_string())?
+                .filter_map(Result::ok)
+                .find(|entry| entry.file_name().to_string_lossy().contains("fsnow-tmp"))
+                .ok_or("pending artifact missing at publication checkpoint")?;
+            // This small buffered write is visible only after commit flushes it.
+            assert_eq!(
+                std::fs::read(temp.path()).map_err(|error| error.to_string())?,
+                b"complete new artifact"
+            );
+            Err("cancelled at publication boundary".to_owned())
+        });
+        assert!(checkpoint_called);
+        assert_eq!(result, Err("cancelled at publication boundary".to_owned()));
+        assert_eq!(
+            std::fs::read(&path).map_err(|error| error.to_string())?,
+            b"previous artifact"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .map_err(|error| error.to_string())?
+                .count(),
+            1
+        );
+        Ok(())
+    }
 
     /// Reality-check bead E5: a committed streaming export becomes the target;
     /// an uncommitted one leaves neither the target nor a temporary file, and

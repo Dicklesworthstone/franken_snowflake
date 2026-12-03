@@ -3,8 +3,9 @@
 use franken_snowflake_export::{ParquetWriterOptions, StreamingParquetExport};
 
 use super::{
-    ExportColumn, ExportQuery, ExportReceipt, LiveConn, LiveRows, ResultSet, RowSink,
-    SnowflakeError, SnowflakeErrorCode, execute_streaming, max_rows_error,
+    ExportQuery, ExportReceipt, LiveConn, LiveRows, ResultSet, RowSink, SnowflakeError,
+    SnowflakeErrorCode, execute_export_streaming, export_column, max_rows_error,
+    validate_export_result,
 };
 use crate::export_path::ArtifactFile;
 
@@ -16,6 +17,7 @@ fn export_error(error: franken_snowflake_export::ExportError) -> SnowflakeError 
 }
 
 struct ParquetSink {
+    passive: bool,
     file: Option<ArtifactFile>,
     writer: Option<StreamingParquetExport<ArtifactFile>>,
     options: ParquetWriterOptions,
@@ -27,6 +29,7 @@ impl ParquetSink {
         &mut self,
         result_set: &ResultSet,
     ) -> Result<&mut StreamingParquetExport<ArtifactFile>, SnowflakeError> {
+        validate_export_result(result_set, self.passive)?;
         let total_rows = u64::try_from(result_set.result_set_meta_data.num_rows).map_err(|_| {
             SnowflakeError::new(
                 SnowflakeErrorCode::UpstreamError,
@@ -41,14 +44,7 @@ impl ParquetSink {
                 .result_set_meta_data
                 .row_type
                 .iter()
-                .map(|column| {
-                    ExportColumn::new(column.name.clone(), column.column_type.clone())
-                        .nullable(column.nullable)
-                        .precision_scale(
-                            column.precision.and_then(|p| u32::try_from(p).ok()),
-                            column.scale.and_then(|s| u32::try_from(s).ok()),
-                        )
-                })
+                .map(|column| export_column(column, self.passive))
                 .collect();
             let file = self.file.take().ok_or_else(|| {
                 SnowflakeError::new(
@@ -128,13 +124,16 @@ pub(super) fn stream_parquet_export(
     target_label: &str,
     created_at_ms: u64,
 ) -> Result<(LiveRows, ExportReceipt, String), SnowflakeError> {
+    let passive = query.is_passive();
+    let deadline = query.publication_deadline();
     let sink = ParquetSink {
+        passive,
         file: Some(file),
         writer: None,
         options,
         max_rows,
     };
-    let (rows, sink) = execute_streaming(conn, query.sql, query.options, sink)?;
+    let (rows, sink) = execute_export_streaming(conn, query, sink)?;
     let writer = sink.writer.ok_or_else(|| {
         SnowflakeError::new(
             SnowflakeErrorCode::Internal,
@@ -149,15 +148,22 @@ pub(super) fn stream_parquet_export(
             "the Parquet export did not receive the complete result; no artifact was published",
         ));
     }
+    if passive {
+        super::export_fetch::publication_checkpoint(deadline)?;
+    }
     let (file, receipt, log_line) = writer
         .finish(target_label.to_owned(), created_at_ms)
         .map_err(export_error)?;
-    file.commit().map_err(|message| {
-        SnowflakeError::new(
-            SnowflakeErrorCode::Internal,
-            format!("could not write {target_label}: {message}"),
-        )
-    })?;
+    if passive {
+        super::export_fetch::commit_artifact(file, deadline, target_label)?;
+    } else {
+        file.commit().map_err(|message| {
+            SnowflakeError::new(
+                SnowflakeErrorCode::Internal,
+                format!("could not write {target_label}: {message}"),
+            )
+        })?;
+    }
     Ok((rows, receipt, log_line))
 }
 
@@ -338,7 +344,7 @@ mod tests {
         let target = crate::export_path::resolve_out(&out.display().to_string(), None, false)?;
         let result = stream_parquet_export(
             &conn,
-            ExportQuery {
+            ExportQuery::Sql {
                 sql: "select id from events",
                 options: QueryRequestOptions::default(),
             },

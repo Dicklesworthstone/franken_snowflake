@@ -188,6 +188,9 @@ enum Command {
         /// Confine `--out` under `<data_dir>/exports` (the MCP tool always sets it).
         sandbox_out: bool,
     },
+    ExportFetch {
+        spec: export_fetch::ExportFetchSpec,
+    },
     Tui {
         profile: Option<String>,
     },
@@ -692,6 +695,16 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         output_contract_id: "fsnow.export.run.v1",
         description: "Export a semantic dataset selection or raw read into a content-addressed local CSV/JSONL/Parquet/frame artifact. Dataset filters retain typed bindings; --max-rows refuses oversized selections, while dataset --limit intentionally selects fewer rows (live feature).",
         read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
+        sensitive_output: true,
+    },
+    CommandSpec {
+        id: "export.fetch",
+        invocation: "franken-snowflake export fetch <statement-handle> [--profile <profile>] --out <path> [--format csv|jsonl|parquet] [--compression none|snappy|gzip] [--max-rows <n>] [--wait-timeout <secs>] [--overwrite] [--sandbox-out] [--require-live] [--progress] --json",
+        output_contract_id: "fsnow.export.fetch.v1",
+        description: "Stream an existing statement's complete result into an atomic, content-addressed local CSV/JSONL/Parquet artifact using GETs only. No SQL is submitted; ending the local wait leaves the remote statement untouched. Batch parents require an individual child handle.",
+        read_only: false,
         provider_network: true,
         mutates_local_state: true,
         sensitive_output: true,
@@ -1607,6 +1620,9 @@ fn export_plan_spec(args: &[String]) -> catalog_surface::ExportPlanSpec {
 
 fn parse_export(args: &[String], output: OutputFormat) -> Result<Command, Outcome> {
     match args.get(1).map(String::as_str) {
+        Some("fetch") => Ok(Command::ExportFetch {
+            spec: export_fetch::parse(args, output)?,
+        }),
         Some("plan") => Ok(Command::ExportPlan {
             spec: export_plan_spec(args),
         }),
@@ -1654,7 +1670,7 @@ fn parse_export(args: &[String], output: OutputFormat) -> Result<Command, Outcom
                 "franken-snowflake export run --profile <profile> --sql <select> --format csv --out <path> --json"
                     .to_string(),
             ],
-            did_you_mean(other, &["plan", "run"]),
+            did_you_mean(other, &["plan", "run", "fetch"]),
         )),
         None => Err(usage_error(
             output,
@@ -2048,6 +2064,7 @@ fn dispatch(invocation: Invocation) -> Outcome {
             out,
             sandbox_out,
         } => export_run_dispatch(invocation.output, request_id, spec, out, sandbox_out),
+        Command::ExportFetch { spec } => export_fetch::outcome(invocation.output, request_id, spec),
         Command::Tui { profile } => tui_dispatch(invocation.output, request_id, profile),
         Command::TextIndex { spec } => text_index_dispatch(invocation.output, request_id, spec),
         Command::TextSearch { name, query, limit } => {
@@ -3606,6 +3623,70 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             }));
             inputs
         }
+        "export.fetch" => vec![
+            input(
+                "statement_handle",
+                "string",
+                true,
+                "positional: one existing SQL API statement handle (use a child handle for a batch)",
+            ),
+            PROFILE_INPUT,
+            input(
+                "format",
+                "string",
+                false,
+                "csv (default), jsonl, or parquet (--format)",
+            ),
+            input(
+                "compression",
+                "string",
+                false,
+                "CSV/JSONL: none (default) or gzip; Parquet: snappy (default), gzip, or none (--compression)",
+            ),
+            input(
+                "out",
+                "string",
+                true,
+                "Local artifact path; published atomically only after the entire result is retrieved (--out)",
+            ),
+            input(
+                "overwrite",
+                "boolean",
+                false,
+                "Atomically replace an existing output file (--overwrite); symlinks and non-file targets are always refused",
+            ),
+            input(
+                "sandbox_out",
+                "boolean",
+                false,
+                "Confine the relative output path under <data dir>/exports (--sandbox-out; always enabled by MCP export_fetch)",
+            ),
+            input(
+                "max_rows",
+                "integer",
+                false,
+                "Refuse the entire artifact if the result exceeds this row count (--max-rows; default <PREFIX>_EXPORT_MAX_ROWS or 1000000)",
+            ),
+            input(
+                "wait_timeout",
+                "integer",
+                false,
+                "Bound local waiting and retrieval, 1..=86400 seconds (--wait-timeout; default 60); does not change the original SQL timeout",
+            ),
+            input(
+                "require_live",
+                "boolean",
+                false,
+                "Require live provider data (--require-live)",
+            ),
+            input(
+                "progress",
+                "boolean",
+                false,
+                "Emit retrieval progress as NDJSON on stderr (--progress)",
+            ),
+            OUTPUT_INPUT,
+        ],
         "tui" => vec![PROFILE_INPUT],
         "text.index" => vec![
             PROFILE_INPUT,
@@ -6558,6 +6639,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::CatalogSearch { .. } => "catalog.search",
         Command::ExportPlan { .. } => "export.plan",
         Command::ExportRun { .. } => "export.run",
+        Command::ExportFetch { .. } => "export.fetch",
         Command::Tui { .. } => "tui",
         Command::McpServe { .. } => "mcp.serve",
         Command::TextIndex { .. } => "text.index",
@@ -7122,6 +7204,7 @@ mod export_path;
 pub mod adapter;
 mod catalog_surface;
 mod dataset_mode;
+mod export_fetch;
 mod health;
 mod local_store;
 mod query_options;

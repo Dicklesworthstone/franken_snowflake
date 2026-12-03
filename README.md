@@ -862,12 +862,14 @@ that live transport and credentials are required); it never fakes an execution.
 | `fsnow receipt refetch <receipt-hash> [--profile <p>] [--limit <rows>] [--raw-cells] --json` | Re-read a completed statement's rows from Snowflake's result cache (`RESULT_SCAN` on the receipt's query id, kept about 24 hours) without running it again; an older receipt is refused (`FSNOW-7001`), an unknown one is `FSNOW-7002` (live feature) |
 | `fsnow export plan --profile <p> --sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl\|parquet] [--compression none\|gzip\|snappy] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json` | Build a content-addressed `COPY INTO <stage>` plan (Snowflake-side unload) and the exact `query write` command that executes it |
 | `fsnow export run [--profile <p>] --dataset <id>\|--sql <select>\|--query-id <id> --format csv\|jsonl\|parquet\|frame [--compression none\|snappy\|gzip] --out <path> [--overwrite] [--max-rows <n>] [--progress] --json` | Run a read live and write a content-addressed local CSV/JSONL/Parquet/frame artifact (live feature; frame requires `--features frankenpandas`). CSV, JSONL, and Parquet stream to an atomic temporary file as partitions arrive; a result over `--max-rows` (default 1000000) is refused with no file left. `--progress` (also on `query run`) writes one JSON object per statement event (`submitted`, `polled`, `partition_fetched` with rows and bytes, `completed`) to stderr; stdout stays the single envelope. An existing file is replaced only with `--overwrite` (atomically, via rename); a symlink or non-file target is refused. The envelope reports `resolved_path` and `overwrote` |
+| `fsnow export fetch <statement-handle> [--profile <p>] --out <path> [--format csv\|jsonl\|parquet] [--compression none\|snappy\|gzip] [--max-rows <n>] [--wait-timeout <secs>] [--overwrite] [--progress] --json` | Stream an existing handle directly into a verified local artifact using GET requests. Requires no SQL submission or warehouse/session setting. Local timeout, cancellation, or a failed download leaves the remote statement unchanged and does not publish a partial file |
 
 ```bash
 fsnow export plan --profile demo-prod --sql "select * from events" --location @my_stage/exports/run_001 --format jsonl --json
 fsnow export run --profile demo-prod --sql "select * from events limit 1000" --format csv --out events.csv --json
 fsnow export run --profile demo-prod --sql "select * from events" --format jsonl --compression gzip --out events.jsonl.gz --json
 fsnow export run --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --max-rows 2000000 --format parquet --out events.parquet --json
+fsnow export fetch 01b2c3d4-0000-abcd-0000-000000000001 --profile demo-prod --format parquet --out events.parquet --max-rows 2000000 --wait-timeout 300 --json
 fsnow receipt show 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 --json
 ```
 
@@ -926,6 +928,23 @@ supports `snappy` (the default), `gzip`, or `none` as its internal page codec;
 frame output accepts `none`. Unsupported combinations are refused before a
 statement is submitted. Oversized or incomplete text results leave the existing
 destination intact, including when `--overwrite` was requested.
+
+Use `export fetch` after `query submit` when results should go straight to a file.
+It attaches to the returned handle, waits through running responses, and streams
+completed partitions through the same bounded writers as `export run`.
+`--wait-timeout` bounds the entire observation and download (default 60 seconds,
+range 1–86400); `--max-rows` and the profile's `EXPORT_MAX_BYTES` ceiling reject
+oversized results. An expired local wait can be retried with the same handle. Remote
+execution stops only through an explicit `query cancel` or its original server
+execution timeout. Batch parent handles are refused; export each child separately.
+
+Existing handles do not reveal the original session's output-format settings.
+Passive exports therefore preserve temporal and binary cells as their original
+wire strings, including UTF8 columns in Parquet, and report the original and
+exported types. They do not guess a timestamp or binary encoding. Their receipts
+record the observed handle, retrieved partitions, and artifact hash without
+claiming the original SQL, bindings, session, submission request ID, or execution
+cost. Observation receipts are excluded from execution-result cache candidates.
 
 Receipts, audit events, catalog snapshots, and dataset manifests live in an
 append-only JSONL store under the platform data directory

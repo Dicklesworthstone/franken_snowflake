@@ -513,6 +513,158 @@ fn raw_batch_plan_uses_execution_guards_and_counts_only_real_statements() {
 }
 
 #[test]
+fn handle_export_is_discoverable_and_rejects_unsupported_inputs_before_io() {
+    let h = Harness::new("handle-export-preflight");
+    let caps = h.run(&["capabilities", "--json"]).json();
+    let spec = caps["data"]["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .find(|spec| spec["command_id"] == "export.fetch")
+        .expect("export.fetch is discoverable");
+    assert_eq!(spec["output_contract_id"], "fsnow.export.fetch.v1");
+    assert_eq!(spec["safety"]["read_only"], false);
+    assert_eq!(spec["safety"]["provider_network"], true);
+    assert_eq!(spec["safety"]["mutates_local_state"], true);
+    let properties = &spec["input_schema"]["properties"];
+    assert_eq!(properties["statement_handle"]["type"], "string");
+    assert_eq!(properties["wait_timeout"]["type"], "integer");
+    assert_eq!(properties["max_rows"]["type"], "integer");
+    for unsupported in [
+        "sql",
+        "dataset",
+        "query_id",
+        "role",
+        "warehouse",
+        "limit",
+        "statement_timeout",
+    ] {
+        assert!(properties.get(unsupported).is_none(), "{unsupported}");
+    }
+    let path = h.data_dir.join("must-not-be-written.csv");
+    let out = path.to_str().expect("UTF-8 path");
+    for handle in [
+        "../escape",
+        "h?partition=1",
+        "h/path",
+        "https://host/h",
+        "h\nheader",
+        "",
+    ] {
+        let run = h.run(&[
+            "export",
+            "fetch",
+            handle,
+            "--profile",
+            "e2e",
+            "--out",
+            out,
+            "--json",
+        ]);
+        assert_eq!(run.exit, 64, "{handle:?}: {}", run.stdout);
+        assert_eq!(run.json()["command_id"], "export.fetch");
+    }
+    for extra in [
+        vec!["--sql", "SELECT 1"],
+        vec!["--query-id", "another-query"],
+        vec!["--dataset", "never-scanned"],
+        vec!["--role", "ADMIN"],
+        vec!["--warehouse", "WH"],
+        vec!["--bindings-env", "SECRET_BINDINGS"],
+        vec!["--statement-timeout", "10"],
+        vec!["--limit", "10"],
+        vec!["--raw-cells"],
+        vec!["--allow-multiple-statements"],
+        vec!["--dry-run"],
+        vec!["--wait-timeout", "0"],
+        vec!["--wait-timeout", "86401"],
+        vec!["--max-rows", "0"],
+        vec!["--max-rows", "many"],
+        vec!["--format", "frame"],
+        vec!["--format", "orc"],
+        vec!["--format", "csv", "--compression", "snappy"],
+        vec!["--format", "parquet", "--compression", "brotli"],
+        vec!["--overwrite=false"],
+        vec!["--progress=false"],
+        vec!["--profile", "other-profile"],
+        vec!["another-handle"],
+    ] {
+        let mut args = vec![
+            "export",
+            "fetch",
+            "h1",
+            "--profile",
+            "e2e",
+            "--out",
+            out,
+            "--json",
+        ];
+        args.extend(extra);
+        let run = h.run(&args);
+        assert_eq!(run.exit, 64, "{args:?}: {}", run.stdout);
+        assert_eq!(run.json()["command_id"], "export.fetch");
+        assert_eq!(run.json()["output_contract_id"], "fsnow.export.fetch.v1");
+    }
+    let missing = h.run(&["export", "fetch", "h1", "--profile", "e2e", "--json"]);
+    assert_eq!(missing.exit, 64, "{}", missing.stdout);
+    assert!(
+        !path.exists(),
+        "preflight refusals must not create an artifact"
+    );
+    assert!(
+        !h.data_dir.join("exports").exists(),
+        "preflight must not create the output sandbox"
+    );
+}
+
+#[test]
+fn handle_export_uses_default_profile_and_refuses_unavailable_transport_truthfully() {
+    let h = Harness::new("handle-export-default-profile");
+    for (format, compression) in [("csv", "gzip"), ("jsonl", "none"), ("parquet", "snappy")] {
+        let path = h.data_dir.join(format!("result.{format}"));
+        let run = h.run_with(
+            &[
+                "export",
+                "fetch",
+                "h1",
+                "--out",
+                path.to_str().expect("UTF-8 path"),
+                "--format",
+                format,
+                "--compression",
+                compression,
+                "--max-rows",
+                "2000",
+                "--wait-timeout",
+                "12",
+                "--require-live",
+                "--json",
+            ],
+            &[("FRANKEN_SNOWFLAKE_DEFAULT_PROFILE", "e2e")],
+        );
+        let value = assert_envelope(&run, "export.fetch");
+        assert_eq!(value["output_contract_id"], "fsnow.export.fetch.v1");
+        assert_eq!(value["profile_id"], "e2e");
+        assert_eq!(value["ok"], false);
+        #[cfg(feature = "live")]
+        assert_eq!(run.code(), "FSNOW-2002", "{}", run.stdout);
+        #[cfg(not(feature = "live"))]
+        {
+            assert_eq!(run.code(), "FSNOW-3003", "{}", run.stdout);
+            assert_eq!(value["data"]["require_live"], true);
+            assert_eq!(value["data"]["passive"], true);
+            assert_eq!(value["data"]["statements_submitted"], 0);
+            assert_eq!(value["data"]["artifact_published"], false);
+            assert_eq!(value["data"]["format"], format);
+            assert_eq!(value["data"]["compression"], compression);
+            assert_eq!(value["data"]["max_rows"], "2000");
+            assert_eq!(value["data"]["wait_timeout"], "12");
+        }
+        assert!(!path.exists(), "no-account refusal must leave no artifact");
+    }
+}
+
+#[test]
 fn raw_query_plan_refuses_invalid_limits_and_keeps_all_read_statement_kinds() {
     let h = Harness::new("raw-plan-validation");
     for limit in ["0", "100001", "no-limit"] {
@@ -608,6 +760,7 @@ fn capabilities_registry_documents_every_command_with_input_schemas() {
         "receipt.show",
         "export.plan",
         "export.run",
+        "export.fetch",
         "mcp.serve",
         "tui",
     ] {

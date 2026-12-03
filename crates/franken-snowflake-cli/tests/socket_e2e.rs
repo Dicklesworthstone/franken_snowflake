@@ -562,16 +562,15 @@ impl Run {
 /// Existing-handle observations must not invent an original submission or
 /// session. Both successful and failed observations retain the requested handle.
 fn assert_passive_handle_contract(run: &Run, verb: &str, handle: &str) {
+    assert_existing_handle_contract(run, &format!("query.{verb}"), handle);
+}
+
+fn assert_existing_handle_contract(run: &Run, command: &str, handle: &str) {
     let envelope = &run.envelope;
-    assert_eq!(
-        envelope["command_id"],
-        format!("query.{verb}"),
-        "{}",
-        run.context()
-    );
+    assert_eq!(envelope["command_id"], command, "{}", run.context());
     assert_eq!(
         envelope["output_contract_id"],
-        format!("fsnow.query.{verb}.v1"),
+        format!("fsnow.{command}.v1"),
         "{}",
         run.context()
     );
@@ -832,13 +831,16 @@ fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
     assert_eq!(
         run.envelope["data"]["rows"],
         serde_json::json!([
-            ["2020-01-01", "ENTITY123"],
-            ["2020-01-02", "ENTITY124"],
-            ["1970-01-04", "gamma"],
-            ["1970-01-05", "delta"],
-            ["1970-01-06", "epsilon"],
+            ["18262", "ENTITY123"],
+            ["18263", "ENTITY124"],
+            ["3", "gamma"],
+            ["4", "delta"],
+            ["5", "epsilon"],
         ])
     );
+    // This invocation did not choose the original statement's output formats;
+    // even a plausible DATE epoch count must retain its original wire text.
+    assert_eq!(run.envelope["data"]["columns"][0]["json_repr"], "wire");
     assert_eq!(run.envelope["data"]["partitions_fetched"], 3);
     assert_eq!(
         run.envelope["budget_consumed"]["result_bytes"],
@@ -909,6 +911,285 @@ fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
     );
     assert_eq!(server.seen().len(), 5, "inline rows satisfy the limit");
     assert_passive_wire(&server.seen());
+}
+
+/// An existing handle is enough to write a complete local artifact. These are
+/// real GETs, including a running response and a compressed partition, through
+/// the production binary; no SQL submission or warehouse probe is allowed.
+#[test]
+fn export_fetch_streams_existing_partitions_with_passive_receipts() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f251";
+    const LAST: &[u8] = br#"{"data":[["5","epsilon"]]}"#;
+    let total_bytes =
+        completed_multi(HANDLE).body.len() + scenarios::PARTITION_1_PLAIN.len() + LAST.len();
+    let expected_rows: Vec<Vec<Option<String>>> = [
+        ("18262", "ENTITY123"),
+        ("18263", "ENTITY124"),
+        ("3", "gamma"),
+        ("4", "delta"),
+        ("5", "epsilon"),
+    ]
+    .into_iter()
+    .map(|(date, entity)| vec![Some(date.to_owned()), Some(entity.to_owned())])
+    .collect();
+    for format in ["csv", "jsonl", "parquet"] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, |request, before| {
+            if request.is_poll_of(HANDLE) {
+                return if before.iter().any(|seen| seen.is_poll_of(HANDLE)) {
+                    completed_multi(HANDLE)
+                } else {
+                    running(HANDLE)
+                };
+            }
+            if request.method == "GET" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}") {
+                return match request.query("partition") {
+                    Some("1") => scenarios::gzip_partition(),
+                    Some("2") => MockHttpResponse::json(200, LAST.to_vec()),
+                    _ => not_found(),
+                };
+            }
+            not_found()
+        });
+        let h = Harness::new("handle-export", &cert);
+        let out = h.dir.join("store").join(format!("existing.{format}"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let args = [
+            "export",
+            "fetch",
+            HANDLE,
+            "--profile",
+            "sock",
+            "--out",
+            &out_arg,
+            "--format",
+            format,
+            "--max-rows",
+            "5",
+            "--wait-timeout",
+            "5",
+            "--require-live",
+            "--progress",
+            "--json",
+        ];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "0.000001")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "1")
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES",
+                    total_bytes.to_string(),
+                )
+                .env("FRANKEN_SNOWFLAKE_SOCK_PARTITION_CONCURRENCY", "1")
+                .output()
+                .expect("fetch existing result into an artifact"),
+        );
+        assert_eq!(run.exit, 0, "{format}: {}", run.context());
+        assert_existing_handle_contract(&run, "export.fetch", HANDLE);
+        assert_eq!(run.envelope["data_source"], "live");
+        let data = &run.envelope["data"];
+        assert_eq!(data["artifact_published"], true);
+        assert_eq!(data["streamed"], true);
+        assert_eq!(data["row_count"], 5);
+        assert_eq!(data["result_completeness"]["returned_rows"], 5);
+        assert_eq!(data["result_completeness"]["fetched_rows"], 5);
+        assert_eq!(data["result_completeness"]["partitions_fetched"], 3);
+        assert_eq!(data["result_completeness"]["truncated"], false);
+        assert_eq!(data["export_columns"][0]["snowflake_type"], "DATE");
+        assert_eq!(data["export_columns"][0]["export_type"], "TEXT");
+        assert_eq!(data["export_columns"][0]["wire_preserved"], true);
+        assert_eq!(run.envelope["budget_consumed"]["result_bytes"], total_bytes);
+        assert_eq!(
+            run.envelope["budget_consumed"]["result_byte_cap"],
+            total_bytes
+        );
+        assert!(
+            run.envelope["budget_consumed"]
+                .get("estimated_microcredits")
+                .is_none()
+        );
+        let bytes = fs::read(&out).expect("published export");
+        let artifact_receipt: franken_snowflake_export::ExportReceipt =
+            serde_json::from_value(data["export_receipt"].clone()).expect("export receipt");
+        artifact_receipt
+            .content_address
+            .verify(&bytes)
+            .expect("receipt hashes the exact published artifact");
+        assert_eq!(artifact_receipt.row_count, Some(5));
+        match format {
+            "csv" => assert_eq!(
+                bytes,
+                b"EVENT_DATE,ENTITY_ID\n18262,ENTITY123\n18263,ENTITY124\n3,gamma\n4,delta\n5,epsilon\n"
+            ),
+            "jsonl" => {
+                let records: Vec<serde_json::Value> = String::from_utf8(bytes)
+                    .expect("JSONL UTF8")
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+                    .collect();
+                let expected: Vec<serde_json::Value> = expected_rows
+                    .iter()
+                    .map(|row| serde_json::json!({"EVENT_DATE": row[0], "ENTITY_ID": row[1]}))
+                    .collect();
+                assert_eq!(records, expected);
+            }
+            "parquet" => {
+                let input = franken_snowflake_export::parquet::read_parquet_records(&bytes)
+                    .expect("valid Parquet artifact");
+                assert_eq!(input.columns[0].snowflake_type, "TEXT");
+                let actual_rows: Vec<_> = input
+                    .partitions
+                    .into_iter()
+                    .flat_map(|partition| partition.rows)
+                    .collect();
+                assert_eq!(actual_rows, expected_rows);
+            }
+            _ => unreachable!("formats enumerated above"),
+        }
+        let receipt = assert_observation_receipt(
+            &h,
+            server.port,
+            &run,
+            HANDLE,
+            "observed_completed",
+            "completed",
+        );
+        assert_eq!(receipt["outcome_kind"], "success");
+        assert_eq!(receipt["row_count"], 5);
+        assert_eq!(receipt["result_completeness"]["truncated"], false);
+        assert_eq!(receipt["extra"]["details"]["artifact_published"], true);
+        assert_eq!(
+            receipt["extra"]["details"]["content_hash"],
+            artifact_receipt.content_address.digest_hex
+        );
+        let seen = server.seen();
+        assert_eq!(seen.len(), 4, "two polls and two partitions: {seen:?}");
+        assert_eq!(
+            seen.iter()
+                .filter(|request| request.is_poll_of(HANDLE))
+                .count(),
+            2
+        );
+        assert_eq!(
+            seen.iter()
+                .filter_map(|request| request.query("partition"))
+                .collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
+        assert_passive_wire(&seen);
+    }
+}
+
+/// Even with --overwrite, bytes streamed before a later transfer failure must
+/// remain private. The prior complete artifact survives and the remote handle
+/// is never cancelled by this passive observer.
+#[test]
+fn export_fetch_transfer_failures_preserve_prior_artifacts_without_remote_cancel() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f252";
+    const LAST: &[u8] = br#"{"data":[["5","epsilon"]]}"#;
+    const PREVIOUS: &[u8] = b"previous complete artifact\n";
+    let total_bytes =
+        completed_multi(HANDLE).body.len() + scenarios::PARTITION_1_PLAIN.len() + LAST.len();
+    for truncated in [false, true] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_poll_of(HANDLE) {
+                return completed_multi(HANDLE);
+            }
+            if request.method == "GET" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}") {
+                return match request.query("partition") {
+                    Some("1") => scenarios::gzip_partition(),
+                    Some("2") if truncated => {
+                        MockHttpResponse::json(200, br#"{"data":[]}"#.to_vec())
+                    }
+                    Some("2") => MockHttpResponse::json(200, LAST.to_vec()),
+                    _ => not_found(),
+                };
+            }
+            not_found()
+        });
+        let h = Harness::new("handle-export-rollback", &cert);
+        let out = h.dir.join("store").join("existing.csv");
+        fs::write(&out, PREVIOUS).expect("prior complete artifact");
+        let out_arg = out.to_string_lossy().into_owned();
+        let args = [
+            "export",
+            "fetch",
+            HANDLE,
+            "--profile",
+            "sock",
+            "--out",
+            &out_arg,
+            "--format",
+            "csv",
+            "--overwrite",
+            "--wait-timeout",
+            "5",
+            "--json",
+        ];
+        let cap = if truncated {
+            total_bytes
+        } else {
+            total_bytes - 1
+        };
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+                .env("FRANKEN_SNOWFLAKE_SOCK_PARTITION_CONCURRENCY", "1")
+                .env("FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES", cap.to_string())
+                .output()
+                .expect("refused existing-result export"),
+        );
+        assert_ne!(run.exit, 0, "{}", run.context());
+        assert_eq!(run.envelope["ok"], false, "{}", run.context());
+        assert_eq!(
+            run.envelope["error"]["code"],
+            if truncated {
+                "FSNOW-4001"
+            } else {
+                "FSNOW-3005"
+            },
+            "{}",
+            run.context()
+        );
+        assert_existing_handle_contract(&run, "export.fetch", HANDLE);
+        assert_eq!(fs::read(&out).expect("prior artifact remains"), PREVIOUS);
+        assert!(
+            files_under(&h.dir).iter().all(|path| {
+                !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".fsnow-tmp-"))
+            }),
+            "failed export must discard its private temporary file"
+        );
+        let receipt = assert_observation_receipt(
+            &h,
+            server.port,
+            &run,
+            HANDLE,
+            "observation_failed",
+            "unknown",
+        );
+        assert!(receipt["row_count"].is_null());
+        assert!(receipt["result_completeness"].is_null());
+        assert_eq!(receipt["extra"]["details"]["artifact_published"], false);
+        assert_eq!(
+            receipt["extra"]["details"]["remote_cancel_attempted"],
+            false
+        );
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3, "one poll and two partitions: {seen:?}");
+        assert_eq!(
+            seen.iter()
+                .filter_map(|request| request.query("partition"))
+                .collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
+        assert_passive_wire(&seen);
+    }
 }
 
 #[test]
