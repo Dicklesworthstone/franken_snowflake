@@ -124,6 +124,10 @@ pub struct ColumnDiff {
     pub precision: Option<ValueChange<Option<u32>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<ValueChange<Option<u32>>>,
+    /// Maximum character/binary length when discovery supplied it. The unit
+    /// follows the column's Snowflake type (characters for text, bytes for binary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<ValueChange<Option<u64>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<ValueChange<Option<String>>>,
 }
@@ -287,6 +291,186 @@ fn covers_relation(snapshot: &CatalogSnapshot, relation: &CatalogRelation) -> bo
             .any(|gap| gap.source == "relations" || sources.contains(&gap.source.as_str()))
 }
 
+// DtypeClass is intentionally lossy: NUMBER/FLOAT and the three timestamp
+// variants share classes, but changing between them can lose values or change
+// their meaning. Compare documented Snowflake families before their bounds.
+// Sources consulted 2026-12-03:
+// https://docs.snowflake.com/en/sql-reference/data-types-numeric
+// https://docs.snowflake.com/en/sql-reference/data-types-text
+// https://docs.snowflake.com/en/sql-reference/data-types-datetime
+// Precision counts all decimal digits; scale counts fractional digits, so both
+// scale and (precision - scale) must be preserved by a numeric widening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnTypeFamily {
+    Fixed,
+    Float,
+    DecimalFloat,
+    Text,
+    Binary,
+    Boolean,
+    Date,
+    Time,
+    TimestampNtz,
+    TimestampLtz,
+    TimestampTz,
+}
+
+struct ColumnTypeShape {
+    family: ColumnTypeFamily,
+    parameters: Vec<u32>,
+}
+
+fn column_type_shape(raw: &str) -> Option<ColumnTypeShape> {
+    let normalized = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let (name, parameters) = match normalized.split_once('(') {
+        None => (normalized.as_str(), Vec::new()),
+        Some((name, parameters)) => (
+            name.trim_end(),
+            parameters
+                .strip_suffix(')')?
+                .split(',')
+                .map(|value| value.trim().parse::<u32>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?,
+        ),
+    };
+    let family = match name {
+        "NUMBER" | "NUMERIC" | "DECIMAL" | "DEC" | "FIXED" | "INT" | "INTEGER" | "BIGINT"
+        | "SMALLINT" | "TINYINT" | "BYTEINT" => ColumnTypeFamily::Fixed,
+        "FLOAT" | "FLOAT4" | "FLOAT8" | "REAL" | "DOUBLE" | "DOUBLE PRECISION" => {
+            ColumnTypeFamily::Float
+        }
+        "DECFLOAT" => ColumnTypeFamily::DecimalFloat,
+        "VARCHAR" | "TEXT" | "STRING" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" | "CHAR"
+        | "CHARACTER" | "NCHAR" | "CHAR VARYING" | "NCHAR VARYING" => ColumnTypeFamily::Text,
+        "BINARY" | "VARBINARY" => ColumnTypeFamily::Binary,
+        "BOOLEAN" | "BOOL" => ColumnTypeFamily::Boolean,
+        "DATE" => ColumnTypeFamily::Date,
+        "TIME" => ColumnTypeFamily::Time,
+        "TIMESTAMP_NTZ" | "TIMESTAMPNTZ" | "DATETIME" | "TIMESTAMP WITHOUT TIME ZONE" => {
+            ColumnTypeFamily::TimestampNtz
+        }
+        "TIMESTAMP_LTZ" | "TIMESTAMPLTZ" | "TIMESTAMP WITH LOCAL TIME ZONE" => {
+            ColumnTypeFamily::TimestampLtz
+        }
+        "TIMESTAMP_TZ" | "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
+            ColumnTypeFamily::TimestampTz
+        }
+        // Bare TIMESTAMP is session-mapped. Structured and user-defined types
+        // are not scalar synonyms; retain their full spelling for comparison.
+        _ => return None,
+    };
+    let supported_parameters = match family {
+        ColumnTypeFamily::Fixed => parameters.len() <= 2,
+        ColumnTypeFamily::Text | ColumnTypeFamily::Binary => parameters.len() <= 1,
+        ColumnTypeFamily::Time
+        | ColumnTypeFamily::TimestampNtz
+        | ColumnTypeFamily::TimestampLtz
+        | ColumnTypeFamily::TimestampTz => {
+            parameters.len() <= 1 && parameters.first().is_none_or(|value| *value <= 9)
+        }
+        _ => parameters.is_empty(),
+    };
+    supported_parameters.then_some(ColumnTypeShape { family, parameters })
+}
+
+fn smaller_or_unknown<T: Copy + Ord>(old: Option<T>, new: Option<T>) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => new < old,
+        (None, None) => false,
+        // Missing evidence is not an unbounded capacity or a proved widening.
+        _ => true,
+    }
+}
+
+fn decimal_capacity(column: &ColumnCatalogEntry, shape: &ColumnTypeShape) -> Option<(u32, u32)> {
+    let declared_precision = shape.parameters.first().copied();
+    let declared_scale = match shape.parameters.as_slice() {
+        [_] => Some(0),
+        [_, scale] => Some(*scale),
+        _ => None,
+    };
+    if column
+        .precision
+        .zip(declared_precision)
+        .is_some_and(|(actual, declared)| actual != declared)
+        || column
+            .scale
+            .zip(declared_scale)
+            .is_some_and(|(actual, declared)| actual != declared)
+    {
+        return None;
+    }
+    let precision = column.precision.or(declared_precision)?;
+    let scale = column.scale.or(declared_scale)?;
+    if !(1..=38).contains(&precision) || scale > 37 {
+        return None;
+    }
+    Some((precision.checked_sub(scale)?, scale))
+}
+
+fn column_type_change_is_breaking(old: &ColumnCatalogEntry, new: &ColumnCatalogEntry) -> bool {
+    let (Some(old_shape), Some(new_shape)) = (
+        column_type_shape(&old.snowflake_type),
+        column_type_shape(&new.snowflake_type),
+    ) else {
+        // Unknown types can share DtypeClass::Unknown, and structured types can
+        // share Variant. Neither class proves compatibility of changed types.
+        return old.snowflake_type != new.snowflake_type;
+    };
+    if old_shape.family != new_shape.family {
+        return true;
+    }
+    match old_shape.family {
+        ColumnTypeFamily::Fixed => {
+            match (
+                decimal_capacity(old, &old_shape),
+                decimal_capacity(new, &new_shape),
+            ) {
+                (Some((old_integer, old_scale)), Some((new_integer, new_scale))) => {
+                    new_integer < old_integer || new_scale < old_scale
+                }
+                _ => {
+                    old.precision != new.precision
+                        || old.scale != new.scale
+                        || old_shape.parameters != new_shape.parameters
+                }
+            }
+        }
+        ColumnTypeFamily::Text | ColumnTypeFamily::Binary => {
+            let old_declared = old_shape.parameters.first().copied().map(u64::from);
+            let new_declared = new_shape.parameters.first().copied().map(u64::from);
+            let conflicting = old
+                .length
+                .zip(old_declared)
+                .is_some_and(|(actual, declared)| actual != declared)
+                || new
+                    .length
+                    .zip(new_declared)
+                    .is_some_and(|(actual, declared)| actual != declared);
+            if conflicting {
+                // Contradictory metadata cannot establish a safe widening.
+                // An unrelated comment edit does not create new capacity drift.
+                old.length != new.length || old_declared != new_declared
+            } else {
+                smaller_or_unknown(old.length.or(old_declared), new.length.or(new_declared))
+            }
+        }
+        ColumnTypeFamily::Time
+        | ColumnTypeFamily::TimestampNtz
+        | ColumnTypeFamily::TimestampLtz
+        | ColumnTypeFamily::TimestampTz => smaller_or_unknown(
+            old_shape.parameters.first().copied(),
+            new_shape.parameters.first().copied(),
+        ),
+        _ => false,
+    }
+}
+
 /// Diff two catalog snapshots and produce a structured drift report.
 #[must_use]
 pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> CatalogDiff {
@@ -370,7 +554,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             // Find modified columns
             for b_col in &base_cols {
                 if let Some(t_col) = target_cols.iter().find(|t| t.column == b_col.column) {
-                    let mut is_breaking = false;
+                    let mut is_breaking = column_type_change_is_breaking(b_col, t_col);
                     let dtype_class = if b_col.dtype_class != t_col.dtype_class {
                         is_breaking = true;
                         Some(ValueChange {
@@ -429,6 +613,15 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                         None
                     };
 
+                    let length = if b_col.length != t_col.length {
+                        Some(ValueChange {
+                            old: b_col.length,
+                            new: t_col.length,
+                        })
+                    } else {
+                        None
+                    };
+
                     let comment = if b_col.comment != t_col.comment {
                         Some(ValueChange {
                             old: b_col.comment.clone(),
@@ -443,6 +636,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                         || nullable.is_some()
                         || precision.is_some()
                         || scale.is_some()
+                        || length.is_some()
                         || comment.is_some()
                     {
                         cols_modified.push(ColumnDiff {
@@ -453,6 +647,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                             nullable,
                             precision,
                             scale,
+                            length,
                             comment,
                         });
                     }
@@ -751,6 +946,257 @@ mod tests {
                 new: false
             })
         );
+    }
+
+    fn compare_column(old: ColumnCatalogEntry, new: ColumnCatalogEntry) -> CatalogDiff {
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        base.columns.push(old);
+        let mut target = base.clone();
+        target.provenance = dummy_provenance("target");
+        target.columns = vec![new];
+        diff_snapshots(&base, &target)
+    }
+
+    #[test]
+    fn length_only_drift_is_reported_and_narrowing_is_breaking() {
+        for (snowflake_type, dtype) in
+            [("TEXT", DtypeClass::String), ("BINARY", DtypeClass::Binary)]
+        {
+            let mut old = dummy_column("orders", "VALUE", snowflake_type, dtype, true);
+            old.length = Some(1000);
+            let mut new = old.clone();
+            new.length = Some(10);
+
+            let narrowed = compare_column(old.clone(), new.clone());
+            assert!(!narrowed.summary.is_identical, "{snowflake_type}");
+            assert!(narrowed.has_changes());
+            assert!(narrowed.is_breaking());
+            assert_eq!(narrowed.summary.datasets_modified, 1);
+            assert_eq!(narrowed.summary.columns_modified, 1);
+            assert!(narrowed.datasets_modified[0].is_breaking);
+            let column = &narrowed.datasets_modified[0].columns_modified[0];
+            assert!(column.is_breaking);
+            assert_eq!(
+                column.length,
+                Some(ValueChange {
+                    old: Some(1000),
+                    new: Some(10)
+                })
+            );
+            assert!(column.snowflake_type.is_none());
+            assert!(narrowed.summary_text().contains("[BREAKING]"));
+
+            let widened = compare_column(new, old);
+            assert!(widened.has_changes());
+            assert_eq!(widened.summary.columns_modified, 1);
+            assert!(!widened.is_breaking(), "{snowflake_type} length widening");
+        }
+    }
+
+    #[test]
+    fn decimal_drift_preserves_both_integer_and_fractional_capacity() {
+        // NUMBER(10,2) stores 12345678.12. NUMBER(10,6) and NUMBER(12,6)
+        // cannot hold its eight integer digits, despite their larger scale.
+        // NUMBER(14,6) can hold the original domain with more fractional digits.
+        for (new_precision, new_scale, breaking) in [
+            (10, 6, true),
+            (12, 6, true),
+            (14, 6, false),
+            (12, 2, false),
+            (10, 1, true),
+            (9, 2, true),
+        ] {
+            let mut old = dummy_column("orders", "AMOUNT", "NUMBER", DtypeClass::Number, true);
+            old.precision = Some(10);
+            old.scale = Some(2);
+            let mut new = old.clone();
+            new.precision = Some(new_precision);
+            new.scale = Some(new_scale);
+            let diff = compare_column(old, new);
+            assert_eq!(diff.summary.columns_modified, 1);
+            assert_eq!(
+                diff.is_breaking(),
+                breaking,
+                "NUMBER(10,2) -> NUMBER({new_precision},{new_scale})"
+            );
+            assert_eq!(
+                diff.datasets_modified[0].columns_modified[0].is_breaking,
+                breaking
+            );
+        }
+    }
+
+    #[test]
+    fn shared_dtype_does_not_hide_changed_value_semantics() {
+        for (old_type, new_type, dtype) in [
+            ("NUMBER", "FLOAT", DtypeClass::Number),
+            ("FLOAT", "NUMBER", DtypeClass::Number),
+            ("DECFLOAT", "FLOAT", DtypeClass::Number),
+            ("FLOAT", "DECFLOAT", DtypeClass::Number),
+            ("NUMBER", "DECFLOAT", DtypeClass::Number),
+            ("TIMESTAMP_TZ", "TIMESTAMP_NTZ", DtypeClass::Timestamp),
+            ("TIMESTAMP_LTZ", "TIMESTAMP_NTZ", DtypeClass::Timestamp),
+            ("TIMESTAMP_TZ", "TIMESTAMP_LTZ", DtypeClass::Timestamp),
+            ("TIMESTAMP", "TIMESTAMP_NTZ", DtypeClass::Timestamp),
+            ("OBJECT", "ARRAY", DtypeClass::Variant),
+            ("ARRAY(NUMBER)", "ARRAY(VARCHAR)", DtypeClass::Variant),
+            ("VECTOR(FLOAT,3)", "VECTOR(FLOAT,4)", DtypeClass::Unknown),
+        ] {
+            let old = dummy_column("orders", "VALUE", old_type, dtype, true);
+            let mut new = old.clone();
+            new.snowflake_type = new_type.to_owned();
+            let diff = compare_column(old, new);
+            assert!(diff.is_breaking(), "{old_type} -> {new_type}");
+            let column = &diff.datasets_modified[0].columns_modified[0];
+            assert!(column.dtype_class.is_none());
+            assert_eq!(
+                column.snowflake_type,
+                Some(ValueChange {
+                    old: old_type.to_owned(),
+                    new: new_type.to_owned(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn documented_scalar_synonyms_preserve_compatible_shapes() {
+        for (old_type, new_type, dtype) in [
+            ("NUMBER", "DECIMAL", DtypeClass::Number),
+            ("NUMERIC", "INTEGER", DtypeClass::Number),
+            ("FLOAT", "DOUBLE PRECISION", DtypeClass::Number),
+            ("REAL", "FLOAT8", DtypeClass::Number),
+            ("VARCHAR", "TEXT", DtypeClass::String),
+            ("CHAR", "VARCHAR", DtypeClass::String),
+            ("BINARY", "VARBINARY", DtypeClass::Binary),
+            ("TIMESTAMP_NTZ", "DATETIME", DtypeClass::Timestamp),
+            (
+                "TIMESTAMP_TZ",
+                "TIMESTAMP WITH TIME ZONE",
+                DtypeClass::Timestamp,
+            ),
+        ] {
+            let mut old = dummy_column("orders", "VALUE", old_type, dtype, true);
+            old.length = Some(100);
+            let mut new = old.clone();
+            new.snowflake_type = new_type.to_owned();
+            let diff = compare_column(old, new);
+            assert!(diff.has_changes());
+            assert!(!diff.is_breaking(), "{old_type} -> {new_type}");
+        }
+    }
+
+    #[test]
+    fn explicit_type_parameters_supply_missing_catalog_bounds() {
+        for (old_type, new_type, dtype, breaking) in [
+            ("NUMBER(10, 2)", "DECIMAL(12, 6)", DtypeClass::Number, true),
+            ("NUMBER(10, 2)", "DECIMAL(14, 6)", DtypeClass::Number, false),
+            ("NUMBER(10)", "NUMBER(12,2)", DtypeClass::Number, false),
+            ("VARCHAR(1000)", "TEXT(10)", DtypeClass::String, true),
+            ("BINARY(10)", "VARBINARY(1000)", DtypeClass::Binary, false),
+            (
+                "TIMESTAMP_NTZ(9)",
+                "TIMESTAMP_NTZ(3)",
+                DtypeClass::Timestamp,
+                true,
+            ),
+            ("TIME(3)", "TIME(9)", DtypeClass::Time, false),
+        ] {
+            let mut old = dummy_column("orders", "VALUE", old_type, dtype, true);
+            old.precision = None;
+            old.scale = None;
+            let mut new = old.clone();
+            new.snowflake_type = new_type.to_owned();
+            let diff = compare_column(old, new);
+            assert!(diff.has_changes());
+            assert_eq!(diff.is_breaking(), breaking, "{old_type} -> {new_type}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_invalid_bounds_cannot_prove_safe_widening() {
+        let mut numeric = dummy_column("orders", "VALUE", "NUMBER", DtypeClass::Number, true);
+        numeric.precision = Some(10);
+        numeric.scale = Some(2);
+        for (precision, scale) in [
+            (None, Some(2)),
+            (Some(10), None),
+            (Some(39), Some(2)),
+            (Some(1), Some(2)),
+        ] {
+            let mut new = numeric.clone();
+            new.precision = precision;
+            new.scale = scale;
+            assert!(compare_column(numeric.clone(), new).is_breaking());
+        }
+        let mut contradicted = numeric.clone();
+        contradicted.snowflake_type = "NUMBER(5,2)".to_owned();
+        assert!(compare_column(numeric, contradicted).is_breaking());
+        let mut old = dummy_column("orders", "VALUE", "TEXT", DtypeClass::String, true);
+        old.length = Some(100);
+        let mut missing = old.clone();
+        missing.length = None;
+        assert!(compare_column(old.clone(), missing.clone()).is_breaking());
+        assert!(compare_column(missing, old).is_breaking());
+    }
+
+    #[test]
+    fn contradictory_declared_lengths_do_not_mask_narrowing() {
+        for (snowflake_type, dtype) in [
+            ("VARCHAR", DtypeClass::String),
+            ("BINARY", DtypeClass::Binary),
+        ] {
+            let mut old = dummy_column(
+                "orders",
+                "VALUE",
+                &format!("{snowflake_type}(256)"),
+                dtype,
+                true,
+            );
+            old.length = Some(256);
+            let mut new = old.clone();
+            new.snowflake_type = format!("{snowflake_type}(64)");
+            let narrowed = compare_column(old, new.clone());
+            assert!(narrowed.is_breaking(), "{snowflake_type}");
+            assert_eq!(narrowed.summary.columns_modified, 1);
+            assert!(
+                narrowed.datasets_modified[0].columns_modified[0]
+                    .length
+                    .is_none(),
+                "the declaration changed while separate length metadata stayed stale",
+            );
+
+            let mut comment_only = new.clone();
+            comment_only.comment = Some("updated description".to_owned());
+            let unchanged_capacity = compare_column(new, comment_only);
+            assert!(unchanged_capacity.has_changes());
+            assert!(!unchanged_capacity.is_breaking());
+        }
+    }
+
+    #[test]
+    fn column_diff_length_is_additive_and_legacy_json_remains_readable()
+    -> Result<(), serde_json::Error> {
+        let mut old = dummy_column("orders", "VALUE", "TEXT", DtypeClass::String, true);
+        old.length = Some(100);
+        let mut new = old.clone();
+        new.length = Some(10);
+        let diff = compare_column(old, new);
+        let column = &diff.datasets_modified[0].columns_modified[0];
+        let mut serialized = serde_json::to_value(column)?;
+        assert_eq!(
+            serialized["length"],
+            serde_json::json!({"old":100,"new":10})
+        );
+        assert!(serialized.is_object());
+        if let Some(object) = serialized.as_object_mut() {
+            object.remove("length");
+        }
+        let legacy: ColumnDiff = serde_json::from_value(serialized)?;
+        assert!(legacy.length.is_none());
+        assert!(serde_json::to_value(legacy)?.get("length").is_none());
+        Ok(())
     }
 
     #[test]
