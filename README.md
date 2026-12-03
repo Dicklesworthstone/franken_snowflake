@@ -483,22 +483,48 @@ handle sets per auth lane.
 
 | Command | What it does |
 |---|---|
+| `fsnow catalog databases <profile> [--limit <n>] [--from <name>] --json` | List accessible databases without requiring a warehouse; return bounded pages and exact schema-discovery commands |
+| `fsnow catalog schemas <profile> --database <db> [--limit <n>] [--from <name>] --json` | List accessible schemas in one database without a warehouse; return runnable scan commands that preserve exact names |
 | `fsnow catalog scan <profile> --database <db> --schema <schema> [--max-view-refs <n>] [--tags] [--require-live] --json` | Discover tables, views, and columns through bound `INFORMATION_SCHEMA` statements, then the relation pass (primary keys, foreign keys, view dependencies, stages, file formats, external-table sources, and with `--tags` tag assignments); build dataset manifests (field roles, row/byte hints, primary keys) and persist the snapshot to the local store; `--require-live` hard-refuses with `FSNOW-3003` unless served by the live transport |
 | `fsnow catalog graph <profile> --database <db> [--schema <schema>] [--refresh] [--json\|--toon\|--mermaid\|--svg]` | Render the catalog graph (containment: profile > database > schema > object > column; dataset-to-object and field-to-column edges; view dependencies, foreign keys, stage and file-format use, and tags from the relation pass) from the local snapshot, or from a live scan with `--refresh` |
 | `fsnow catalog diff <profile> [--database <db>] [--schema <schema>] [--base <snapshot-id>] [--target <snapshot-id>] --json` | Compare two catalog snapshots or audit schema drift across historical scans from the local store; reports added/removed/modified tables and columns with breaking-change classification and envelope warnings |
+
+Start from credentials alone when the database and schema are not yet known:
+
+```bash
+fsnow catalog databases demo-prod --limit 100 --json
+fsnow catalog schemas demo-prod --database ANALYTICS --json
+fsnow catalog scan demo-prod --database ANALYTICS --schema PUBLIC --json
+```
+
+The listing commands use Snowflake's
+[SHOW DATABASES](https://docs.snowflake.com/en/sql-reference/sql/show-databases)
+and [SHOW SCHEMAS](https://docs.snowflake.com/en/sql-reference/sql/show-schemas)
+under the profile's role. They preserve its finite statement timeout and query
+tag policy, omit warehouse and default database/schema session settings, and
+perform no warehouse credit-rate probe. A listing is an owned, bounded statement:
+cancelling it retains the normal remote cleanup obligation.
+
+Pages default to 100 entries and allow 1–1000. One extra metadata row establishes
+`has_more`; `next_cursor` is the exact last emitted name. Use the returned
+next-page command to continue. Names retain their original case, Unicode,
+spaces, and quotes, and generated commands quote them for the shell. Empty
+complete listings succeed; malformed, out-of-scope, or incomplete metadata
+cannot be presented as a complete page. The MCP tools `catalog_databases` and
+`catalog_schemas` use the same handlers and accept integer `limit` parameters.
 
 Both `--database` and `--schema` are required for `catalog scan`. `catalog
 graph` requires `--database` and takes `--schema` optionally. `catalog diff`
 audits schema drift offline across stored snapshots. Exactly one output
 format may be chosen for `catalog graph`; mixing `--mermaid` with `--json` (or
-two raw formats) is a usage error. Scope values are passed to Snowflake as
-positional bindings, never interpolated. `catalog scan` requires the `live`
+two raw formats) is a usage error. Information Schema scope values are passed
+to Snowflake as positional bindings, never interpolated. `catalog scan` requires the `live`
 feature plus credentials (the default build returns a typed "live transport
 required" envelope); `catalog graph`, `catalog diff`, `dataset inspect`, and `dataset profile`
 then work offline from the persisted snapshot.
 
-The relation pass reads `SHOW PRIMARY KEYS IN SCHEMA` (quoted identifiers:
-SHOW takes no binds), `INFORMATION_SCHEMA` `TABLE_CONSTRAINTS` +
+The relation pass reads `SHOW PRIMARY KEYS IN SCHEMA` (exact, quoted scope
+identifiers), `INFORMATION_SCHEMA` `TABLE_CONSTRAINTS` +
 `REFERENTIAL_CONSTRAINTS` (foreign keys, table level: Snowflake's documented
 views do not map key columns, and a constraint name that does not identify
 one table is reported, not guessed), `STAGES`, `FILE_FORMATS`,
@@ -1254,16 +1280,18 @@ The exposed tools mirror the CLI read and discovery verbs:
 ```text
 capabilities          onboard               doctor
 agent_handbook        robot_docs_guide      selftest
-profile_validate      profile_doctor        catalog_scan
-catalog_graph         catalog_diff          catalog_search
-catalog_relates       catalog_lineage       catalog_cycles
-dataset_inspect       dataset_profile       dataset_validate_manifest
+profile_validate      profile_doctor        catalog_databases
+catalog_schemas       catalog_scan          catalog_graph
+catalog_diff          catalog_search        catalog_relates
+catalog_lineage       catalog_cycles        dataset_inspect
+dataset_profile       dataset_validate_manifest
 dataset_describe_operator                   query_plan
 query_run             query_submit          query_fetch
 query_status          query_cancel          receipt_show
 receipt_refetch       export_plan           export_run
 export_fetch          text_index            text_search
 ```
+
 
 `query_cancel`, `export_run`, `export_fetch` and `text_index` are not read-only (the first
 cancels a remote statement, the others write local files), and their MCP

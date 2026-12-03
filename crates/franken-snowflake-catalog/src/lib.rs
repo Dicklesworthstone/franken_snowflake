@@ -13,6 +13,7 @@
 pub mod diff;
 pub mod discovery;
 pub mod model;
+pub mod navigation;
 pub mod operator;
 pub mod overlay;
 pub mod planner;

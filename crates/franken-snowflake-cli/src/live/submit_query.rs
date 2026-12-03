@@ -136,9 +136,9 @@ pub(crate) fn submit_dataset_query_outcome(
     // An off policy must also clear any tag inherited from the live profile.
     conn.query_tag = (!planned.plan.guardrails.query_tag.is_empty())
         .then(|| planned.plan.guardrails.query_tag.clone());
-    if let Err(error) = conn.require_catalog_target(
-        &planned.dataset.manifest.provenance.profile_fingerprint,
-    ) {
+    if let Err(error) =
+        conn.require_catalog_target(&planned.dataset.manifest.provenance.profile_fingerprint)
+    {
         return fail(&error);
     }
     let mut poll_plan = match submission_plan(&conn) {
@@ -286,8 +286,7 @@ fn submission_success(
     let handle = submitted.submission.statement_handle().as_str();
     let running = submitted.submission.is_running();
     let status = if running { "running" } else { "completed" };
-    let (receipt_hash, warnings) =
-        record_submission(conn, &request_id, sql, &submitted, planned);
+    let (receipt_hash, warnings) = record_submission(conn, &request_id, sql, &submitted, planned);
     let metadata = match &submitted.submission {
         StatementSubmission::Running(_) => Json::Null,
         StatementSubmission::Completed(result) => Json::from_value(&result.result_set_meta_data),

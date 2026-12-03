@@ -320,7 +320,9 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
         command["input_schema"]["properties"]["statement_timeout"]["type"],
         "integer"
     );
-    for key in ["dataset", "entity", "from", "to", "as_of", "select", "filter", "limit"] {
+    for key in [
+        "dataset", "entity", "from", "to", "as_of", "select", "filter", "limit",
+    ] {
         assert!(
             command["input_schema"]["properties"].get(key).is_some(),
             "{key}"
@@ -410,10 +412,19 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
 fn dataset_async_submit_validates_source_and_planner_options_before_credentials() {
     let h = Harness::new("dataset-async-preflight");
     for (extra, expected) in [
-        (vec!["--bindings-env", "UNSET_DATASET_SUBMIT_BINDINGS"], "require raw --sql mode"),
+        (
+            vec!["--bindings-env", "UNSET_DATASET_SUBMIT_BINDINGS"],
+            "require raw --sql mode",
+        ),
         (vec!["--limit", "0"], "--limit must be a positive row count"),
-        (vec!["--filter", "invalid-json"], "--filter must be a predicate JSON object"),
-        (vec!["--select", ", ,"], "--select must name at least one dataset column"),
+        (
+            vec!["--filter", "invalid-json"],
+            "--filter must be a predicate JSON object",
+        ),
+        (
+            vec!["--select", ", ,"],
+            "--select must name at least one dataset column",
+        ),
     ] {
         let mut args = vec!["query", "submit", "--dataset", "never-scanned", "--json"];
         args.extend(extra);
@@ -423,7 +434,10 @@ fn dataset_async_submit_validates_source_and_planner_options_before_credentials(
         assert_eq!(value["command_id"], "query.submit");
         assert_eq!(value["error"]["code"], "FSNOW-1002");
         assert!(
-            value["error"]["message"].as_str().unwrap().contains(expected),
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
             "{value}"
         );
         assert!(!run.stdout.contains("UNSET_DATASET_SUBMIT_BINDINGS"));
@@ -978,6 +992,104 @@ fn catalog_search_needs_a_snapshot_and_words() {
     assert_eq!(wordless.exit, 64, "{}", wordless.stdout);
     let no_query = h.run(&["catalog", "search", "e2e", "--json"]);
     assert_eq!(no_query.exit, 64, "{}", no_query.stdout);
+}
+
+/// Catalog scope discovery validates its bounds before credential resolution,
+/// and unavailable live transport never becomes a fabricated empty inventory.
+#[test]
+fn catalog_navigation_validates_locally_and_refuses_unavailable_live_data() {
+    let h = Harness::new("catalog-navigation");
+    for args in [
+        vec!["catalog", "databases", "missing", "--limit", "0", "--json"],
+        vec![
+            "catalog",
+            "databases",
+            "missing",
+            "--limit",
+            "1001",
+            "--json",
+        ],
+        vec![
+            "catalog",
+            "databases",
+            "missing",
+            "--limit",
+            "NaN",
+            "--json",
+        ],
+        vec!["catalog", "databases", "missing", "--from", "", "--json"],
+        vec!["catalog", "schemas", "missing", "--database", "", "--json"],
+        vec![
+            "catalog",
+            "schemas",
+            "missing",
+            "--database",
+            "DB\nX",
+            "--json",
+        ],
+        vec!["catalog", "schemas", "missing", "--json"],
+        vec![
+            "catalog",
+            "databases",
+            "missing",
+            "--warehouse",
+            "WH",
+            "--json",
+        ],
+    ] {
+        let result = h.run(&args);
+        assert_eq!(result.exit, 64, "{}", result.stdout);
+        assert_eq!(result.code(), "FSNOW-1002", "{}", result.stdout);
+    }
+    for (command_id, args) in [
+        (
+            "catalog.databases",
+            vec!["catalog", "databases", "missing", "--limit", "2", "--json"],
+        ),
+        (
+            "catalog.schemas",
+            vec![
+                "catalog",
+                "schemas",
+                "missing",
+                "--database",
+                "O'Brien \"DB\"",
+                "--from",
+                "Mixed Schema",
+                "--json",
+            ],
+        ),
+        (
+            "catalog.schemas",
+            vec![
+                "catalog",
+                "schemas",
+                "missing",
+                "--database=--json",
+                "--from=--toon",
+                "--json",
+            ],
+        ),
+    ] {
+        let result = h.run(&args);
+        let value = assert_envelope(&result, command_id);
+        assert_eq!(value["ok"], false);
+        assert!(value["data"].get("databases").is_none(), "{value}");
+        assert!(value["data"].get("schemas").is_none(), "{value}");
+        assert!(value["statement_handle"].is_null(), "{value}");
+        #[cfg(feature = "live")]
+        {
+            assert_eq!(result.exit, 3, "{}", result.stdout);
+            assert_eq!(result.code(), "FSNOW-2003");
+            assert!(!value["error"]["message"].to_string().contains("WAREHOUSE"));
+        }
+        #[cfg(not(feature = "live"))]
+        {
+            assert_eq!(value["outcome_kind"], "refusal");
+            assert_eq!(value["data"]["statements_submitted"], 0);
+            assert!(value.to_string().contains("--features live"));
+        }
+    }
 }
 
 /// Reality-check bead oj0.35: `dataset validate-manifest` reads the overlay

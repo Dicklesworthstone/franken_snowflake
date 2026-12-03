@@ -91,6 +91,17 @@ enum Command {
         profile: String,
         online: bool,
     },
+    CatalogDatabases {
+        profile: String,
+        limit: Option<String>,
+        from: Option<String>,
+    },
+    CatalogSchemas {
+        profile: String,
+        database: String,
+        limit: Option<String>,
+        from: Option<String>,
+    },
     CatalogScan {
         profile: String,
         database: Option<String>,
@@ -478,6 +489,26 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         read_only: true,
         provider_network: true,
         mutates_local_state: false,
+        sensitive_output: false,
+    },
+    CommandSpec {
+        id: "catalog.databases",
+        invocation: "franken-snowflake catalog databases <profile> [--limit <n>] [--from <name>] --json",
+        output_contract_id: "fsnow.catalog.databases.v1",
+        description: "List accessible databases with bounded cursor pagination and exact schema-discovery commands. No warehouse is required.",
+        read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
+        sensitive_output: false,
+    },
+    CommandSpec {
+        id: "catalog.schemas",
+        invocation: "franken-snowflake catalog schemas <profile> --database <db> [--limit <n>] [--from <name>] --json",
+        output_contract_id: "fsnow.catalog.schemas.v1",
+        description: "List accessible schemas in one exact database with bounded pagination and runnable catalog-scan commands. No warehouse is required.",
+        read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
         sensitive_output: false,
     },
     CommandSpec {
@@ -923,6 +954,45 @@ fn parse_catalog(
     explicit_json: bool,
 ) -> Result<Command, Outcome> {
     match args.get(1).map(String::as_str) {
+        Some(verb @ ("databases" | "schemas")) => {
+            let (command_id, contract_id, example) = if verb == "databases" {
+                (
+                    "catalog.databases",
+                    "fsnow.catalog.databases.v1",
+                    "franken-snowflake catalog databases <profile> --json",
+                )
+            } else {
+                (
+                    "catalog.schemas",
+                    "fsnow.catalog.schemas.v1",
+                    "franken-snowflake catalog schemas <profile> --database <db> --json",
+                )
+            };
+            let usage = |message: String| {
+                usage_error(
+                    output,
+                    command_id,
+                    contract_id,
+                    &message,
+                    vec![example.to_owned()],
+                    vec![],
+                )
+            };
+            let profile = resolve_profile(positional_profile(args)).ok_or_else(|| {
+                usage(format!(
+                    "Missing profile for catalog {verb}. Pass <profile> or set FRANKEN_SNOWFLAKE_DEFAULT_PROFILE."
+                ))
+            })?;
+            let limit = value_after(args, "--limit");
+            let from = value_after(args, "--from");
+            if verb == "databases" {
+                Ok(Command::CatalogDatabases { profile, limit, from })
+            } else {
+                let database = value_after(args, "--database")
+                    .ok_or_else(|| usage("Missing --database for catalog schemas.".to_owned()))?;
+                Ok(Command::CatalogSchemas { profile, database, limit, from })
+            }
+        }
         Some("scan") => match resolve_profile(positional_profile(args)) {
             Some(profile) => {
                 let database = value_after(args, "--database");
@@ -1144,6 +1214,8 @@ fn parse_catalog(
             "fsnow.catalog.v1",
             &format!("Unknown catalog subcommand `{other}`."),
             vec![
+                "franken-snowflake catalog databases <profile> --json".to_owned(),
+                "franken-snowflake catalog schemas <profile> --database <db> --json".to_owned(),
                 "franken-snowflake catalog scan <profile> --database <db> --schema <schema> --json"
                     .to_string(),
                 "franken-snowflake catalog graph <profile> --mermaid".to_string(),
@@ -1153,7 +1225,7 @@ fn parse_catalog(
             did_you_mean(
                 other,
                 &[
-                    "scan", "graph", "diff", "search", "relates", "lineage", "cycles",
+                    "databases", "schemas", "scan", "graph", "diff", "search", "relates", "lineage", "cycles",
                 ],
             ),
         )),
@@ -1163,6 +1235,8 @@ fn parse_catalog(
             "fsnow.catalog.v1",
             "Missing catalog subcommand.",
             vec![
+                "franken-snowflake catalog databases <profile> --json".to_owned(),
+                "franken-snowflake catalog schemas <profile> --database <db> --json".to_owned(),
                 "franken-snowflake catalog scan <profile> --database <db> --schema <schema> --json"
                     .to_string(),
                 "franken-snowflake catalog graph <profile> --mermaid".to_string(),
@@ -1904,6 +1978,30 @@ fn dispatch(invocation: Invocation) -> Outcome {
         Command::ProfileDoctor { profile, online } => {
             profile_doctor_outcome(invocation.output, request_id, profile, online)
         }
+        Command::CatalogDatabases {
+            profile,
+            limit,
+            from,
+        } => catalog_navigation::databases_outcome(
+            invocation.output,
+            request_id,
+            profile,
+            limit,
+            from,
+        ),
+        Command::CatalogSchemas {
+            profile,
+            database,
+            limit,
+            from,
+        } => catalog_navigation::schemas_outcome(
+            invocation.output,
+            request_id,
+            profile,
+            database,
+            limit,
+            from,
+        ),
         Command::CatalogScan {
             profile,
             database,
@@ -1987,7 +2085,14 @@ fn dispatch(invocation: Invocation) -> Outcome {
             sql,
             options,
             dataset,
-        } => query_submit::outcome(invocation.output, request_id, profile, sql, options, dataset),
+        } => query_submit::outcome(
+            invocation.output,
+            request_id,
+            profile,
+            sql,
+            options,
+            dataset,
+        ),
         Command::QueryWrite {
             profile,
             sql,
@@ -3057,6 +3162,33 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             ),
             OUTPUT_INPUT,
         ],
+        "catalog.databases" | "catalog.schemas" => {
+            let mut inputs = vec![
+                input("profile", "string", true, "positional: profile id"),
+                input(
+                    "limit",
+                    "integer",
+                    false,
+                    "Page size, 1..=1000 (default 100); one extra metadata row proves has_more (--limit)",
+                ),
+                input(
+                    "from",
+                    "string",
+                    false,
+                    "Exclusive, case-sensitive last-name cursor from the previous page (--from)",
+                ),
+            ];
+            if command_id == "catalog.schemas" {
+                inputs.push(input(
+                    "database",
+                    "string",
+                    true,
+                    "Exact database name returned by catalog databases (--database)",
+                ));
+            }
+            inputs.push(OUTPUT_INPUT);
+            inputs
+        }
         "catalog.scan" => vec![
             input("profile", "string", true, "positional: profile id"),
             database,
@@ -6496,6 +6628,8 @@ fn first_commands() -> Vec<String> {
         "franken-snowflake doctor --json".to_string(),
         "franken-snowflake selftest --json".to_string(),
         "franken-snowflake profile validate <profile> --json".to_string(),
+        "franken-snowflake catalog databases <profile> --json".to_string(),
+        "franken-snowflake catalog schemas <profile> --database <db> --json".to_string(),
         "franken-snowflake query plan --profile <profile> --sql \"select 1\" --json".to_string(),
         "franken-snowflake dataset describe-operator between --jsonschema".to_string(),
         "franken-snowflake catalog graph <profile> --database <db> --mermaid".to_string(),
@@ -6636,6 +6770,8 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::Selftest => "selftest",
         Command::ProfileValidate { .. } => "profile.validate",
         Command::ProfileDoctor { .. } => "profile.doctor",
+        Command::CatalogDatabases { .. } => "catalog.databases",
+        Command::CatalogSchemas { .. } => "catalog.schemas",
         Command::CatalogScan { .. } => "catalog.scan",
         Command::CatalogGraph { .. } => "catalog.graph",
         Command::CatalogDiff { .. } => "catalog.diff",
@@ -7218,6 +7354,7 @@ mod live;
 mod export_path;
 
 pub mod adapter;
+mod catalog_navigation;
 mod catalog_surface;
 mod dataset_mode;
 mod export_fetch;

@@ -257,6 +257,8 @@ mod fastmcp_surface {
         Selftest,
         ProfileValidate,
         ProfileDoctor,
+        CatalogDatabases,
+        CatalogSchemas,
         CatalogScan,
         CatalogGraph,
         CatalogDiff,
@@ -292,6 +294,8 @@ mod fastmcp_surface {
         ReadVerb::Selftest,
         ReadVerb::ProfileValidate,
         ReadVerb::ProfileDoctor,
+        ReadVerb::CatalogDatabases,
+        ReadVerb::CatalogSchemas,
         ReadVerb::CatalogScan,
         ReadVerb::CatalogGraph,
         ReadVerb::CatalogDiff,
@@ -429,6 +433,63 @@ mod fastmcp_surface {
                         ),
                     ],
                     tags: &["profile", "diagnostics"],
+                },
+                Self::CatalogDatabases => ToolSpec {
+                    name: "catalog_databases",
+                    description: "List a bounded page of databases visible to the profile role, without a warehouse. Return exact names, proven next-page cursors and commands to discover schemas.",
+                    open_world_hint: true,
+                    read_only: true,
+                    params: vec![
+                        ParamSpec::string(
+                            "profile",
+                            "Profile id for authenticated metadata discovery.",
+                            true,
+                        ),
+                        ParamSpec::bounded_integer(
+                            "limit",
+                            "Names emitted per page.",
+                            1,
+                            1000,
+                            100,
+                        ),
+                        ParamSpec::string(
+                            "from",
+                            "Exact exclusive cursor from the previous page.",
+                            false,
+                        ),
+                    ],
+                    tags: &["catalog", "snowflake"],
+                },
+                Self::CatalogSchemas => ToolSpec {
+                    name: "catalog_schemas",
+                    description: "List a bounded page of schemas visible in one exact database, without a warehouse. Return names, next-page cursors and commands to scan each schema.",
+                    open_world_hint: true,
+                    read_only: true,
+                    params: vec![
+                        ParamSpec::string(
+                            "profile",
+                            "Profile id for authenticated metadata discovery.",
+                            true,
+                        ),
+                        ParamSpec::string(
+                            "database",
+                            "Exact database name returned by catalog_databases, without SQL quotes.",
+                            true,
+                        ),
+                        ParamSpec::bounded_integer(
+                            "limit",
+                            "Names emitted per page.",
+                            1,
+                            1000,
+                            100,
+                        ),
+                        ParamSpec::string(
+                            "from",
+                            "Exact exclusive cursor from the previous page.",
+                            false,
+                        ),
+                    ],
+                    tags: &["catalog", "snowflake"],
                 },
                 Self::CatalogScan => ToolSpec {
                     name: "catalog_scan",
@@ -844,6 +905,50 @@ mod fastmcp_surface {
                     ];
                     if optional_bool(arguments, "online")?.unwrap_or(false) {
                         args.push("--online".to_string());
+                    }
+                    args.push("--json".to_string());
+                    Ok(args)
+                }
+                Self::CatalogDatabases | Self::CatalogSchemas => {
+                    let schemas = matches!(self, Self::CatalogSchemas);
+                    let mut args = vec![
+                        "catalog".to_string(),
+                        if schemas { "schemas" } else { "databases" }.to_string(),
+                        required_string(arguments, "profile")?,
+                    ];
+                    let push_name = |args: &mut Vec<String>, flag: &str, value: &str| {
+                        if value.starts_with('-') {
+                            args.push(format!("{flag}={value}"));
+                        } else {
+                            args.push(flag.to_string());
+                            args.push(value.to_string());
+                        }
+                    };
+                    if schemas {
+                        let database = arguments
+                            .get("database")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| {
+                                invalid_params("database must be a non-empty exact name", None)
+                            })?;
+                        push_name(&mut args, "--database", database);
+                    }
+                    if let Some(limit) = optional_bounded_integer(arguments, "limit", 1, 1000)? {
+                        args.push("--limit".to_string());
+                        args.push(limit.to_string());
+                    }
+                    match arguments.get("from") {
+                        None => {}
+                        Some(Value::String(cursor)) if !cursor.is_empty() => {
+                            push_name(&mut args, "--from", cursor);
+                        }
+                        Some(_) => {
+                            return Err(invalid_params(
+                                "from must be a non-empty exact cursor",
+                                None,
+                            ));
+                        }
                     }
                     args.push("--json".to_string());
                     Ok(args)
@@ -2600,8 +2705,8 @@ mod fastmcp_surface {
         }
 
         #[test]
-        fn async_submit_tool_preserves_options_and_rejects_result_arguments()
-        -> Result<(), String> {
+        fn async_submit_tool_preserves_options_and_rejects_result_arguments() -> Result<(), String>
+        {
             let args = ReadVerb::QuerySubmit
                 .cli_args(&json!({
                     "profile": "demo", "sql": "-- preserve ;\nSELECT ?",
@@ -2676,7 +2781,10 @@ mod fastmcp_surface {
                     .is_none_or(Vec::is_empty),
                 "the handler validates exactly one of sql and dataset_id"
             );
-            assert_eq!(tool.input_schema["properties"]["dataset_id"]["type"], "string");
+            assert_eq!(
+                tool.input_schema["properties"]["dataset_id"]["type"],
+                "string"
+            );
             assert_eq!(tool.input_schema["properties"]["limit"]["type"], "string");
             assert_eq!(tool.input_schema["additionalProperties"], false);
             assert_eq!(
@@ -2721,13 +2829,19 @@ mod fastmcp_surface {
                 ("--to", "2025-02-01"),
                 ("--as-of", "2025-02-02T00:00:00Z"),
                 ("--select", "ORDER_ID,TOTAL"),
-                ("--filter", "{\"column\":\"TOTAL\",\"op\":\"gt\",\"value\":100}"),
+                (
+                    "--filter",
+                    "{\"column\":\"TOTAL\",\"op\":\"gt\",\"value\":100}",
+                ),
                 ("--limit", "25"),
                 ("--warehouse", "ASYNC_WH"),
                 ("--statement-timeout", "120"),
                 ("--query-tag", "dataset-submit"),
             ] {
-                assert!(args.windows(2).any(|pair| pair[0] == flag && pair[1] == value));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == value)
+                );
             }
             assert!(args.iter().any(|arg| arg == "--require-live"));
             assert!(!args.iter().any(|arg| arg == "--profile" || arg == "--sql"));
@@ -2836,8 +2950,8 @@ mod fastmcp_surface {
                     ReadVerb::ExportRun
                 };
                 assert!(!successful_export_publication(other_verb, &output));
-                let content = cli_output_to_mcp_result(verb, output)
-                    .map_err(|error| format!("{error:?}"))?;
+                let content =
+                    cli_output_to_mcp_result(verb, output).map_err(|error| format!("{error:?}"))?;
                 assert_eq!(
                     serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
                     published.to_string()
@@ -2851,7 +2965,10 @@ mod fastmcp_surface {
                     ("/data/artifact_published", json!(false)),
                     ("/data/resolved_path", Value::Null),
                     ("/data/export_receipt", Value::Null),
-                    ("/data/export_receipt/content_address/algorithm", json!("sha256")),
+                    (
+                        "/data/export_receipt/content_address/algorithm",
+                        json!("sha256"),
+                    ),
                     ("/data/export_receipt/content_address/byte_len", json!(-1)),
                     (
                         "/data/export_receipt/content_address/digest_hex",
@@ -2862,36 +2979,47 @@ mod fastmcp_surface {
                     let mut envelope = published.clone();
                     *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
                     assert!(
-                        !successful_export_publication(verb, &CliContractOutput {
-                            exit_code: 0,
-                            stdout: envelope.to_string(),
-                            stderr: None,
-                        }),
+                        !successful_export_publication(
+                            verb,
+                            &CliContractOutput {
+                                exit_code: 0,
+                                stdout: envelope.to_string(),
+                                stderr: None,
+                            }
+                        ),
                         "{pointer}"
                     );
                 }
                 if verb == ReadVerb::ExportFetch {
-                    for (field, value) in [("passive", json!(false)), ("status", json!("running"))] {
+                    for (field, value) in [("passive", json!(false)), ("status", json!("running"))]
+                    {
                         let mut envelope = published.clone();
                         envelope["data"][field] = value;
-                        assert!(!successful_export_publication(verb, &CliContractOutput {
-                            exit_code: 0,
-                            stdout: envelope.to_string(),
-                            stderr: None,
-                        }));
+                        assert!(!successful_export_publication(
+                            verb,
+                            &CliContractOutput {
+                                exit_code: 0,
+                                stdout: envelope.to_string(),
+                                stderr: None,
+                            }
+                        ));
                     }
                 }
-                assert!(!successful_export_publication(verb, &CliContractOutput {
-                    exit_code: 130,
-                    stdout: published.to_string(),
-                    stderr: None,
-                }));
+                assert!(!successful_export_publication(
+                    verb,
+                    &CliContractOutput {
+                        exit_code: 130,
+                        stdout: published.to_string(),
+                        stderr: None,
+                    }
+                ));
             }
             Ok(())
         }
 
         #[test]
-        fn real_mcp_cancellation_retains_only_completed_export_publications() -> Result<(), String> {
+        fn real_mcp_cancellation_retains_only_completed_export_publications() -> Result<(), String>
+        {
             for verb in [ReadVerb::ExportRun, ReadVerb::ExportFetch] {
                 for published in [false, true] {
                     let runtime = mcp_runtime();
@@ -2930,7 +3058,10 @@ mod fastmcp_surface {
                             expected,
                         );
                     } else {
-                        assert!(result.is_err(), "an unpublished result must remain cancelled");
+                        assert!(
+                            result.is_err(),
+                            "an unpublished result must remain cancelled"
+                        );
                     }
                 }
             }
@@ -3052,6 +3183,113 @@ mod fastmcp_surface {
                 }
             };
             assert_eq!(neither.code, McpErrorCode::InvalidParams);
+            Ok(())
+        }
+
+        #[test]
+        fn catalog_navigation_preserves_scopes_and_refuses_invalid_bounds() -> Result<(), String> {
+            let args = ReadVerb::CatalogSchemas
+                .cli_args(&json!({
+                    "profile": "demo",
+                    "database": "Mixed \"DB\"",
+                    "limit": 2,
+                    "from": "O'Brien Schema",
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "catalog",
+                    "schemas",
+                    "demo",
+                    "--database",
+                    "Mixed \"DB\"",
+                    "--limit",
+                    "2",
+                    "--from",
+                    "O'Brien Schema",
+                    "--json",
+                ]
+            );
+            assert_eq!(
+                ReadVerb::CatalogDatabases
+                    .cli_args(&json!({"profile": "demo"}))
+                    .map_err(|error| format!("{error:?}"))?,
+                ["catalog", "databases", "demo", "--json"]
+            );
+            assert_eq!(
+                ReadVerb::CatalogSchemas
+                    .cli_args(&json!({
+                        "profile": "demo", "database": "--json", "from": "--toon"
+                    }))
+                    .map_err(|error| format!("{error:?}"))?,
+                [
+                    "catalog",
+                    "schemas",
+                    "demo",
+                    "--database=--json",
+                    "--from=--toon",
+                    "--json"
+                ]
+            );
+            assert_eq!(
+                ReadVerb::CatalogSchemas
+                    .cli_args(&json!({
+                        "profile": "demo", "database": " ", "from": " "
+                    }))
+                    .map_err(|error| format!("{error:?}"))?,
+                [
+                    "catalog",
+                    "schemas",
+                    "demo",
+                    "--database",
+                    " ",
+                    "--from",
+                    " ",
+                    "--json"
+                ]
+            );
+            for value in [
+                json!(0),
+                json!(1001),
+                json!(-1),
+                json!(1.5),
+                json!("2"),
+                Value::Null,
+            ] {
+                assert!(
+                    ReadVerb::CatalogDatabases
+                        .cli_args(&json!({"profile": "demo", "limit": value}))
+                        .is_err()
+                );
+            }
+            assert!(
+                ReadVerb::CatalogSchemas
+                    .cli_args(&json!({"profile": "demo"}))
+                    .is_err()
+            );
+            for arguments in [
+                json!({"profile": "demo", "from": ""}),
+                json!({"profile": "demo", "database": "DB"}),
+                json!({"profile": "demo", "warehouse": "WH"}),
+                json!({"profile": "demo", "sql": "SHOW DATABASES"}),
+            ] {
+                assert!(ReadVerb::CatalogDatabases.cli_args(&arguments).is_err());
+            }
+            let tools = build_mcp_server(fake_runner).tools();
+            for name in ["catalog_databases", "catalog_schemas"] {
+                let tool = tools
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .ok_or_else(|| format!("{name} was not registered"))?;
+                assert!(read_only_tool_names().contains(&name));
+                assert_eq!(tool.input_schema["properties"]["limit"]["type"], "integer");
+                assert_eq!(tool.input_schema["properties"]["limit"]["minimum"], 1);
+                assert_eq!(tool.input_schema["properties"]["limit"]["maximum"], 1000);
+                assert_eq!(tool.input_schema["properties"]["limit"]["default"], 100);
+                assert_eq!(tool.input_schema["additionalProperties"], false);
+                assert!(tool.input_schema["properties"].get("warehouse").is_none());
+            }
             Ok(())
         }
 

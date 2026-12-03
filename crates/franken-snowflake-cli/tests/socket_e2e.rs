@@ -4076,6 +4076,438 @@ fn date_and_time_cells_keep_the_sql_api_default_encoding() {
     assert_eq!(submit.body_json()["parameters"]["TIMEZONE"], "UTC");
 }
 
+/// Bootstrap a scan scope from real SHOW requests without configuring a
+/// warehouse. Pagination's extra row is not skipped, and quoted names survive
+/// discovery, the next command, and a subsequent INFORMATION_SCHEMA scan.
+#[test]
+fn catalog_navigation_pages_without_a_warehouse_and_reaches_a_quoted_scan_scope() {
+    const DATABASE: &str = "O'Brien \"DB\"";
+    const SCHEMA: &str = "Mixed Schema";
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f110";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if !request.is_submit() {
+            return not_found();
+        }
+        let body = request.body_json();
+        let sql = body["statement"].as_str().unwrap_or_default();
+        let text = |name| (name, "TEXT", None, None);
+        if sql == "SHOW DATABASES LIMIT ?" {
+            return result_set(
+                HANDLE,
+                &[text("name"), text("comment"), text("kind")],
+                &[
+                    vec![Some("ANALYTICS"), None, Some("STANDARD")],
+                    vec![Some(DATABASE), Some("quoted name"), Some("STANDARD")],
+                    vec![Some("ZETA"), None, Some("STANDARD")],
+                ],
+            );
+        }
+        if sql == "SHOW DATABASES LIMIT ? FROM 'O''Brien \"DB\"'" {
+            return result_set(HANDLE, &[text("name")], &[vec![Some("ZETA")]]);
+        }
+        if sql == "SHOW DATABASES LIMIT ? FROM 'ZETA'" {
+            return result_set(HANDLE, &[text("name")], &[]);
+        }
+        if sql == "SHOW SCHEMAS IN DATABASE \"O'Brien \"\"DB\"\"\" LIMIT ?" {
+            return result_set(
+                HANDLE,
+                &[text("name"), text("database_name"), text("comment")],
+                &[vec![Some(SCHEMA), Some(DATABASE), None]],
+            );
+        }
+        if sql.contains("INFORMATION_SCHEMA.TABLES") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("TABLE_CATALOG"),
+                    text("TABLE_SCHEMA"),
+                    text("TABLE_NAME"),
+                    text("TABLE_TYPE"),
+                    text("COMMENT"),
+                    ("ROW_COUNT", "FIXED", Some(38), Some(0)),
+                    ("BYTES", "FIXED", Some(38), Some(0)),
+                ],
+                &[],
+            );
+        }
+        if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("TABLE_CATALOG"),
+                    text("TABLE_SCHEMA"),
+                    text("TABLE_NAME"),
+                    text("COLUMN_NAME"),
+                    ("ORDINAL_POSITION", "FIXED", Some(9), Some(0)),
+                    text("DATA_TYPE"),
+                    ("NUMERIC_PRECISION", "FIXED", Some(9), Some(0)),
+                    ("NUMERIC_SCALE", "FIXED", Some(9), Some(0)),
+                    ("CHARACTER_MAXIMUM_LENGTH", "FIXED", Some(9), Some(0)),
+                    text("IS_NULLABLE"),
+                    text("COMMENT"),
+                ],
+                &[],
+            );
+        }
+        if sql.starts_with("SHOW PRIMARY KEYS") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("database_name"),
+                    text("schema_name"),
+                    text("table_name"),
+                    text("column_name"),
+                    ("key_sequence", "FIXED", Some(38), Some(0)),
+                    text("constraint_name"),
+                ],
+                &[],
+            );
+        }
+        if sql.contains("INFORMATION_SCHEMA.TABLE_CONSTRAINTS") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("CONSTRAINT_CATALOG"),
+                    text("CONSTRAINT_SCHEMA"),
+                    text("CONSTRAINT_NAME"),
+                    text("TABLE_CATALOG"),
+                    text("TABLE_SCHEMA"),
+                    text("TABLE_NAME"),
+                    text("CONSTRAINT_TYPE"),
+                ],
+                &[],
+            );
+        }
+        if sql.contains("INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("CONSTRAINT_CATALOG"),
+                    text("CONSTRAINT_SCHEMA"),
+                    text("CONSTRAINT_NAME"),
+                    text("UNIQUE_CONSTRAINT_CATALOG"),
+                    text("UNIQUE_CONSTRAINT_SCHEMA"),
+                    text("UNIQUE_CONSTRAINT_NAME"),
+                ],
+                &[],
+            );
+        }
+        if sql.contains("INFORMATION_SCHEMA.STAGES") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("STAGE_CATALOG"),
+                    text("STAGE_SCHEMA"),
+                    text("STAGE_NAME"),
+                ],
+                &[],
+            );
+        }
+        if sql.contains("INFORMATION_SCHEMA.FILE_FORMATS") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("FILE_FORMAT_CATALOG"),
+                    text("FILE_FORMAT_SCHEMA"),
+                    text("FILE_FORMAT_NAME"),
+                ],
+                &[],
+            );
+        }
+        not_found()
+    });
+    let h = Harness::new("catalog-navigation", &cert);
+    let list = |args: &[&str]| {
+        h.finish(
+            args,
+            h.command(server.port, args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+                .env("FRANKEN_SNOWFLAKE_SOCK_DATABASE", "STALE_DATABASE")
+                .env("FRANKEN_SNOWFLAKE_SOCK_SCHEMA", "STALE_SCHEMA")
+                .env("FRANKEN_SNOWFLAKE_SOCK_ROLE", "METADATA_ROLE")
+                .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "9")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "0.001")
+                .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "off")
+                .output()
+                .expect("catalog navigation"),
+        )
+    };
+    let first = list(&["catalog", "databases", "sock", "--limit", "2", "--json"]);
+    assert_eq!(first.exit, 0, "{}", first.context());
+    assert_eq!(first.envelope["data_source"], "live");
+    assert_eq!(first.envelope["data"]["returned_count"], 2);
+    assert_eq!(first.envelope["data"]["databases"][1]["name"], DATABASE);
+    assert_eq!(first.envelope["data"]["page"]["has_more"], true);
+    assert_eq!(first.envelope["data"]["page"]["next_cursor"], DATABASE);
+    assert_eq!(
+        first.envelope["data"]["next_page_command"],
+        "franken-snowflake catalog databases sock --limit 2 --from 'O'\\''Brien \"DB\"' --json"
+    );
+    assert!(first.envelope["receipt_hash"].as_str().is_some());
+    assert_eq!(
+        first.envelope["budget_consumed"]["result_byte_cap"],
+        8 * 1024 * 1024
+    );
+
+    let receipt = h.run(
+        server.port,
+        &[
+            "receipt",
+            "show",
+            first.envelope["receipt_hash"].as_str().expect("receipt"),
+            "--json",
+        ],
+    );
+    assert_eq!(receipt.exit, 0, "{}", receipt.context());
+    let session = &receipt.envelope["data"]["receipt"]["session"];
+    assert!(session["warehouse"].is_null(), "{session}");
+    assert!(session["database"].is_null(), "{session}");
+    assert!(session["schema"].is_null(), "{session}");
+    assert_eq!(session["role"], "METADATA_ROLE");
+    assert_eq!(session["statement_timeout_seconds"], 9);
+
+    let second = list(&[
+        "catalog",
+        "databases",
+        "sock",
+        "--limit",
+        "2",
+        "--from",
+        DATABASE,
+        "--json",
+    ]);
+    assert_eq!(second.exit, 0, "{}", second.context());
+    assert_eq!(second.envelope["data"]["databases"][0]["name"], "ZETA");
+    assert_eq!(second.envelope["data"]["page"]["has_more"], false);
+    assert!(second.envelope["data"]["page"]["next_cursor"].is_null());
+
+    let empty = list(&[
+        "catalog",
+        "databases",
+        "sock",
+        "--limit",
+        "2",
+        "--from",
+        "ZETA",
+        "--json",
+    ]);
+    assert_eq!(empty.exit, 0, "{}", empty.context());
+    assert_eq!(empty.envelope["data"]["databases"], serde_json::json!([]));
+    assert_eq!(empty.envelope["data"]["page"]["has_more"], false);
+
+    let schemas = list(&[
+        "catalog",
+        "schemas",
+        "sock",
+        "--database",
+        DATABASE,
+        "--limit",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(schemas.exit, 0, "{}", schemas.context());
+    assert_eq!(schemas.envelope["data"]["schemas"][0]["name"], SCHEMA);
+    assert_eq!(
+        schemas.envelope["data"]["schemas"][0]["next_command"],
+        "franken-snowflake catalog scan sock --database 'O'\\''Brien \"DB\"' --schema 'Mixed Schema' --json"
+    );
+    let submitted = server.seen();
+    assert_eq!(submitted.len(), 4, "{submitted:?}");
+    for request in &submitted {
+        let body = request.body_json();
+        assert!(request.is_submit(), "{request:?}");
+        assert!(body.get("warehouse").is_none(), "{body}");
+        assert!(body.get("database").is_none(), "{body}");
+        assert!(body.get("schema").is_none(), "{body}");
+        assert_eq!(body["role"], "METADATA_ROLE", "{body}");
+        assert_eq!(body["timeout"], 9, "{body}");
+        assert_eq!(body["bindings"]["1"]["type"], "FIXED");
+        assert_eq!(body["bindings"]["1"]["value"], "3");
+        assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "1");
+        assert!(body["parameters"].get("QUERY_TAG").is_none(), "{body}");
+        assert!(
+            !body["statement"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("WAREHOUSES")
+        );
+    }
+
+    // A subsequent scan may use warehouse compute; the selected namespace
+    // retains its exact bytes in the JSON session and bound metadata filters.
+    let scan = h.run(
+        server.port,
+        &[
+            "catalog",
+            "scan",
+            "sock",
+            "--database",
+            DATABASE,
+            "--schema",
+            SCHEMA,
+            "--max-view-refs",
+            "0",
+            "--max-stage-refs",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(scan.exit, 0, "{}", scan.context());
+    assert_eq!(scan.envelope["data"]["database"], DATABASE);
+    assert_eq!(scan.envelope["data"]["schema"], SCHEMA);
+    assert_eq!(scan.envelope["data"]["store"]["persisted"], true);
+    let requests = server.seen();
+    let tables = requests
+        .iter()
+        .find(|request| {
+            request.body_json()["statement"]
+                .as_str()
+                .is_some_and(|sql| sql.contains("INFORMATION_SCHEMA.TABLES"))
+        })
+        .expect("scope scan submitted");
+    let body = tables.body_json();
+    assert_eq!(body["database"], DATABASE);
+    assert_eq!(body["schema"], SCHEMA);
+    assert_eq!(body["bindings"]["1"]["value"], DATABASE);
+    assert_eq!(body["bindings"]["2"]["value"], SCHEMA);
+
+    // The receipt must retain the actual submitted tag as well as honoring
+    // the explicit off policy above. Correlation defaults and fixed tags both
+    // flow through the prepared request, not through re-inferred metadata.
+    for configured_tag in [None, Some("metadata-navigation-fixed")] {
+        let args = [
+            "catalog",
+            "databases",
+            "sock",
+            "--limit",
+            "2",
+            "--from",
+            "ZETA",
+            "--json",
+        ];
+        let mut command = h.command(server.port, &args);
+        command.env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE");
+        if let Some(tag) = configured_tag {
+            command.env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", tag);
+        }
+        let tagged = h.finish(&args, command.output().expect("tagged metadata listing"));
+        assert_eq!(tagged.exit, 0, "{}", tagged.context());
+        let submitted = server.seen();
+        let body = submitted.last().expect("tagged SHOW").body_json();
+        let actual_tag = body["parameters"]["QUERY_TAG"].as_str().expect("query tag");
+        match configured_tag {
+            Some(expected) => assert_eq!(actual_tag, expected),
+            None => assert_eq!(
+                actual_tag,
+                format!(
+                    "fsnow:catalog.databases:{}",
+                    tagged.envelope["request_id"].as_str().expect("trace id")
+                )
+            ),
+        }
+        let receipt = h.run(
+            server.port,
+            &[
+                "receipt",
+                "show",
+                tagged.envelope["receipt_hash"].as_str().expect("receipt"),
+                "--json",
+            ],
+        );
+        assert_eq!(receipt.exit, 0, "{}", receipt.context());
+        assert_eq!(
+            receipt.envelope["data"]["receipt"]["session"]["query_tag"],
+            actual_tag
+        );
+    }
+}
+
+#[test]
+fn catalog_navigation_refuses_wrong_scope_and_cleans_up_owned_running_show() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f111";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_submit() {
+            let body = request.body_json();
+            if body["statement"]
+                .as_str()
+                .is_some_and(|sql| sql.starts_with("SHOW SCHEMAS"))
+            {
+                return result_set(
+                    HANDLE,
+                    &[
+                        ("name", "TEXT", None, None),
+                        ("database_name", "TEXT", None, None),
+                    ],
+                    &[vec![Some("PUBLIC"), Some("DIFFERENT_DATABASE")]],
+                );
+            }
+            return running(HANDLE);
+        }
+        if request.is_poll_of(HANDLE) {
+            return running(HANDLE);
+        }
+        if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
+            return scenarios::cancel();
+        }
+        not_found()
+    });
+    let h = Harness::new("catalog-navigation-refusals", &cert);
+    let schemas = ["catalog", "schemas", "sock", "--database", "DB", "--json"];
+    let invalid = h.finish(
+        &schemas,
+        h.command(server.port, &schemas)
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+            .output()
+            .expect("wrong scope"),
+    );
+    assert_eq!(invalid.exit, 7, "{}", invalid.context());
+    assert_eq!(invalid.envelope["error"]["code"], "FSNOW-7002");
+    assert!(invalid.envelope["data"].get("schemas").is_none());
+    assert!(invalid.envelope["receipt_hash"].as_str().is_some());
+    assert_eq!(
+        server.seen().len(),
+        1,
+        "completed malformed metadata is not cancelled"
+    );
+
+    let databases = ["catalog", "databases", "sock", "--json"];
+    let exhausted = h.finish(
+        &databases,
+        h.command(server.port, &databases)
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_POLLS", "1")
+            .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "0")
+            .output()
+            .expect("bounded owned SHOW"),
+    );
+    assert_ne!(exhausted.exit, 0, "{}", exhausted.context());
+    assert_eq!(exhausted.envelope["ok"], false);
+    let requests = server.seen();
+    let show = requests
+        .iter()
+        .filter(|request| request.is_submit())
+        .last()
+        .expect("owned SHOW request");
+    assert!(
+        show.body_json()["timeout"]
+            .as_u64()
+            .is_some_and(|timeout| timeout > 0)
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| {
+                request.method == "POST"
+                    && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            })
+            .count(),
+        1,
+        "owned SHOW must cancel after exhausting its poll budget: {requests:?}"
+    );
+}
+
 /// The discovery-to-query path over the wire: `catalog scan` runs its
 /// INFORMATION_SCHEMA statements (filters bound as parameters, never
 /// interpolated) and its relation pass (keys, the view's dependencies,

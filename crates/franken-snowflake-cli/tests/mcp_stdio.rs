@@ -83,6 +83,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"query_run","arguments":{"dataset_id":"never_scanned_b3_0000","allow_multiple_statements":true}}}"#,
         r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"../invalid","profile":"demo","out":"download.csv"}}}"#,
         r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"accepted-handle","profile":"demo","out":"download.parquet","format":"parquet","wait_timeout":120}}}"#,
+        r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"catalog_databases","arguments":{"profile":"demo","limit":2}}}"#,
+        r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"catalog_schemas","arguments":{"profile":"demo","database":"--json","from":"--toon"}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -95,7 +97,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 18 && std::time::Instant::now() < deadline {
+    while responses.len() < 20 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -114,8 +116,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        18,
-        "expected 18 responses, got {responses:?}"
+        20,
+        "expected 20 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -136,7 +138,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 32, "{names:?}");
+    assert_eq!(tools.len(), 34, "{names:?}");
     for expected in [
         "capabilities",
         "onboard",
@@ -145,6 +147,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "robot_docs_guide",
         "selftest",
         "profile_validate",
+        "catalog_databases",
+        "catalog_schemas",
         "catalog_scan",
         "catalog_graph",
         "catalog_diff",
@@ -193,6 +197,47 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert_eq!(hint("export_fetch", "idempotentHint"), Some(false.into()));
     assert_eq!(hint("text_index", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("text_search", "readOnlyHint"), Some(true.into()));
+
+    // Catalog navigation reaches the same credential boundary through MCP.
+    // Flag-like exact names stay values, and neither path fabricates inventory.
+    for (id, command_id, args) in [
+        (
+            19,
+            "catalog.databases",
+            vec!["catalog", "databases", "demo", "--limit", "2", "--json"],
+        ),
+        (
+            20,
+            "catalog.schemas",
+            vec![
+                "catalog",
+                "schemas",
+                "demo",
+                "--database=--json",
+                "--from=--toon",
+                "--json",
+            ],
+        ),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("catalog navigation refusal envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("catalog JSON");
+        assert_eq!(via_mcp["command_id"], command_id);
+        assert_eq!(via_mcp["ok"], false);
+        assert!(via_mcp["data"].get("databases").is_none());
+        assert!(via_mcp["data"].get("schemas").is_none());
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI catalog navigation");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI catalog JSON");
+        assert_eq!(stable(via_mcp), stable(via_cli));
+    }
 
     // Parity: the tool result IS the CLI envelope for the same verb.
     let text = responses[&3]["result"]["content"][0]["text"]

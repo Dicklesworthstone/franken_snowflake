@@ -96,19 +96,20 @@ use crate::query_options::{
 };
 use crate::query_options::{
     MAX_ROW_EMIT_CAP, QueryTagPolicy, SessionOverrides, export_max_rows, parse_limit,
-    query_tag_policy, resolve_statement_timeout, session_overrides, validate_identifier,
-    validate_query_tag,
+    query_tag_policy, resolve_statement_timeout, session_overrides, validate_query_tag,
 };
 use crate::{
     Body, GraphOutput, Json, OutputFormat, QueryRunOptions, base_envelope, error_info, json_array,
     json_object, json_object_owned, json_string, option_json,
 };
 
+mod catalog_list;
 mod export_fetch;
 mod handle_query;
 mod parquet_export;
 mod submit_query;
 
+pub(crate) use catalog_list::catalog_list_outcome;
 pub(crate) use export_fetch::export_fetch_outcome;
 pub(crate) use handle_query::run_query_handle_outcome;
 pub(crate) use submit_query::{submit_dataset_query_outcome, submit_query_outcome};
@@ -1610,10 +1611,10 @@ fn catalog_rescan_command(
     }
     .min(franken_snowflake_catalog::stage_formats::MAX_STAGE_FORMAT_LIMIT);
     format!(
-        "franken-snowflake catalog scan {} --database {} --schema {} --max-view-refs {view_limit} --max-stage-refs {stage_limit}{} --json",
+        "franken-snowflake catalog scan {} {} {} --max-view-refs {view_limit} --max-stage-refs {stage_limit}{} --json",
         crate::shell_argument(profile),
-        crate::shell_argument(database),
-        crate::shell_argument(schema),
+        crate::catalog_navigation::name_option("--database", database),
+        crate::catalog_navigation::name_option("--schema", schema),
         if options.tags { " --tags" } else { "" },
     )
 }
@@ -1642,10 +1643,14 @@ pub fn run_catalog_scan_outcome(
             error,
         )
     };
-    if let Err(error) = validate_identifier("--database", &database) {
+    if let Err(error) =
+        franken_snowflake_catalog::navigation::validate_catalog_name("--database", &database)
+    {
         return fail(&error);
     }
-    if let Err(error) = validate_identifier("--schema", &schema) {
+    if let Err(error) =
+        franken_snowflake_catalog::navigation::validate_catalog_name("--schema", &schema)
+    {
         return fail(&error);
     }
     let overrides = SessionOverrides {
@@ -1812,7 +1817,11 @@ pub fn run_catalog_scan_outcome(
         .unwrap_or("<dataset-id>");
     envelope.safe_next_commands = vec![
         format!("franken-snowflake dataset inspect {example_dataset} --json"),
-        format!("franken-snowflake catalog graph {profile} --database {database} --mermaid"),
+        format!(
+            "franken-snowflake catalog graph {} {} --mermaid",
+            crate::shell_argument(&profile),
+            crate::catalog_navigation::name_option("--database", &database),
+        ),
         format!("franken-snowflake catalog lineage {profile} <DB.SCHEMA.OBJECT> --down --json"),
         format!("franken-snowflake dataset profile {example_dataset} --json"),
     ];
@@ -1924,11 +1933,14 @@ pub fn run_catalog_graph_outcome(
             "catalog graph needs --database (and optionally --schema) to scope the live scan; nothing is cached for this profile yet",
         ));
     };
-    if let Err(error) = validate_identifier("--database", &database) {
+    if let Err(error) =
+        franken_snowflake_catalog::navigation::validate_catalog_name("--database", &database)
+    {
         return fail(&error);
     }
     if let Some(schema_name) = &schema
-        && let Err(error) = validate_identifier("--schema", schema_name)
+        && let Err(error) =
+            franken_snowflake_catalog::navigation::validate_catalog_name("--schema", schema_name)
     {
         return fail(&error);
     }
@@ -2632,9 +2644,7 @@ pub fn export_run_outcome(
                 ));
             }
         };
-        if let Err(error) =
-            export_fetch::write_artifact(&target, &artifact.bytes, &target_label)
-        {
+        if let Err(error) = export_fetch::write_artifact(&target, &artifact.bytes, &target_label) {
             return with_terminal_receipt(
                 fail(&error),
                 "export.run",
@@ -3777,6 +3787,7 @@ fn probe_success(
 #[derive(Clone, Copy)]
 enum LiveOperation {
     Execute,
+    CatalogMetadata,
     QueryHandle,
     ExportHandle { result_byte_cap: u64 },
     CancelHandle,
@@ -3936,6 +3947,16 @@ impl LiveConn {
         Self::resolve_inner(profile, overrides, LiveOperation::Execute)
     }
 
+    /// SHOW metadata submits an owned statement with role/tag/timeout policy,
+    /// but needs neither a running warehouse nor a warehouse credit-rate probe.
+    fn resolve_for_catalog(profile: &str) -> Result<Self, SnowflakeError> {
+        Self::resolve_inner(
+            profile,
+            &SessionOverrides::default(),
+            LiveOperation::CatalogMetadata,
+        )
+    }
+
     /// An existing statement's GET endpoint needs credentials, not a new
     /// warehouse/session. It cannot alter the original execution settings.
     fn resolve_for_handle(profile: &str) -> Result<Self, SnowflakeError> {
@@ -3986,13 +4007,17 @@ impl LiveConn {
             ));
         }
         let prefix = crate::profile_env_prefix(profile);
-        let executes_statement = matches!(operation, LiveOperation::Execute);
+        let executes_statement = matches!(
+            operation,
+            LiveOperation::Execute | LiveOperation::CatalogMetadata
+        );
+        let uses_warehouse = matches!(operation, LiveOperation::Execute);
         let retrieves_results = !matches!(operation, LiveOperation::CancelHandle);
 
         let account = env_value(&name(&prefix, "ACCOUNT"));
         let user = env_value(&name(&prefix, "USER"));
         let auth_lane = env_value(&name(&prefix, "AUTH")).map(|value| value.to_ascii_lowercase());
-        let warehouse = if executes_statement {
+        let warehouse = if uses_warehouse {
             overrides
                 .warehouse
                 .clone()
@@ -4011,7 +4036,7 @@ impl LiveConn {
         if auth_lane.is_none() {
             missing.push(name(&prefix, "AUTH"));
         }
-        if executes_statement && warehouse.is_none() {
+        if uses_warehouse && warehouse.is_none() {
             missing.push(name(&prefix, "WAREHOUSE"));
         }
 
@@ -4071,6 +4096,7 @@ impl LiveConn {
             LiveOperation::Execute | LiveOperation::QueryHandle => {
                 crate::query_options::result_byte_cap(profile, false)?
             }
+            LiveOperation::CatalogMetadata => 8 * 1024 * 1024,
             LiveOperation::ExportHandle { result_byte_cap } => result_byte_cap,
             LiveOperation::CancelHandle => {
                 franken_snowflake_core::guardrails::DEFAULT_MAX_RESULT_BYTES
@@ -4082,7 +4108,7 @@ impl LiveConn {
             account,
             user: user.unwrap_or_default(),
             warehouse: warehouse.unwrap_or_default(),
-            database: if executes_statement {
+            database: if uses_warehouse {
                 overrides
                     .database
                     .clone()
@@ -4090,7 +4116,7 @@ impl LiveConn {
             } else {
                 None
             },
-            schema: if executes_statement {
+            schema: if uses_warehouse {
                 overrides
                     .schema
                     .clone()
@@ -4098,8 +4124,8 @@ impl LiveConn {
             } else {
                 None
             },
-            // Role remains part of the configured authority fingerprint for
-            // observation receipts; it is never sent as a new session setting.
+            // Role is sent for owned statements and remains part of the
+            // authority fingerprint for passive observation receipts.
             role: overrides
                 .role
                 .clone()
@@ -4129,12 +4155,12 @@ impl LiveConn {
             },
             query_tag: None,
             progress: false,
-            max_microcredits: if executes_statement {
+            max_microcredits: if uses_warehouse {
                 env_microcredits(&name(&prefix, "MAX_CREDITS"))?
             } else {
                 None
             },
-            microcredits_per_hour: if executes_statement {
+            microcredits_per_hour: if uses_warehouse {
                 env_microcredits(&name(&prefix, "WAREHOUSE_CREDITS_PER_HOUR"))?
             } else {
                 None
@@ -5055,7 +5081,7 @@ fn record_receipt_with_catalog_coverage(
         row_count: u64::try_from(rows.total_rows).unwrap_or(0),
         partitions: &rows.partitions,
         columns: &columns,
-        warehouse: Some(&conn.warehouse),
+        warehouse: (!conn.warehouse.is_empty()).then_some(conn.warehouse.as_str()),
         database: conn.database.as_deref(),
         schema: conn.schema.as_deref(),
         role: conn.role.as_deref(),
@@ -5112,7 +5138,7 @@ fn with_terminal_receipt(
         row_count: 0,
         partitions: &[],
         columns: &[],
-        warehouse: Some(&conn.warehouse),
+        warehouse: (!conn.warehouse.is_empty()).then_some(conn.warehouse.as_str()),
         database: conn.database.as_deref(),
         schema: conn.schema.as_deref(),
         role: conn.role.as_deref(),
@@ -7982,6 +8008,96 @@ mod tests {
     }
 
     #[test]
+    fn catalog_scan_hints_and_graph_refresh_preserve_exact_scope() {
+        for (case, database, schema, scope_flags, database_flag) in [
+            (
+                "plain",
+                "ANALYTICS",
+                "PUBLIC",
+                "--database ANALYTICS --schema PUBLIC",
+                "--database ANALYTICS",
+            ),
+            (
+                "quoted",
+                "O'Brien \"DB\"",
+                "Mixed Schema",
+                "--database 'O'\\''Brien \"DB\"' --schema 'Mixed Schema'",
+                "--database 'O'\\''Brien \"DB\"'",
+            ),
+            (
+                "flags",
+                "--json",
+                "--toon",
+                "--database=--json --schema=--toon",
+                "--database=--json",
+            ),
+        ] {
+            let profile = format!("catalog_exact_scope_{case}");
+            let mut responses = information_schema_script_with_scope(database, schema);
+            responses[3] = Err(SnowflakeError::new(
+                SnowflakeErrorCode::StatementFailed,
+                "constraint metadata is unavailable",
+            ));
+            install(&profile, None, None, responses);
+            let scanned = envelope(run_catalog_scan_outcome(
+                OutputFormat::Json,
+                format!("{profile}-scan"),
+                profile.clone(),
+                database.to_owned(),
+                schema.to_owned(),
+                false,
+                RelationOptions::default(),
+            ));
+            assert_eq!(scanned["ok"], true, "{scanned}");
+            assert_eq!(scanned["outcome_kind"], "partial_success", "{scanned}");
+            assert!(
+                scanned["repair_commands"][0]
+                    .as_str()
+                    .is_some_and(|command| command.starts_with(&format!(
+                        "franken-snowflake catalog scan {profile} {scope_flags} --max-view-refs "
+                    ))),
+                "{scanned}"
+            );
+            let expected_graph =
+                format!("franken-snowflake catalog graph {profile} {database_flag} --mermaid");
+            assert!(
+                scanned["safe_next_commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|command| command.as_str() == Some(expected_graph.as_str())),
+                "{scanned}"
+            );
+
+            let script = install(
+                &profile,
+                None,
+                None,
+                information_schema_script_with_scope(database, schema),
+            );
+            let graph = envelope(run_catalog_graph_outcome(
+                OutputFormat::Json,
+                format!("{profile}-refresh"),
+                profile,
+                Some(database.to_owned()),
+                Some(schema.to_owned()),
+                GraphOutput::Json,
+                true,
+            ));
+            assert_eq!(graph["ok"], true, "{graph}");
+            assert_eq!(script.submitted().len(), 7, "refresh must rescan");
+            for request in &script.submitted()[..2] {
+                let request = request_json(request);
+                assert_eq!(request["database"], database, "{request}");
+                assert_eq!(request["schema"], schema, "{request}");
+                assert_eq!(request["bindings"]["1"]["value"], database, "{request}");
+                assert_eq!(request["bindings"]["2"]["value"], schema, "{request}");
+            }
+            assert_eq!(script.remaining(), 0);
+        }
+    }
+
+    #[test]
     fn scripted_catalog_scan_persists_a_snapshot_the_offline_surfaces_read_back() {
         let script = install("demo", None, None, information_schema_script());
         let env = envelope(run_catalog_scan_outcome(
@@ -8330,7 +8446,12 @@ mod tests {
             let request = request_json(&requests[0]);
             assert_eq!(request["statement"], planned["data"]["sql"]);
             assert_eq!(request["bindings"], planned["data"]["bindings"]);
-            assert!(!request["statement"].as_str().unwrap().contains("PRIVATE_ENTITY"));
+            assert!(
+                !request["statement"]
+                    .as_str()
+                    .unwrap()
+                    .contains("PRIVATE_ENTITY")
+            );
             for key in ["warehouse", "database", "schema"] {
                 assert_eq!(request[key], planned["data"]["session"][key]);
             }
@@ -8369,7 +8490,13 @@ mod tests {
                 request["parameters"]["QUERY_TAG"]
             );
             assert!(!record.receipt.canonical.contains("PRIVATE_ENTITY"));
-            assert!(store.cache.partitions_for_receipt(receipt_hash).unwrap().is_empty());
+            assert!(
+                store
+                    .cache
+                    .partitions_for_receipt(receipt_hash)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
