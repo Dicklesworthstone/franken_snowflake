@@ -1162,7 +1162,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "sql",
-                "Single read-only SQL statement (raw mode). Mutually exclusive with dataset_id.",
+                "Read-only SQL statement, or a batch with allow_multiple_statements (raw mode). Mutually exclusive with dataset_id.",
                 false,
             ),
             ParamSpec::string(
@@ -1248,6 +1248,11 @@ mod fastmcp_surface {
                 "Env var name holding positional typed bindings as JSON (raw mode).",
                 false,
             ),
+            ParamSpec::boolean(
+                "allow_multiple_statements",
+                "Set true to plan or run a batch of read statements in one request (raw mode); bindings are not supported in batches.",
+                false,
+            ),
         ]);
         if run {
             params.extend([
@@ -1259,11 +1264,6 @@ mod fastmcp_surface {
                 ParamSpec::boolean(
                     "raw_cells",
                     "Set true for the SQL API jsonv2 wire strings instead of typed.v1 cells.",
-                    false,
-                ),
-                ParamSpec::boolean(
-                    "allow_multiple_statements",
-                    "Set true to run a batch of read statements in one request (raw mode); data.statements[] holds each result in order.",
                     false,
                 ),
             ]);
@@ -1335,9 +1335,9 @@ mod fastmcp_surface {
             if optional_bool(arguments, "raw_cells")?.unwrap_or(false) {
                 args.push("--raw-cells".to_string());
             }
-            if optional_bool(arguments, "allow_multiple_statements")?.unwrap_or(false) {
-                args.push("--allow-multiple-statements".to_string());
-            }
+        }
+        if optional_bool(arguments, "allow_multiple_statements")?.unwrap_or(false) {
+            args.push("--allow-multiple-statements".to_string());
         }
         args.push("--json".to_string());
         Ok(args)

@@ -417,6 +417,11 @@ pub(crate) fn raw_execution_plan(
             "profile id must be 1-128 ASCII letters, digits, dot, dash, or underscore",
         ));
     }
+    // The caller has applied the shared read/batch safety guard. Use the same
+    // lexer as execution so semicolons inside strings, quoted identifiers,
+    // comments and dollar-quoted bodies never inflate MULTI_STATEMENT_COUNT.
+    let statements = franken_snowflake_core::sql_lexer::split_statements(sql);
+    let statement_count = statements.len().max(1);
     let bindings = resolve_bindings(
         options.bindings_env.as_deref(),
         options.bindings_json.as_deref(),
@@ -467,9 +472,11 @@ pub(crate) fn raw_execution_plan(
     let guardrails = json!({
         "statement_timeout_seconds": timeout,
         "statement_timeout_source": if overrides.statement_timeout.is_some() { "flag" } else if timeout_raw.as_deref().is_some_and(|value| value.parse::<u32>().is_ok()) { "profile" } else { "default" },
-        "multi_statement_count": 1,
+        "multi_statement_count": statement_count,
         "row_emit_cap": row_cap,
+        "row_limit_scope": "per_statement",
         "result_byte_cap": byte_cap,
+        "result_byte_limit_scope": "entire_request",
         "result_byte_unit": "decompressed_sql_api_response_bytes",
         "partition_fetch_target_rows": row_cap,
         "partition_fetch_may_exceed_target": true,
@@ -484,6 +491,7 @@ pub(crate) fn raw_execution_plan(
         "sql": sql,
         "bindings": &bindings,
         "session": &session,
+        "multi_statement_count": statement_count,
         "statement_timeout_seconds": timeout,
         "row_emit_cap": row_cap,
         "result_byte_cap": byte_cap,
@@ -509,6 +517,11 @@ pub(crate) fn raw_execution_plan(
         "mode": "raw_sql",
         "sql": sql,
         "sql_rewritten": false,
+        "statement_count": statement_count,
+        "statements": statements.iter().enumerate().map(|(index, statement)| json!({
+            "index": index + 1,
+            "sql": statement,
+        })).collect::<Vec<_>>(),
         "bindings": binding_shapes,
         "binding_count": bindings.as_ref().map_or(0, BTreeMap::len),
         "binding_values_included": false,

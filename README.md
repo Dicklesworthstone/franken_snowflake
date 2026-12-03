@@ -589,7 +589,7 @@ fsnow dataset profile events_daily --json
 
 | Command | What it does |
 |---|---|
-| `fsnow query plan --profile <profile> --sql <sql> --json` | Validate and explain a read plan without submitting it |
+| `fsnow query plan --profile <profile> --sql <sql> [--allow-multiple-statements] --json` | Validate and explain a read plan or explicitly allowed read-only batch without submitting it; the same batch safety checks apply to planning and execution |
 | `fsnow query plan --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>] [--limit <n>] --json` | Dataset mode: compile pushed-down SQL with positional typed bindings, Time Travel `AT(TIMESTAMP => ...)` for `--as-of`, and an enforced limit, offline from the local snapshot |
 | `fsnow query run --profile <profile> --sql <sql> [--limit <rows>] [--role <r>] [--warehouse <w>] [--statement-timeout <s>] [--require-live] [--raw-cells] [--allow-multiple-statements] --json` | Submit a single read statement (SELECT / WITH / SHOW / DESCRIBE / EXPLAIN); every flag is honored or rejected, never silently ignored. `--allow-multiple-statements` runs a batch of reads as one request (`MULTI_STATEMENT_COUNT` = the batch size) and answers each statement in order under `data.statements[]`; a mutation anywhere in the batch, bindings, or an empty statement is refused before any request. Rows are typed (`row_encoding: typed.v1`, see [Result cells](#result-cells)); `--raw-cells` returns the SQL API jsonv2 wire strings instead. Result partitions are fetched in a concurrent window and the fetch stops once `--limit` rows are assembled (`partitions_fetched` and a warning say so). `--require-live` hard-refuses with `FSNOW-3003` unless the envelope is backed by the live transport |
 | `fsnow query run --dataset <id> ... --json` | Dataset mode: plan as above, then execute live with the same bindings |
@@ -598,6 +598,22 @@ fsnow dataset profile events_daily --json
 | `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. No SQL submission or implicit remote cancellation |
 | `fsnow query status <statement-handle> --profile <profile> [--wait-timeout <secs>] --json` | Make one status observation (plus at most one credential refresh/retry). Running is `ok:true`, `outcome_kind:partial_success`, `data.status:running`, exit 6; completed returns metadata without downloading further partitions |
 | `fsnow query cancel <statement-handle> --profile <profile> --json` | POST to the SQL API cancel endpoint for a statement handle with the profile's credentials (live feature) |
+
+Batch plans preserve the original SQL, count statements with the shared SQL
+lexer, and report the exact `MULTI_STATEMENT_COUNT` under
+`data.guardrails.multi_statement_count`. `data.statements[]` lists each statement
+in execution order. The row cap applies to each statement; the result-byte cap
+is shared across the entire batch, including its parent response. A mutation,
+side-effecting read, empty statement, or batch with bindings is refused before
+credential lookup. Planning stays offline and the suggested run command keeps
+the explicit batch opt-in:
+
+```bash
+fsnow query plan --profile demo-prod --sql 'SELECT 1; SHOW TABLES' --allow-multiple-statements --limit 100 --json
+```
+
+The MCP `query_plan` tool accepts the same `allow_multiple_statements: true`
+option and returns the same plan and deterministic plan ID.
 
 ### Retrieving an existing statement
 
@@ -1213,8 +1229,9 @@ confirmation required, `FSNOW-3009` DDL not opted in) with an exact next command
   `--from-source` build works from a fresh standalone clone: the FrankenSuite
   dependencies (asupersync, frankensqlite, fastmcp_rust, sqlmodel, and others)
   resolve from crates.io, so no local sibling checkout is required.
-- `query run` accepts exactly one read statement, and `query write` accepts
-  exactly one mutating statement; multiple-statement requests are refused.
+- `query run` and `query plan` accept one read statement by default. Explicit
+  `--allow-multiple-statements` admits read-only batches, without bindings.
+  `query write` accepts exactly one mutating statement.
 - Data writes (DML, COPY INTO) execute directly once a profile sets
   `WRITE_ENABLED`; DDL needs the additional `WRITE_ALLOW_DDL` opt-in, and
   `WRITE_REQUIRE_CONFIRM` re-arms the dry-run to confirm ceremony for cautious

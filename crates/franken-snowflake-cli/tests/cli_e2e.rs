@@ -304,6 +304,112 @@ fn raw_query_plan_preserves_sql_and_reports_effective_run_options() {
 }
 
 #[test]
+fn raw_batch_plan_uses_execution_guards_and_counts_only_real_statements() {
+    let h = Harness::new("raw-batch-plan");
+    let sql = "SELECT ';' AS \"semi;colon\"; -- keep this ; comment\nSELECT $$literal;value$$; SHOW TABLES";
+    let args = [
+        "query",
+        "plan",
+        "--profile",
+        "e2e",
+        "--sql",
+        sql,
+        "--allow-multiple-statements",
+        "--limit",
+        "7",
+        "--statement-timeout",
+        "23",
+        "--json",
+    ];
+    let run = h.run(&args);
+    assert_eq!(run.exit, 0, "{} {}", run.stdout, run.stderr);
+    let result = assert_envelope(&run, "query.plan");
+    let plan = &result["data"];
+    assert_eq!(plan["sql"], sql);
+    assert_eq!(plan["statement_count"], 3);
+    assert_eq!(plan["guardrails"]["multi_statement_count"], 3);
+    assert_eq!(plan["guardrails"]["row_emit_cap"], 7);
+    assert_eq!(plan["guardrails"]["row_limit_scope"], "per_statement");
+    assert_eq!(
+        plan["guardrails"]["result_byte_limit_scope"],
+        "entire_request"
+    );
+    assert_eq!(plan["guardrails"]["statement_timeout_seconds"], 23);
+    assert_eq!(plan["statements"].as_array().unwrap().len(), 3);
+    assert_eq!(plan["statements"][2]["index"], 3);
+    assert_eq!(plan["statements"][2]["sql"], "SHOW TABLES");
+    assert_eq!(plan["provider_network"], false);
+    assert_eq!(plan["credentials_checked"], false);
+    assert!(
+        result["safe_next_commands"][0]
+            .as_str()
+            .unwrap()
+            .contains("--allow-multiple-statements")
+    );
+    assert_eq!(plan["plan_id"], h.run(&args).json()["data"]["plan_id"]);
+
+    let refused = h.run(&["query", "plan", "--profile", "e2e", "--sql", sql]);
+    assert_eq!(refused.exit, 2, "{}", refused.stdout);
+    assert!(refused.stderr.contains("--allow-multiple-statements"));
+
+    // Every invalid batch must fail at the same safety boundary as execution,
+    // before either path could inspect a credential or contact Snowflake.
+    for sql in [
+        "SELECT 1; DELETE FROM events",
+        "SELECT 1; SELECT sequence_name.NEXTVAL",
+        "SELECT 1;; SELECT 2",
+        "SELECT 1; SELECT 'unterminated",
+    ] {
+        let invoke = |verb| {
+            h.run(&[
+                "query",
+                verb,
+                "--profile",
+                "e2e",
+                "--sql",
+                sql,
+                "--allow-multiple-statements",
+                "--json",
+            ])
+        };
+        let planned = invoke("plan");
+        let executed = invoke("run");
+        assert_ne!(planned.exit, 0, "{sql}: {}", planned.stdout);
+        assert_eq!(
+            planned.json()["error"]["code"],
+            executed.json()["error"]["code"],
+            "{sql}"
+        );
+    }
+    let bound = h.run(&[
+        "query",
+        "plan",
+        "--profile",
+        "e2e",
+        "--sql",
+        "SELECT ?; SELECT 2",
+        "--allow-multiple-statements",
+        "--bindings-env",
+        "UNSET_BATCH_BINDINGS",
+    ]);
+    assert_ne!(bound.exit, 0, "{}", bound.stdout);
+    assert!(
+        bound.stderr.contains("does not support bindings"),
+        "{}",
+        bound.stderr
+    );
+    let dataset = h.run(&[
+        "query",
+        "plan",
+        "--dataset",
+        "not_scanned",
+        "--allow-multiple-statements",
+    ]);
+    assert_eq!(dataset.exit, 64, "{}", dataset.stdout);
+    assert!(dataset.stderr.contains("require raw --sql mode"));
+}
+
+#[test]
 fn raw_query_plan_refuses_invalid_limits_and_keeps_all_read_statement_kinds() {
     let h = Harness::new("raw-plan-validation");
     for limit in ["0", "100001", "no-limit"] {

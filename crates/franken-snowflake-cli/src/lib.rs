@@ -543,9 +543,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.plan",
-        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>]) [--limit <n>] --json",
+        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--allow-multiple-statements] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>]) [--limit <n>] --json",
         output_contract_id: "fsnow.query.plan.v1",
-        description: "Validate and explain a read-only SQL plan without submitting it.",
+        description: "Validate and explain a read-only SQL plan or explicitly allowed batch without submitting it.",
         read_only: true,
         provider_network: false,
         mutates_local_state: false,
@@ -1321,6 +1321,7 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                     "--statement-timeout",
                     "--bindings-env",
                     "--query-tag",
+                    "--allow-multiple-statements",
                 ]
                 .iter()
                 .any(|flag| flag_present(args, flag))
@@ -1329,7 +1330,7 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                     output,
                     "query.plan",
                     "fsnow.query.plan.v1",
-                    "Session and binding options on `query plan` require raw --sql mode; dataset plans derive their bindings and guardrails from the manifest.",
+                    "Session, binding and batch options on `query plan` require raw --sql mode; dataset plans derive their bindings and guardrails from the manifest.",
                     vec![
                         "franken-snowflake query plan --dataset <dataset-id> --limit <rows> --json"
                             .to_owned(),
@@ -3134,7 +3135,7 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                     "sql",
                     "string",
                     false,
-                    "Exactly one SQL statement (--sql); exclusive with dataset",
+                    "Read-only SQL, or an explicitly allowed batch (--sql); exclusive with dataset",
                 ),
             ];
             inputs.extend(dataset_mode_inputs().into_iter().map(|mut spec| {
@@ -3149,6 +3150,7 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 input("statement_timeout", "integer", false, "Raw mode: SQL API statement timeout in seconds, 1..=86400 (--statement-timeout; else profile, else 60)"),
                 input("bindings_env", "string", false, "Raw mode: env var holding typed positional bindings (--bindings-env); validates values but reports only their types"),
                 input("query_tag", "string", false, "Raw mode: QUERY_TAG override for the planned run (--query-tag)"),
+                input("allow_multiple_statements", "boolean", false, "Raw mode: validate a read-only batch with exact statement count; bindings are refused (--allow-multiple-statements)"),
             ]);
             inputs.push(OUTPUT_INPUT);
             inputs
@@ -4400,20 +4402,38 @@ fn query_plan_outcome(
         );
     }
 
-    if has_multiple_statements(&sql_text) {
-        return refusal(
-            format,
-            "query.plan",
-            "fsnow.query.plan.v1",
-            request_id,
-            profile.clone(),
-            SnowflakeErrorCode::MultiStatementRefused,
-            "Multiple SQL statements are refused by default.",
-            vec![plan_example(profile.as_deref())],
-        );
+    let is_batch = has_multiple_statements(&sql_text);
+    if is_batch {
+        if !options.allow_multiple_statements {
+            return refusal(
+                format,
+                "query.plan",
+                "fsnow.query.plan.v1",
+                request_id,
+                profile.clone(),
+                SnowflakeErrorCode::MultiStatementRefused,
+                "Multiple SQL statements are refused by default; pass --allow-multiple-statements to plan a batch of reads.",
+                vec![plan_example(profile.as_deref())],
+            );
+        }
+        let statements = sql_lexer::split_statements(&sql_text);
+        // Share the execution guard: no network or credential lookup occurs
+        // before every statement and the absence of bindings are accepted.
+        if let Some((code, message)) = batch_refusal(&sql_text, &statements, options) {
+            return refusal(
+                format,
+                "query.plan",
+                "fsnow.query.plan.v1",
+                request_id,
+                profile.clone(),
+                code,
+                &message,
+                vec![plan_example(profile.as_deref())],
+            );
+        }
     }
 
-    if let Some(function) = read_side_effect(&sql_text) {
+    if !is_batch && let Some(function) = read_side_effect(&sql_text) {
         return refusal(
             format,
             "query.plan",
@@ -4426,7 +4446,7 @@ fn query_plan_outcome(
         );
     }
 
-    if !is_select_like(&sql_text) {
+    if !is_batch && !is_select_like(&sql_text) {
         return refusal(
             format,
             "query.plan",
@@ -4481,7 +4501,12 @@ fn query_plan_outcome(
                 (
                     "plan_steps",
                     string_array(vec![
-                        "validate the read-only statement and typed bindings".to_owned(),
+                        if is_batch {
+                            "validate every read-only statement and refuse batch bindings"
+                                .to_owned()
+                        } else {
+                            "validate the read-only statement and typed bindings".to_owned()
+                        },
                         "resolve row cap, session settings and server timeout without credentials"
                             .to_owned(),
                         "submit the original SQL with a fresh idempotency request id when run"
@@ -4501,7 +4526,7 @@ fn query_plan_outcome(
         profile.clone(),
         data,
         vec![json_string(
-            "Raw SQL keeps its server-side result size. --limit bounds emitted rows and stops subsequent partition fetches; whole partitions may exceed the fetch target. Include a SQL LIMIT to bound rows produced by Snowflake.",
+            "Raw SQL keeps its server-side result size. --limit bounds emitted rows for each statement and stops subsequent partition fetches; whole partitions may exceed the fetch target. The result-byte ceiling is shared across the entire request. Include a SQL LIMIT to bound rows produced by Snowflake.",
         )],
         vec![planned_run_hint(profile.as_deref(), &sql_text, options)],
     )
@@ -4547,6 +4572,9 @@ fn planned_run_hint(profile: Option<&str>, sql: &str, options: &QueryRunOptions)
         if let Some(value) = value {
             command.push_str(&format!(" {flag} {}", shell_argument(value)));
         }
+    }
+    if options.allow_multiple_statements {
+        command.push_str(" --allow-multiple-statements");
     }
     command.push_str(" --json");
     command

@@ -74,6 +74,9 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"demo"}}}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"select ?","limit":"7","role":"ANALYST","warehouse":"PLAN_WH","statement_timeout":"23","query_tag":"planned-run","bindings_env":"PLAN_BINDS"}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","role":"ANALYST"}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ';'; SELECT 2","allow_multiple_statements":true,"limit":"7"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT 1; DELETE FROM events","allow_multiple_statements":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","allow_multiple_statements":true}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -86,7 +89,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 9 && std::time::Instant::now() < deadline {
+    while responses.len() < 12 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -105,8 +108,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        9,
-        "expected 9 responses, got {responses:?}"
+        12,
+        "expected 12 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -301,5 +304,46 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         responses[&9].to_string().contains("require raw --sql mode"),
         "{}",
         responses[&9]
+    );
+
+    // Batch planning uses the same shared handler, including its explicit
+    // opt-in, lexer-based count, bounded settings and deterministic identity.
+    let batch_text = responses[&10]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("batch query plan envelope");
+    let batch_mcp: serde_json::Value = serde_json::from_str(batch_text).expect("batch plan JSON");
+    assert_eq!(batch_mcp["ok"], true, "{batch_mcp}");
+    assert_eq!(batch_mcp["data"]["guardrails"]["multi_statement_count"], 2);
+    let batch_cli = Command::new(BIN)
+        .args([
+            "query",
+            "plan",
+            "--profile",
+            "demo",
+            "--sql",
+            "SELECT ';'; SELECT 2",
+            "--allow-multiple-statements",
+            "--limit",
+            "7",
+            "--json",
+        ])
+        .env_clear()
+        .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("cli batch plan");
+    assert!(batch_cli.status.success(), "{batch_cli:?}");
+    let batch_cli: serde_json::Value =
+        serde_json::from_slice(&batch_cli.stdout).expect("cli batch JSON");
+    assert_eq!(stable(batch_mcp), stable(batch_cli));
+    assert_eq!(
+        responses[&11]["result"]["isError"], true,
+        "{}",
+        responses[&11]
+    );
+    assert!(responses[&11].to_string().contains("statement 2 of 2"));
+    assert!(
+        responses[&12]
+            .to_string()
+            .contains("require raw --sql mode")
     );
 }
