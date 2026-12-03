@@ -697,19 +697,34 @@ fn query_status_observes_running_or_completed_metadata_with_one_get() {
             }
         });
         let h = Harness::new("handle-status", &cert);
-        let run = h.run(
-            server.port,
-            &[
-                "query",
-                "status",
-                HANDLE,
-                "--profile",
-                "sock",
-                "--wait-timeout",
-                "5",
-                "--require-live",
-                "--json",
-            ],
+        let args = [
+            "query",
+            "status",
+            HANDLE,
+            "--profile",
+            "sock",
+            "--wait-timeout",
+            "5",
+            "--require-live",
+            "--json",
+        ];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+                .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "bad\ntag")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE_CREDITS_PER_HOUR",
+                    "invalid",
+                )
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS",
+                    "invalid",
+                )
+                .env("FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES", "invalid")
+                .output()
+                .expect("status despite unrelated execution settings"),
         );
         assert_eq!(run.exit, if pending { 6 } else { 0 }, "{}", run.context());
         assert_eq!(run.envelope["ok"], true, "{}", run.context());
@@ -815,7 +830,17 @@ fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
         &args,
         h.command(server.port, &args)
             .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
-            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "0.000001")
+            .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "bad\ntag")
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+            .env(
+                "FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE_CREDITS_PER_HOUR",
+                "invalid",
+            )
+            .env(
+                "FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS",
+                "invalid",
+            )
+            .env("FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES", "invalid")
             .env("FRANKEN_SNOWFLAKE_SOCK_DATABASE", "LOCAL_DATABASE")
             .env("FRANKEN_SNOWFLAKE_SOCK_SCHEMA", "LOCAL_SCHEMA")
             .env("FRANKEN_SNOWFLAKE_SOCK_ROLE", "LOCAL_ROLE")
@@ -976,8 +1001,17 @@ fn export_fetch_streams_existing_partitions_with_passive_receipts() {
             &args,
             h.command(server.port, &args)
                 .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
-                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "0.000001")
-                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "1")
+                .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "bad\ntag")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE_CREDITS_PER_HOUR",
+                    "invalid",
+                )
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS",
+                    "invalid",
+                )
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "invalid")
                 .env(
                     "FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES",
                     total_bytes.to_string(),
@@ -1193,6 +1227,89 @@ fn export_fetch_transfer_failures_preserve_prior_artifacts_without_remote_cancel
 }
 
 #[test]
+fn handle_reads_refuse_invalid_relevant_byte_caps_before_transport() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f252";
+    for (command, verb, setting) in [
+        ("query", "fetch", "MAX_RESULT_BYTES"),
+        ("query", "status", "MAX_RESULT_BYTES"),
+        ("export", "fetch", "EXPORT_MAX_BYTES"),
+        // Without an export override, the query cap is its effective ceiling.
+        ("export", "fetch", "MAX_RESULT_BYTES"),
+    ] {
+        for invalid in ["0", "invalid"] {
+            let cert = TestCert::mint();
+            let server = MockServer::start(&cert, |_, _| not_found());
+            let h = Harness::new("invalid-handle-byte-cap", &cert);
+            let out = h.dir.join("store").join("never-published.csv");
+            let out_arg = out.to_string_lossy().into_owned();
+            let mut args = vec![command, verb, HANDLE, "--profile", "sock", "--json"];
+            if command == "export" {
+                args.extend(["--out", out_arg.as_str(), "--format", "csv"]);
+            }
+            let key = format!("FRANKEN_SNOWFLAKE_SOCK_{setting}");
+            let run = h.finish(
+                &args,
+                h.command(server.port, &args)
+                    .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+                    .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "bad\ntag")
+                    .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+                    .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "1048576")
+                    .env(&key, invalid)
+                    .output()
+                    .expect("invalid relevant byte cap"),
+            );
+            assert_eq!(run.exit, 3, "{command} {verb}: {}", run.context());
+            assert_eq!(run.envelope["error"]["code"], "FSNOW-2002");
+            assert!(
+                run.envelope["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(&key)),
+                "the effective byte cap must be validated: {}",
+                run.context()
+            );
+            assert!(server.seen().is_empty(), "invalid cap must precede GETs");
+            assert!(!out.exists(), "invalid cap must not publish an export");
+        }
+    }
+}
+
+#[test]
+fn executing_new_sql_still_validates_execution_settings() {
+    for (setting, invalid) in [
+        ("QUERY_TAG", "bad\ntag"),
+        ("MAX_CREDITS", "invalid"),
+        ("WAREHOUSE_CREDITS_PER_HOUR", "invalid"),
+        ("MAX_RESULT_BYTES", "invalid"),
+    ] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, |_, _| not_found());
+        let h = Harness::new("invalid-execution-setting", &cert);
+        let args = [
+            "query",
+            "run",
+            "--profile",
+            "sock",
+            "--sql",
+            "select 1",
+            "--json",
+        ];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env(format!("FRANKEN_SNOWFLAKE_SOCK_{setting}"), invalid)
+                .output()
+                .expect("invalid execution settings"),
+        );
+        assert_eq!(run.exit, 3, "{setting}: {}", run.context());
+        assert_eq!(run.envelope["error"]["code"], "FSNOW-2002");
+        assert!(
+            server.seen().is_empty(),
+            "invalid execution policy must precede all SQL submissions"
+        );
+    }
+}
+
+#[test]
 fn query_fetch_batch_keeps_child_order_limits_and_shared_budgets() {
     const PARENT: &str = "01b2c3d4-0000-0000-0000-00000000f212";
     const FIRST: &str = "01b2c3d4-0000-0000-0000-00000000f213";
@@ -1246,6 +1363,12 @@ fn query_fetch_batch_keeps_child_order_limits_and_shared_budgets() {
         let run = h.finish(
             &args,
             h.command(server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "bad\ntag")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE_CREDITS_PER_HOUR",
+                    "invalid",
+                )
                 .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", cap.to_string())
                 .env("FRANKEN_SNOWFLAKE_SOCK_MAX_POLLS", polls.to_string())
                 .output()
@@ -1836,9 +1959,10 @@ fn failed_statement_is_typed() {
     assert_eq!(server.seen().len(), 1, "{:?}", server.seen());
 }
 
-/// `query cancel <handle>` posts to the SQL API cancel endpoint.
+/// Recovery must remain possible even if every unrelated execution/retrieval
+/// setting is broken. The only request is an authenticated cancellation POST.
 #[test]
-fn query_cancel_posts_to_the_cancel_endpoint() {
+fn query_cancel_ignores_unrelated_execution_and_retrieval_settings() {
     const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f104";
     let cert = TestCert::mint();
     let server = MockServer::start(&cert, |request, _| {
@@ -1848,19 +1972,76 @@ fn query_cancel_posts_to_the_cancel_endpoint() {
         not_found()
     });
     let h = Harness::new("cancel", &cert);
-    let run = h.run(
-        server.port,
-        &["query", "cancel", HANDLE, "--profile", "sock", "--json"],
+    let args = ["query", "cancel", HANDLE, "--profile", "sock", "--json"];
+    let run = h.finish(
+        &args,
+        h.command(server.port, &args)
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+            .env("FRANKEN_SNOWFLAKE_SOCK_DATABASE", "bad\ndatabase")
+            .env("FRANKEN_SNOWFLAKE_SOCK_SCHEMA", "bad\nschema")
+            .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", "bad\ntag")
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+            .env(
+                "FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE_CREDITS_PER_HOUR",
+                "invalid",
+            )
+            .env(
+                "FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS",
+                "invalid",
+            )
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "invalid")
+            .env("FRANKEN_SNOWFLAKE_SOCK_EXPORT_MAX_BYTES", "invalid")
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_POLLS", "invalid")
+            .env("FRANKEN_SNOWFLAKE_SOCK_PARTITION_CONCURRENCY", "invalid")
+            .output()
+            .expect("cancel despite unrelated invalid settings"),
     );
     assert_eq!(run.exit, 0, "{}", run.context());
     assert_eq!(run.envelope["ok"], true, "{}", run.context());
+    assert_eq!(run.envelope["data"]["acknowledged"], true);
     let seen = server.seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].method, "POST");
     assert_eq!(seen[0].path(), format!("{SUBMIT_PATH}/{HANDLE}/cancel"));
+    assert!(
+        seen[0].body.is_empty(),
+        "cancel cannot submit SQL: {seen:?}"
+    );
     assert_eq!(
         seen[0].header("Authorization"),
         Some(format!("Bearer {CANARY_PAT}").as_str())
     );
+}
+
+#[test]
+fn query_cancel_still_requires_valid_credentials_endpoint_and_tls() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f253";
+    for (setting, value, code) in [
+        ("AUTH", "unsupported", "FSNOW-2002"),
+        ("PAT", "", "FSNOW-2003"),
+        ("USER", "", "FSNOW-2003"),
+        ("ACCOUNT", "http://untrusted.example", "FSNOW-2002"),
+        ("CA_BUNDLE", "missing-cancel-ca-bundle.pem", "FSNOW-2002"),
+    ] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, |_, _| scenarios::cancel());
+        let h = Harness::new("invalid-cancel-authority", &cert);
+        let args = ["query", "cancel", HANDLE, "--profile", "sock", "--json"];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env(format!("FRANKEN_SNOWFLAKE_SOCK_{setting}"), value)
+                .output()
+                .expect("cancel with invalid authority or transport"),
+        );
+        assert_eq!(run.exit, 3, "{setting}: {}", run.context());
+        assert_eq!(run.envelope["error"]["code"], code);
+        assert!(
+            server.seen().is_empty(),
+            "invalid authority or transport must prevent cancel: {:?}",
+            server.seen()
+        );
+    }
 }
 
 /// Ctrl-C while a statement runs (reality-check bead E1): the binary fires the

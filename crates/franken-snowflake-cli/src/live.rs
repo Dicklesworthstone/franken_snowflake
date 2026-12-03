@@ -2006,8 +2006,8 @@ pub fn run_query_cancel_outcome(
     if let Err(error) = crate::query_options::validate_statement_handle(&statement_handle) {
         return fail(&error);
     }
-    let conn = match LiveConn::resolve_for_handle(&profile) {
-        Ok(conn) => conn.tagged("query.cancel", &request_id),
+    let conn = match LiveConn::resolve_for_cancel(&profile) {
+        Ok(conn) => conn,
         Err(error) => return fail(&error),
     };
     let handle = StatementHandle::new(statement_handle.clone());
@@ -3766,6 +3766,16 @@ fn probe_success(
 // Shared: connection resolution, execution, receipts, envelopes
 // ---------------------------------------------------------------------------
 
+/// Resolve only the settings an operation can use. Recovering an existing
+/// statement must remain possible when unrelated execution settings are invalid.
+#[derive(Clone, Copy)]
+enum LiveOperation {
+    Execute,
+    QueryHandle,
+    ExportHandle { result_byte_cap: u64 },
+    CancelHandle,
+}
+
 /// A profile's resolved live connection inputs (no secret values; the PAT/key is
 /// referenced only through a `SecretSource` resolved at request time).
 struct LiveConn {
@@ -3917,19 +3927,47 @@ impl LiveConn {
     }
 
     fn resolve(profile: &str, overrides: &SessionOverrides) -> Result<Self, SnowflakeError> {
-        Self::resolve_inner(profile, overrides, true)
+        Self::resolve_inner(profile, overrides, LiveOperation::Execute)
     }
 
     /// An existing statement's GET endpoint needs credentials, not a new
     /// warehouse/session. It cannot alter the original execution settings.
     fn resolve_for_handle(profile: &str) -> Result<Self, SnowflakeError> {
-        Self::resolve_inner(profile, &SessionOverrides::default(), false)
+        Self::resolve_inner(
+            profile,
+            &SessionOverrides::default(),
+            LiveOperation::QueryHandle,
+        )
+    }
+
+    /// Export has already selected its own byte ceiling, which can override an
+    /// invalid interactive query cap. It still uses the retrieval poll/window
+    /// settings and the same authenticated transport as other handle GETs.
+    fn resolve_for_export_handle(
+        profile: &str,
+        result_byte_cap: u64,
+    ) -> Result<Self, SnowflakeError> {
+        Self::resolve_inner(
+            profile,
+            &SessionOverrides::default(),
+            LiveOperation::ExportHandle { result_byte_cap },
+        )
+    }
+
+    /// Cancellation only needs authority and transport configuration. A broken
+    /// query tag, credit budget or retrieval limit must never prevent its POST.
+    fn resolve_for_cancel(profile: &str) -> Result<Self, SnowflakeError> {
+        Self::resolve_inner(
+            profile,
+            &SessionOverrides::default(),
+            LiveOperation::CancelHandle,
+        )
     }
 
     fn resolve_inner(
         profile: &str,
         overrides: &SessionOverrides,
-        require_warehouse: bool,
+        operation: LiveOperation,
     ) -> Result<Self, SnowflakeError> {
         #[cfg(test)]
         if let Some(conn) = test_support::scripted_conn(profile, overrides) {
@@ -3942,14 +3980,20 @@ impl LiveConn {
             ));
         }
         let prefix = crate::profile_env_prefix(profile);
+        let executes_statement = matches!(operation, LiveOperation::Execute);
+        let retrieves_results = !matches!(operation, LiveOperation::CancelHandle);
 
         let account = env_value(&name(&prefix, "ACCOUNT"));
         let user = env_value(&name(&prefix, "USER"));
         let auth_lane = env_value(&name(&prefix, "AUTH")).map(|value| value.to_ascii_lowercase());
-        let warehouse = overrides
-            .warehouse
-            .clone()
-            .or_else(|| env_value(&name(&prefix, "WAREHOUSE")));
+        let warehouse = if executes_statement {
+            overrides
+                .warehouse
+                .clone()
+                .or_else(|| env_value(&name(&prefix, "WAREHOUSE")))
+        } else {
+            None
+        };
 
         let mut missing = Vec::new();
         if account.is_none() {
@@ -3961,7 +4005,7 @@ impl LiveConn {
         if auth_lane.is_none() {
             missing.push(name(&prefix, "AUTH"));
         }
-        if require_warehouse && warehouse.is_none() {
+        if executes_statement && warehouse.is_none() {
             missing.push(name(&prefix, "WAREHOUSE"));
         }
 
@@ -4009,24 +4053,47 @@ impl LiveConn {
                 TlsRootPolicy::ExplicitPemBundle(PathBuf::from(path))
             });
         let auth_profile = build_auth_profile(&prefix, &lane)?;
-        let statement_timeout_seconds = resolve_statement_timeout(
-            overrides.statement_timeout,
-            env_value(&name(&prefix, "STATEMENT_TIMEOUT_SECONDS")).as_deref(),
-        );
+        let statement_timeout_seconds = if executes_statement {
+            resolve_statement_timeout(
+                overrides.statement_timeout,
+                env_value(&name(&prefix, "STATEMENT_TIMEOUT_SECONDS")).as_deref(),
+            )
+        } else {
+            crate::query_options::DEFAULT_STATEMENT_TIMEOUT_SECONDS
+        };
+        let result_byte_cap = match operation {
+            LiveOperation::Execute | LiveOperation::QueryHandle => {
+                crate::query_options::result_byte_cap(profile, false)?
+            }
+            LiveOperation::ExportHandle { result_byte_cap } => result_byte_cap,
+            LiveOperation::CancelHandle => {
+                franken_snowflake_core::guardrails::DEFAULT_MAX_RESULT_BYTES
+            }
+        };
 
         Ok(Self {
             profile: profile.to_owned(),
             account,
             user: user.unwrap_or_default(),
             warehouse: warehouse.unwrap_or_default(),
-            database: overrides
-                .database
-                .clone()
-                .or_else(|| env_value(&name(&prefix, "DATABASE"))),
-            schema: overrides
-                .schema
-                .clone()
-                .or_else(|| env_value(&name(&prefix, "SCHEMA"))),
+            database: if executes_statement {
+                overrides
+                    .database
+                    .clone()
+                    .or_else(|| env_value(&name(&prefix, "DATABASE")))
+            } else {
+                None
+            },
+            schema: if executes_statement {
+                overrides
+                    .schema
+                    .clone()
+                    .or_else(|| env_value(&name(&prefix, "SCHEMA")))
+            } else {
+                None
+            },
+            // Role remains part of the configured authority fingerprint for
+            // observation receipts; it is never sent as a new session setting.
             role: overrides
                 .role
                 .clone()
@@ -4035,17 +4102,37 @@ impl LiveConn {
             endpoint,
             tls_roots,
             auth_profile,
-            max_polls: env_u32(&name(&prefix, "MAX_POLLS")).unwrap_or(DEFAULT_MAX_POLLS),
-            result_byte_cap: crate::query_options::result_byte_cap(profile, false)?,
-            partition_concurrency: env_u32(&name(&prefix, "PARTITION_CONCURRENCY"))
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(DEFAULT_PARTITION_CONCURRENCY)
-                .clamp(1, MAX_PARTITION_CONCURRENCY),
-            query_tag_policy: query_tag_policy(env_value(&name(&prefix, "QUERY_TAG")).as_deref())?,
+            max_polls: if retrieves_results {
+                env_u32(&name(&prefix, "MAX_POLLS")).unwrap_or(DEFAULT_MAX_POLLS)
+            } else {
+                DEFAULT_MAX_POLLS
+            },
+            result_byte_cap,
+            partition_concurrency: if retrieves_results {
+                env_u32(&name(&prefix, "PARTITION_CONCURRENCY"))
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(DEFAULT_PARTITION_CONCURRENCY)
+                    .clamp(1, MAX_PARTITION_CONCURRENCY)
+            } else {
+                DEFAULT_PARTITION_CONCURRENCY
+            },
+            query_tag_policy: if executes_statement {
+                query_tag_policy(env_value(&name(&prefix, "QUERY_TAG")).as_deref())?
+            } else {
+                QueryTagPolicy::Off
+            },
             query_tag: None,
             progress: false,
-            max_microcredits: env_microcredits(&name(&prefix, "MAX_CREDITS"))?,
-            microcredits_per_hour: env_microcredits(&name(&prefix, "WAREHOUSE_CREDITS_PER_HOUR"))?,
+            max_microcredits: if executes_statement {
+                env_microcredits(&name(&prefix, "MAX_CREDITS"))?
+            } else {
+                None
+            },
+            microcredits_per_hour: if executes_statement {
+                env_microcredits(&name(&prefix, "WAREHOUSE_CREDITS_PER_HOUR"))?
+            } else {
+                None
+            },
             cost_quota: std::cell::OnceCell::new(),
             #[cfg(test)]
             script: None,

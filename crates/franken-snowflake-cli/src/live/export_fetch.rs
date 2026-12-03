@@ -113,7 +113,7 @@ pub(crate) fn export_fetch_outcome(
             Ok(target) => target,
             Err(message) => return fail(&usage(&format!("export fetch refused: {message}"))),
         };
-    let conn = match LiveConn::resolve_for_handle(&profile) {
+    let conn = match LiveConn::resolve_for_export_handle(&profile, result_byte_cap) {
         Ok(conn) => conn.with_progress(spec.progress),
         Err(error) => return fail(&error),
     };
