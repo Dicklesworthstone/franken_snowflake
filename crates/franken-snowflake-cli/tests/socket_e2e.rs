@@ -1783,6 +1783,8 @@ fn failed_cancel_recovery_records_unknown_acceptance_and_the_original_request_id
             "sock",
             "--sql",
             "select system$wait(600)",
+            "--query-tag",
+            "unconfirmed-request-correlation",
             "--json",
         ];
         let child = h
@@ -1816,6 +1818,9 @@ fn failed_cancel_recovery_records_unknown_acceptance_and_the_original_request_id
         let submits: Vec<&Seen> = seen.iter().filter(|request| request.is_submit()).collect();
         assert!(submits.len() >= 2, "recovery was attempted: {seen:?}");
         let request_id = submits[0].query("requestId").expect("original request ID");
+        assert!(submits.iter().all(|request| {
+            request.body_json()["parameters"]["QUERY_TAG"] == "unconfirmed-request-correlation"
+        }));
         assert!(
             submits
                 .iter()
@@ -1855,6 +1860,12 @@ fn failed_cancel_recovery_records_unknown_acceptance_and_the_original_request_id
             .expect("terminal receipt");
         let shown = h.run(server.port, &["receipt", "show", receipt_hash, "--json"]);
         let receipt = &shown.envelope["data"]["receipt"];
+        assert_eq!(
+            receipt["session"]["query_tag"],
+            "unconfirmed-request-correlation",
+            "retain the actual submitted tag for query-history reconciliation: {}",
+            shown.context()
+        );
         assert_eq!(
             receipt["sql_api_request_id"],
             request_id,

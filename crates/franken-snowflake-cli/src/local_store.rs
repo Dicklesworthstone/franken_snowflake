@@ -679,8 +679,10 @@ fn record_execution_with_origin(
         "normalized_sql_hash": normalized_sql_hash,
         "identity_basis": if passive {
             "existing_statement.v1"
-        } else if request_identity.is_some() {
+        } else if request_identity.is_some() && sql_api_request_id.is_some() {
             "submitted_request.v1"
+        } else if request_identity.is_some() {
+            "prepared_request.v1"
         } else {
             "unsubmitted_preview.v1"
         },
