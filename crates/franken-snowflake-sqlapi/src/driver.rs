@@ -443,33 +443,79 @@ pub trait RowSink: Send {
 /// Deliver validated rows, decoding only when a raw-only sink declines its
 /// fast path for this particular window. Legacy sinks keep their existing
 /// decoded buffers and the optional raw callback without any contract change.
+#[allow(clippy::too_many_arguments)]
 fn deliver_rows(
+    cx: &Cx,
+    observation_bounds: &mut Option<ExecutionBounds>,
     sink: &mut dyn RowSink,
     result_set: &ResultSet,
     raw_partitions: Vec<Vec<u8>>,
     mut rows: Vec<Vec<Option<String>>>,
     row_count: usize,
     raw_row_buffers: bool,
-) -> Result<(), SnowflakeError> {
-    if !raw_partitions.is_empty()
-        && let Some(delivered) = sink.accept_raw_partitions(result_set, &raw_partitions, row_count)
-    {
-        return delivered;
+) -> SnowflakeOutcome<()> {
+    if let Some(reason) = delivery_interruption(cx, observation_bounds) {
+        return SnowflakeOutcome::cancelled(reason);
     }
-    if raw_row_buffers && rows.is_empty() && row_count > 0 {
-        for partition in &raw_partitions {
-            let mut decoded = crate::lifecycle::parse_partition_rows(partition)
-                .map_err(|error| error.into_snowflake_error())?;
-            rows.append(&mut decoded);
+    let raw_result = if raw_partitions.is_empty() {
+        None
+    } else {
+        sink.accept_raw_partitions(result_set, &raw_partitions, row_count)
+    };
+    let delivered = match raw_result {
+        Some(delivered) => delivered,
+        None => {
+            // A raw callback may cancel even when it declines the fast path.
+            // Do not follow that callback with decoded delivery or allocation.
+            if let Some(reason) = delivery_interruption(cx, observation_bounds) {
+                return SnowflakeOutcome::cancelled(reason);
+            }
+            if raw_row_buffers && rows.is_empty() && row_count > 0 {
+                for partition in &raw_partitions {
+                    let mut decoded = match crate::lifecycle::parse_partition_rows(partition) {
+                        Ok(rows) => rows,
+                        Err(error) => return SnowflakeOutcome::err(error.into_snowflake_error()),
+                    };
+                    rows.append(&mut decoded);
+                }
+                if rows.len() != row_count {
+                    return SnowflakeOutcome::err(SnowflakeError::new(
+                        SnowflakeErrorCode::Internal,
+                        "raw streaming fallback did not retain every validated row",
+                    ));
+                }
+            }
+            if let Some(reason) = delivery_interruption(cx, observation_bounds) {
+                return SnowflakeOutcome::cancelled(reason);
+            }
+            sink.accept(result_set, rows)
         }
-        if rows.len() != row_count {
-            return Err(SnowflakeError::new(
-                SnowflakeErrorCode::Internal,
-                "raw streaming fallback did not retain every validated row",
-            ));
-        }
+    };
+    if let Some(reason) = delivery_interruption(cx, observation_bounds) {
+        return SnowflakeOutcome::cancelled(reason);
     }
-    sink.accept(result_set, rows)
+    match delivered {
+        Ok(()) => SnowflakeOutcome::ok(()),
+        Err(error) => SnowflakeOutcome::err(error),
+    }
+}
+
+/// Observers and sinks are synchronous extension points, but they can still
+/// cancel the caller or spend its remaining time. Check both sides of those
+/// callbacks before delivering more rows, fetching another window, or returning
+/// success. A completed execution no longer accrues its execution/credit bound;
+/// a passive observation retains its whole-operation bound through delivery.
+fn delivery_interruption(
+    cx: &Cx,
+    observation_bounds: &mut Option<ExecutionBounds>,
+) -> Option<CancelReason> {
+    if cx.checkpoint().is_err() {
+        Some(local_cancel_reason(cx))
+    } else {
+        observation_bounds
+            .as_mut()
+            .and_then(ExecutionBounds::passed)
+    }
 }
 
 /// What happened during a statement run, for progress reporting
@@ -2250,8 +2296,8 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 // cancellation. Execution has ended server-side, so no remote
                 // cancel is needed, but its rows must not escape as success or
                 // reach a streaming sink after the caller has given up.
-                if cx.checkpoint().is_err() {
-                    return SnowflakeOutcome::cancelled(local_cancel_reason(cx));
+                if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                    return SnowflakeOutcome::cancelled(reason);
                 }
                 notify(
                     &mut observer,
@@ -2260,21 +2306,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         partitions: completed.fetched_partitions,
                     },
                 );
+                if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                    return SnowflakeOutcome::cancelled(reason);
+                }
                 // The statement is finished server-side: a sink error needs no
                 // remote cancel.
                 if let Some(sink) = sink.as_mut() {
                     let raw_partitions = std::mem::take(&mut completed.raw_partitions);
                     let rows = std::mem::take(&mut completed.rows);
-                    if let Err(error) = deliver_rows(
+                    return deliver_rows(
+                        cx,
+                        &mut observation_bounds,
                         &mut **sink,
                         &completed.result_set,
                         raw_partitions,
                         rows,
                         machine.buffered_row_count(),
                         raw_row_buffers,
-                    ) {
-                        return SnowflakeOutcome::err(error);
-                    }
+                    )
+                    .map(|()| completed);
                 }
                 return SnowflakeOutcome::ok(completed);
             }
@@ -2442,6 +2492,27 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     return cancel_locally(cx, client, &auth, &handle, local_cancel_reason(cx))
                         .await;
                 }
+                // A capped result shares the final delivery boundary with a
+                // fully downloaded one. Do not drain the same window through
+                // the intermediate sink path and a second completion callback.
+                if let Some(cap) = poll_plan.row_cap
+                    && machine.rows_assembled() >= cap
+                {
+                    progress = match machine.complete_early() {
+                        Ok(done) => Progress::Complete(done),
+                        Err(error) => {
+                            return abandon_with_error(
+                                cx,
+                                client,
+                                &auth,
+                                &handle,
+                                error.into_snowflake_error(),
+                            )
+                            .await;
+                        }
+                    };
+                    continue;
+                }
                 // Streaming: hand over what is assembled (the inline rows, then
                 // the previous window) before fetching more.
                 if let Some(sink) = sink.as_mut() {
@@ -2451,7 +2522,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     if row_count > 0
                         && let Some(result_set) = machine.result_set()
                     {
-                        if let Err(error) = deliver_rows(
+                        match deliver_rows(
+                            cx,
+                            &mut observation_bounds,
                             &mut **sink,
                             result_set,
                             raw_partitions,
@@ -2459,56 +2532,29 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             row_count,
                             raw_row_buffers,
                         ) {
-                            return abandon_with_error(cx, client, &auth, &handle, error).await;
+                            SnowflakeOutcome::Ok(()) => {}
+                            SnowflakeOutcome::Err(error) => {
+                                return abandon_with_error(cx, client, &auth, &handle, error).await;
+                            }
+                            SnowflakeOutcome::Cancelled(reason) => {
+                                return cancel_locally(cx, client, &auth, &handle, reason).await;
+                            }
+                            SnowflakeOutcome::Panicked(payload) => {
+                                return abandon_with_outcome(
+                                    cx,
+                                    client,
+                                    &auth,
+                                    &handle,
+                                    SnowflakeOutcome::panicked(payload),
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
                 let (next, total) = machine
                     .assembling_window()
                     .unwrap_or((partition, partition.saturating_add(1)));
-                // Row-cap early stop: the caller already has enough rows, so do
-                // not download the remaining partitions.
-                if let Some(cap) = poll_plan.row_cap
-                    && machine.rows_assembled() >= cap
-                {
-                    return match machine.complete_early() {
-                        Ok(mut done) => {
-                            guard.finish();
-                            notify(
-                                &mut observer,
-                                DriverEvent::Completed {
-                                    rows: done.result_set.total_rows(),
-                                    partitions: done.fetched_partitions,
-                                },
-                            );
-                            if let Some(sink) = sink.as_mut() {
-                                let raw_partitions = std::mem::take(&mut done.raw_partitions);
-                                let rows = std::mem::take(&mut done.rows);
-                                if let Err(error) = deliver_rows(
-                                    &mut **sink,
-                                    &done.result_set,
-                                    raw_partitions,
-                                    rows,
-                                    machine.buffered_row_count(),
-                                    raw_row_buffers,
-                                ) {
-                                    return SnowflakeOutcome::err(error);
-                                }
-                            }
-                            SnowflakeOutcome::ok(done)
-                        }
-                        Err(error) => {
-                            abandon_with_error(
-                                cx,
-                                client,
-                                &auth,
-                                &handle,
-                                error.into_snowflake_error(),
-                            )
-                            .await
-                        }
-                    };
-                }
                 if let Err(error) = machine.require_result_capacity() {
                     return abandon_with_error(
                         cx,
@@ -2563,6 +2609,12 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         }
                     };
                     if response.status == StatusClass::Unauthorized {
+                        // A prior partition's progress callback may have
+                        // cancelled this window. Do not refresh credentials or
+                        // issue a replacement GET after that cancellation.
+                        if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                            return cancel_locally(cx, client, &auth, &handle, reason).await;
+                        }
                         // A window shares one bearer: re-sign once for the first
                         // rejection, then refetch later rejections from the same
                         // window with the already-refreshed credential.
@@ -2579,6 +2631,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                                 }
                             };
                             guard.track(&auth);
+                        }
+                        if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                            return cancel_locally(cx, client, &auth, &handle, reason).await;
                         }
                         stats.partitions_fetched = stats.partitions_fetched.saturating_add(1);
                         let refetch = client
@@ -10042,6 +10097,268 @@ mod tests {
                     observer.0.as_slice(),
                     [DriverEvent::Submitted { running: false, .. }]
                 ));
+            });
+        }
+    }
+
+    #[test]
+    fn completion_callbacks_cannot_publish_cancelled_rows_or_success() {
+        struct CompletionObserver {
+            cx: Cx,
+            cancel: bool,
+            completed: usize,
+        }
+        impl DriverObserver for CompletionObserver {
+            fn event(&mut self, event: DriverEvent) {
+                if matches!(event, DriverEvent::Completed { .. }) {
+                    self.completed += 1;
+                    if self.cancel {
+                        self.cx
+                            .cancel_with(CancelKind::User, Some("stop before delivery"));
+                    }
+                }
+            }
+        }
+
+        for mode in [0, 1, 2] {
+            for cap in [None, Some(1)] {
+                for cancel in [false, true] {
+                    asupersync::test_utils::run_test(move || async move {
+                        let transport = windowed_transport(1, &[1, 1]);
+                        let cx = Cx::for_testing();
+                        let mut observer = CompletionObserver {
+                            cx: cx.clone(),
+                            cancel,
+                            completed: 0,
+                        };
+                        let mut sink = IntegritySink {
+                            batches: Vec::new(),
+                            raw: mode == 2,
+                        };
+                        let (outcome, stats) = run_statement_hooked(
+                            &cx,
+                            &transport,
+                            &mut fake_auth(),
+                            SubmitStatementRequest::new("select p from events"),
+                            SubmitQueryParams::default(),
+                            fast_poll_plan(5)
+                                .with_partition_concurrency(1)
+                                .with_row_cap(cap),
+                            StatementHooks {
+                                sink: (mode != 0).then_some(&mut sink as &mut dyn RowSink),
+                                observer: Some(&mut observer),
+                            },
+                        )
+                        .await;
+                        assert_eq!(observer.completed, 1);
+                        assert_eq!(stats.partitions_fetched, if cap.is_some() { 0 } else { 2 });
+                        if cancel {
+                            assert!(
+                                matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                                if reason.kind == CancelKind::User),
+                                "{outcome:?}"
+                            );
+                        } else {
+                            assert!(matches!(outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                        }
+                        if mode != 0 {
+                            let expected = if cap.is_some() { 1 } else { 3 };
+                            assert_eq!(
+                                sink.batches.iter().sum::<usize>(),
+                                expected - usize::from(cancel)
+                            );
+                        } else {
+                            assert!(sink.batches.is_empty());
+                        }
+                        assert!(transport.cancels_after_local.borrow().is_empty());
+                        assert!(transport.orphan_cancels.borrow().is_empty());
+                        assert!(transport.dropped_cancels.borrow().is_empty());
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sink_callbacks_stop_before_another_fetch_or_success() {
+        struct CancellingSink {
+            cx: Cx,
+            mode: u8,
+            cancel: bool,
+            raw_calls: usize,
+            rows: usize,
+        }
+        impl RowSink for CancellingSink {
+            fn prefers_raw_partitions(&self) -> bool {
+                self.mode != 0
+            }
+
+            fn accept(
+                &mut self,
+                _result_set: &ResultSet,
+                rows: Vec<Vec<Option<String>>>,
+            ) -> Result<(), SnowflakeError> {
+                self.rows += rows.len();
+                if self.cancel {
+                    self.cx.cancel_with(CancelKind::User, Some("sink stopped"));
+                }
+                Ok(())
+            }
+
+            fn accept_raw_partitions(
+                &mut self,
+                _result_set: &ResultSet,
+                _partitions: &[Vec<u8>],
+                row_count: usize,
+            ) -> Option<Result<(), SnowflakeError>> {
+                if self.mode == 0 {
+                    return None;
+                }
+                self.raw_calls += 1;
+                if self.cancel {
+                    self.cx
+                        .cancel_with(CancelKind::User, Some("raw sink stopped"));
+                }
+                if self.mode == 2 {
+                    // Declining the raw fast path must not permit decoded
+                    // delivery after this callback cancelled the operation.
+                    return None;
+                }
+                self.rows += row_count;
+                Some(Ok(()))
+            }
+        }
+
+        for mode in [0, 1, 2] {
+            for partitions in [0, 2] {
+                for cap in [None, Some(1)] {
+                    for cancel in [false, true] {
+                        asupersync::test_utils::run_test(move || async move {
+                            let transport = windowed_transport(1, &vec![1; partitions]);
+                            let cx = Cx::for_testing();
+                            let mut sink = CancellingSink {
+                                cx: cx.clone(),
+                                mode,
+                                cancel,
+                                raw_calls: 0,
+                                rows: 0,
+                            };
+                            let (outcome, stats) = run_statement_streaming(
+                                &cx,
+                                &transport,
+                                &mut fake_auth(),
+                                SubmitStatementRequest::new("select p from events"),
+                                SubmitQueryParams::default(),
+                                fast_poll_plan(5)
+                                    .with_partition_concurrency(1)
+                                    .with_row_cap(cap),
+                                &mut sink,
+                            )
+                            .await;
+                            if cancel {
+                                assert!(
+                                    matches!(&outcome, SnowflakeOutcome::Cancelled(reason)
+                                    if reason.kind == CancelKind::User),
+                                    "{outcome:?}"
+                                );
+                                assert_eq!(stats.partitions_fetched, 0);
+                                assert!(transport.partition_events.borrow().is_empty());
+                                assert_eq!(sink.rows, usize::from(mode != 2));
+                                assert_eq!(sink.raw_calls, usize::from(mode != 0));
+                                assert_eq!(
+                                    transport.cancels_after_local.borrow().len(),
+                                    usize::from(partitions > 0 && cap.is_none())
+                                );
+                            } else {
+                                assert!(matches!(outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                                let fetched = if cap.is_some() { 0 } else { partitions };
+                                assert_eq!(stats.partitions_fetched as usize, fetched);
+                                assert_eq!(sink.rows, 1 + fetched);
+                                assert!(transport.cancels_after_local.borrow().is_empty());
+                            }
+                            assert!(transport.orphan_cancels.borrow().is_empty());
+                            assert!(transport.dropped_cancels.borrow().is_empty());
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_observer_cancellation_blocks_authentication_refetch() {
+        struct CancelOnPartition(Cx);
+        impl DriverObserver for CancelOnPartition {
+            fn event(&mut self, event: DriverEvent) {
+                if matches!(event, DriverEvent::PartitionFetched { index: 1, .. }) {
+                    self.0
+                        .cancel_with(CancelKind::User, Some("stop the window"));
+                }
+            }
+        }
+
+        for passive in [false, true] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport = windowed_transport(1, &[1, 1]);
+                transport
+                    .partitions
+                    .borrow_mut()
+                    .insert(2, VecDeque::from([unauthorized(), partition_body(2, 1)]));
+                if passive {
+                    transport.polls.borrow_mut().push(Scripted::Ok(
+                        StatusClass::Completed,
+                        multi_partition_body(1, &[1, 1]),
+                    ));
+                }
+                let cx = Cx::for_testing();
+                let mut auth = FakeAuth::resigning();
+                let mut observer = CancelOnPartition(cx.clone());
+                let hooks = StatementHooks {
+                    sink: None,
+                    observer: Some(&mut observer),
+                };
+                let plan = fast_poll_plan(5).with_partition_concurrency(2);
+                let (outcome, stats) = if passive {
+                    fetch_statement_hooked(
+                        &cx,
+                        &transport,
+                        &mut auth,
+                        fixture_handle(),
+                        plan,
+                        hooks,
+                    )
+                    .await
+                } else {
+                    run_statement_hooked(
+                        &cx,
+                        &transport,
+                        &mut auth,
+                        SubmitStatementRequest::new("select p from events"),
+                        SubmitQueryParams::default(),
+                        plan,
+                        hooks,
+                    )
+                    .await
+                };
+                assert!(matches!(outcome, SnowflakeOutcome::Cancelled(reason)
+                    if reason.kind == CancelKind::User));
+                assert_eq!(auth.resigns, 0);
+                assert_eq!(stats.partitions_fetched, 2);
+                assert_eq!(
+                    transport
+                        .partition_events
+                        .borrow()
+                        .iter()
+                        .filter(|(event, index)| *event == "start" && *index == 2)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    transport.cancels_after_local.borrow().len(),
+                    usize::from(!passive)
+                );
+                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
             });
         }
     }
