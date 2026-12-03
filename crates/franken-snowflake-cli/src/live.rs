@@ -44,7 +44,9 @@ use franken_snowflake_catalog::discovery::{
     CatalogDiscoveryInput, CatalogDiscoveryTables, DiscoveryStatementKind,
     build_information_schema_requests, build_snapshot_from_information_schema, persist_snapshot,
 };
-use franken_snowflake_catalog::model::{CatalogSnapshot, DataSourceClass, DiscoveryGapKind};
+use franken_snowflake_catalog::model::{
+    CatalogSnapshot, DataSourceClass, DatasetKind, DiscoveryGap, DiscoveryGapKind,
+};
 use franken_snowflake_catalog::relations::{
     RelationOptions, RelationOutcome, RelationSource, apply_relation_results,
     plan_relation_discovery,
@@ -1353,6 +1355,7 @@ fn scan_catalog(
         stage_results.push((statement, outcome));
     }
     apply_stage_format_results(&mut snapshot, stage_plan.gaps, stage_results);
+    append_base_catalog_gaps(&mut snapshot, &discovery_tables);
     let canonical = serde_json::to_string(&snapshot).map_err(|error| {
         SnowflakeError::new(
             SnowflakeErrorCode::Internal,
@@ -1421,10 +1424,100 @@ fn scan_catalog(
     })
 }
 
+/// Keep the base scan's coverage refusals alongside relation gaps before the
+/// snapshot is persisted. The relation pass replaces its own gap collection,
+/// so annotate base coverage only after that pass has finished.
+fn append_base_catalog_gaps(snapshot: &mut CatalogSnapshot, tables: &CatalogDiscoveryTables) {
+    let Some(scope) = &snapshot.discovery_scope else {
+        return;
+    };
+    for (source, complete, statement) in [
+        ("tables", scope.tables_complete, &tables.tables),
+        (
+            "columns",
+            scope.columns_complete == Some(true),
+            &tables.columns,
+        ),
+    ] {
+        if complete {
+            continue;
+        }
+        let truncated = statement.is_partial()
+            || usize::try_from(statement.result_set.total_rows()).ok()
+                != Some(statement.rows.len());
+        let detail = if truncated {
+            "the base Information Schema source did not deliver every reported partition and row"
+        } else {
+            "the base Information Schema source has missing or duplicate required headers, missing identities, or invalid column ordinals"
+        };
+        snapshot.gaps.push(DiscoveryGap {
+            source: source.to_owned(),
+            kind: if truncated {
+                DiscoveryGapKind::Truncated
+            } else {
+                DiscoveryGapKind::Unresolved
+            },
+            detail: format!(
+                "{detail}; rescan before treating absent objects or columns as authoritative"
+            ),
+        });
+    }
+}
+
+/// Preserve the requested scope and optional sources in the recovery command.
+/// When a per-object limit omitted known views or stages, recommend enough
+/// work to cover the observed inventory, still within the public hard bounds.
+fn catalog_rescan_command(
+    profile: &str,
+    database: &str,
+    schema: &str,
+    snapshot: &CatalogSnapshot,
+    options: RelationOptions,
+) -> String {
+    let truncated = |source: &str| {
+        snapshot
+            .gaps
+            .iter()
+            .any(|gap| gap.source == source && gap.kind == DiscoveryGapKind::Truncated)
+    };
+    let view_limit = if truncated(RelationSource::ObjectReferences.as_str()) {
+        options.view_reference_limit.max(
+            snapshot
+                .datasets
+                .iter()
+                .filter(|dataset| matches!(dataset.kind, DatasetKind::View))
+                .count()
+                .min(franken_snowflake_catalog::relations::MAX_VIEW_REFERENCE_LIMIT),
+        )
+    } else {
+        options.view_reference_limit
+    }
+    .min(franken_snowflake_catalog::relations::MAX_VIEW_REFERENCE_LIMIT);
+    let stage_limit = if truncated(STAGE_FORMAT_SOURCE) {
+        options.stage_format_limit.max(
+            snapshot
+                .stages
+                .len()
+                .min(franken_snowflake_catalog::stage_formats::MAX_STAGE_FORMAT_LIMIT),
+        )
+    } else {
+        options.stage_format_limit
+    }
+    .min(franken_snowflake_catalog::stage_formats::MAX_STAGE_FORMAT_LIMIT);
+    format!(
+        "franken-snowflake catalog scan {} --database {} --schema {} --max-view-refs {view_limit} --max-stage-refs {stage_limit}{} --json",
+        crate::shell_argument(profile),
+        crate::shell_argument(database),
+        crate::shell_argument(schema),
+        if options.tags { " --tags" } else { "" },
+    )
+}
+
 /// `catalog scan <profile> --database <db> --schema <schema>`: live discovery
 /// through the catalog crate, persisted locally, summarized in the envelope.
-/// A relation source Snowflake refused makes the scan `partial_success`
-/// (exit 1) with a warning naming the source; the snapshot is still kept.
+/// A failed, truncated or unresolved metadata source makes the scan
+/// `partial_success` (exit 1) with its typed gap and a recovery command; the
+/// snapshot is still kept. Intentionally skipped optional sources do not.
 pub fn run_catalog_scan_outcome(
     format: OutputFormat,
     request_id: String,
@@ -1473,7 +1566,19 @@ pub fn run_catalog_scan_outcome(
     if let Err(error) = enforce_require_live(require_live, DataSource::Live) {
         return fail(&error);
     }
-    let (receipt_hash, mut warnings) = record_receipt(
+    let incomplete = scan
+        .snapshot
+        .gaps
+        .iter()
+        .any(|gap| gap.kind != DiscoveryGapKind::Skipped);
+    let catalog_outcome_kind = if incomplete {
+        "partial_success"
+    } else {
+        "success"
+    };
+    let rescan_command =
+        catalog_rescan_command(&profile, &database, &schema, &scan.snapshot, relations);
+    let (receipt_hash, mut warnings) = record_receipt_with_catalog_coverage(
         "catalog.scan",
         &conn,
         &request_id,
@@ -1488,23 +1593,24 @@ pub fn run_catalog_scan_outcome(
             "columns_statement_handle": scan.columns.statement_handle,
             "dataset_count": scan.snapshot.datasets.len(),
             "column_count": scan.snapshot.columns.len(),
+            "catalog_outcome_kind": catalog_outcome_kind,
+            "catalog_discovery_scope": scan.snapshot.discovery_scope,
+            "catalog_gaps": scan.snapshot.gaps,
         }),
+        None,
+        Some(incomplete),
     );
     warnings.extend(scan.warnings.iter().cloned());
-    let mut relation_failed = false;
     for gap in &scan.snapshot.gaps {
         let what = match gap.kind {
             DiscoveryGapKind::Skipped => continue,
-            DiscoveryGapKind::Failed => {
-                relation_failed = true;
-                "was refused"
-            }
+            DiscoveryGapKind::Failed => "was refused",
             DiscoveryGapKind::Truncated => "was truncated",
             DiscoveryGapKind::Unresolved => "left rows unresolved",
         };
         let documentation = relation_source_documentation(&gap.source);
         warnings.push(json_string(format!(
-            "catalog relation source `{}` {what}: {}{}",
+            "catalog metadata source `{}` {what}: {}{}",
             gap.source,
             gap.detail,
             documentation
@@ -1517,6 +1623,10 @@ pub fn run_catalog_scan_outcome(
         ("profile_id", json_string(profile.clone())),
         ("database", json_string(database.clone())),
         ("schema", json_string(schema)),
+        (
+            "discovery_scope",
+            Json::from_value(&scan.snapshot.discovery_scope),
+        ),
     ];
     data.extend(catalog_surface::snapshot_summary_json(&scan.snapshot));
     if let Some(drift) = &scan.drift {
@@ -1570,11 +1680,7 @@ pub fn run_catalog_scan_outcome(
     ));
     let mut envelope = base_envelope(
         true,
-        if relation_failed {
-            "partial_success"
-        } else {
-            "success"
-        },
+        catalog_outcome_kind,
         "catalog.scan",
         "fsnow.catalog.scan.v1",
         request_id,
@@ -1605,8 +1711,14 @@ pub fn run_catalog_scan_outcome(
         format!("franken-snowflake catalog lineage {profile} <DB.SCHEMA.OBJECT> --down --json"),
         format!("franken-snowflake dataset profile {example_dataset} --json"),
     ];
+    if incomplete {
+        envelope
+            .safe_next_commands
+            .insert(0, rescan_command.clone());
+        envelope.repair_commands = vec![rescan_command];
+    }
     crate::Outcome {
-        status: if relation_failed {
+        status: if incomplete {
             CoreExitCode::Findings
         } else {
             CoreExitCode::Success
@@ -1617,6 +1729,13 @@ pub fn run_catalog_scan_outcome(
 
 /// The documentation URL of a relation source named in a gap.
 fn relation_source_documentation(source: &str) -> Option<&'static str> {
+    match source {
+        "tables" => return Some("https://docs.snowflake.com/en/sql-reference/info-schema/tables"),
+        "columns" => {
+            return Some("https://docs.snowflake.com/en/sql-reference/info-schema/columns");
+        }
+        _ => {}
+    }
     if source == STAGE_FORMAT_SOURCE {
         return Some(STAGE_FORMAT_DOCUMENTATION);
     }
@@ -4635,6 +4754,31 @@ fn record_receipt_with_result(
     extra: serde_json::Value,
     result_completeness: Option<ResultCompleteness>,
 ) -> (Option<String>, Vec<Json>) {
+    record_receipt_with_catalog_coverage(
+        command_id,
+        conn,
+        trace_id,
+        sql,
+        rows,
+        event_kind,
+        extra,
+        result_completeness,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_receipt_with_catalog_coverage(
+    command_id: &str,
+    conn: &LiveConn,
+    trace_id: &str,
+    sql: &str,
+    rows: &LiveRows,
+    event_kind: &str,
+    extra: serde_json::Value,
+    result_completeness: Option<ResultCompleteness>,
+    catalog_incomplete: Option<bool>,
+) -> (Option<String>, Vec<Json>) {
     let store: Store = match local_store::open_store() {
         Ok(store) => store,
         Err(error) => {
@@ -4683,7 +4827,11 @@ fn record_receipt_with_result(
         result_completeness,
         terminal_failure: None,
     };
-    match local_store::record_execution(&store, &facts) {
+    let recorded = match catalog_incomplete {
+        Some(incomplete) => local_store::record_catalog_scan(&store, &facts, incomplete),
+        None => local_store::record_execution(&store, &facts),
+    };
+    match recorded {
         Ok(hash) => (Some(hash), Vec::new()),
         Err(error) => (
             None,
@@ -7019,6 +7167,253 @@ mod tests {
         );
     }
 
+    fn assert_catalog_receipt_outcome(
+        env: &serde_json::Value,
+        expected_outcome: &str,
+        tables_rows: u64,
+    ) {
+        let hash = env["receipt_hash"].as_str().expect("catalog receipt hash");
+        let store = local_store::open_store().expect("reopen catalog store");
+        let record = store
+            .cache
+            .query_receipt(hash)
+            .unwrap()
+            .expect("stored receipt");
+        assert_eq!(record.receipt_state, "completed");
+        assert_eq!(
+            record.outcome_kind,
+            if expected_outcome == "success" {
+                "ok"
+            } else {
+                expected_outcome
+            }
+        );
+        let receipt: serde_json::Value = serde_json::from_str(&record.receipt.canonical).unwrap();
+        assert_eq!(receipt["outcome_kind"], expected_outcome, "{receipt}");
+        assert_eq!(receipt["row_count"], tables_rows, "{receipt}");
+        assert_eq!(
+            receipt["extra"]["catalog_outcome_kind"], expected_outcome,
+            "{receipt}"
+        );
+        assert!(
+            receipt.get("result_completeness").is_none(),
+            "catalog gaps must not pretend to truncate statement rows: {receipt}"
+        );
+        let events = store.cache.audit_events().unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.receipt_id.as_deref() == Some(hash))
+            .expect("catalog audit event");
+        let audit: serde_json::Value = serde_json::from_str(&event.event_json).unwrap();
+        assert_eq!(audit["outcome_kind"], expected_outcome, "{audit}");
+    }
+
+    #[test]
+    fn empty_catalog_scan_is_success_with_complete_base_coverage() {
+        let responses = information_schema_script()
+            .into_iter()
+            .map(|response| {
+                response.map(|mut statement| {
+                    statement.rows.clear();
+                    statement.raw_partitions.clear();
+                    statement.result_set.data.clear();
+                    statement.result_set.result_set_meta_data.num_rows = 0;
+                    for partition in &mut statement.result_set.result_set_meta_data.partition_info {
+                        partition.row_count = 0;
+                    }
+                    statement
+                })
+            })
+            .collect();
+        let script = install("empty_catalog", None, None, responses);
+        let outcome = run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "empty-catalog-scan".to_owned(),
+            "empty_catalog".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        );
+        assert_eq!(outcome.status, CoreExitCode::Success);
+        let env = envelope(outcome);
+        assert_eq!(env["ok"], true, "{env}");
+        assert_eq!(env["outcome_kind"], "success", "{env}");
+        assert_eq!(env["data"]["dataset_count"], 0, "{env}");
+        assert_eq!(env["data"]["column_count"], 0, "{env}");
+        assert_eq!(env["data"]["datasets"], serde_json::json!([]), "{env}");
+        assert_eq!(env["data"]["discovery_scope"]["tables_complete"], true);
+        assert_eq!(env["data"]["discovery_scope"]["columns_complete"], true);
+        assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
+        assert_catalog_receipt_outcome(&env, "success", 0);
+        let (snapshot, _) = stored_stage_scan("empty_catalog");
+        assert!(
+            snapshot
+                .gaps
+                .iter()
+                .all(|gap| gap.kind == DiscoveryGapKind::Skipped)
+        );
+        assert_eq!(script.submitted().len(), 7);
+        assert_eq!(script.remaining(), 0);
+    }
+
+    #[test]
+    fn incomplete_base_catalog_scans_report_and_persist_typed_findings() {
+        for (profile, index, source, incomplete_header) in [
+            ("tables_malformed", 0, "tables", true),
+            ("columns_malformed", 1, "columns", true),
+            ("tables_truncated", 0, "tables", false),
+            ("columns_truncated", 1, "columns", false),
+        ] {
+            let mut responses = information_schema_script();
+            let statement = responses[index].as_mut().expect("fixture response");
+            let expected_kind = if incomplete_header {
+                statement.result_set.result_set_meta_data.row_type[0].name = "OTHER".to_owned();
+                DiscoveryGapKind::Unresolved
+            } else {
+                statement.total_partitions += 1;
+                DiscoveryGapKind::Truncated
+            };
+            let script = install(profile, None, None, responses);
+            let outcome = run_catalog_scan_outcome(
+                OutputFormat::Json,
+                format!("{profile}-scan"),
+                profile.to_owned(),
+                "ANALYTICS".to_owned(),
+                "PUBLIC".to_owned(),
+                false,
+                RelationOptions::default(),
+            );
+            assert_eq!(outcome.status, CoreExitCode::Findings, "{profile}");
+            let env = envelope(outcome);
+            assert_eq!(env["ok"], true, "{env}");
+            assert_eq!(env["outcome_kind"], "partial_success", "{env}");
+            assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
+            assert_catalog_receipt_outcome(&env, "partial_success", 1);
+            let field = format!("{source}_complete");
+            assert_eq!(env["data"]["discovery_scope"][&field], false, "{env}");
+            let gaps = env["data"]["relations"]["gaps"]
+                .as_array()
+                .expect("typed gaps");
+            assert!(
+                gaps.iter().any(|gap| {
+                    gap["source"] == source
+                        && gap["kind"] == serde_json::to_value(expected_kind).unwrap()
+                }),
+                "{env}"
+            );
+            assert!(
+                env["warnings"].to_string().contains(&format!("`{source}`")),
+                "{env}"
+            );
+            let repair = env["repair_commands"][0].as_str().expect("rescan command");
+            assert!(
+                repair.contains(&format!("catalog scan {profile} ")),
+                "{repair}"
+            );
+            assert!(
+                repair.contains("--database ANALYTICS --schema PUBLIC"),
+                "{repair}"
+            );
+            assert_eq!(env["safe_next_commands"][0], repair, "{env}");
+
+            let (snapshot, _) = stored_stage_scan(profile);
+            assert!(
+                snapshot
+                    .gaps
+                    .iter()
+                    .any(|gap| { gap.source == source && gap.kind == expected_kind })
+            );
+            // Receipt evidence describes the whole scan without changing the
+            // TABLES statement's own row counts or submitted-request identity.
+            let hash = env["receipt_hash"].as_str().expect("scan receipt");
+            let shown = envelope(crate::execute(
+                ["receipt", "show", hash, "--json"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ));
+            let extra = &shown["data"]["receipt"]["extra"];
+            assert_eq!(extra["catalog_outcome_kind"], "partial_success", "{shown}");
+            assert_eq!(extra["catalog_discovery_scope"][&field], false, "{shown}");
+            assert_eq!(
+                extra["catalog_gaps"], env["data"]["relations"]["gaps"],
+                "{shown}"
+            );
+            assert_eq!(script.remaining(), 0);
+
+            if source == "columns" {
+                let dataset_id = env["data"]["datasets"][0]["dataset_id"]
+                    .as_str()
+                    .expect("table remains inspectable");
+                let query_script = install(profile, None, None, Vec::new());
+                let query = envelope(run_dataset_query_outcome(
+                    OutputFormat::Json,
+                    format!("{profile}-query"),
+                    crate::dataset_mode::DatasetQuerySpec {
+                        dataset_id: dataset_id.to_owned(),
+                        ..Default::default()
+                    },
+                    &QueryRunOptions::default(),
+                ));
+                assert_eq!(query["ok"], false, "{query}");
+                assert!(
+                    query["error"]["message"]
+                        .to_string()
+                        .contains("incomplete column listing"),
+                    "{query}"
+                );
+                assert!(query_script.submitted().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_stage_discovery_returns_findings_and_a_bounded_recovery_command() {
+        let script = install(
+            "stage_bounded",
+            None,
+            None,
+            stage_scan_script(
+                &["A", "B"],
+                vec![Ok(stage_description(&[(
+                    "STAGE_FILE_FORMAT",
+                    "TYPE",
+                    "CSV",
+                )]))],
+            ),
+        );
+        let outcome = run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "stage-bounded-scan".to_owned(),
+            "stage_bounded".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions {
+                view_reference_limit: 3,
+                stage_format_limit: 1,
+                ..RelationOptions::default()
+            },
+        );
+        assert_eq!(outcome.status, CoreExitCode::Findings);
+        let env = envelope(outcome);
+        assert_eq!(env["outcome_kind"], "partial_success", "{env}");
+        assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
+        assert_eq!(
+            env["repair_commands"][0],
+            "franken-snowflake catalog scan stage_bounded --database ANALYTICS --schema PUBLIC --max-view-refs 3 --max-stage-refs 2 --json",
+            "{env}"
+        );
+        let (snapshot, _) = stored_stage_scan("stage_bounded");
+        assert_catalog_receipt_outcome(&env, "partial_success", 1);
+        assert_eq!(snapshot.stage_formats_checked.len(), 1);
+        assert!(snapshot.gaps.iter().any(|gap| {
+            gap.source == STAGE_FORMAT_SOURCE && gap.kind == DiscoveryGapKind::Truncated
+        }));
+        assert_eq!(script.submitted().len(), 8);
+        assert_eq!(script.remaining(), 0);
+    }
+
     #[test]
     fn scripted_catalog_scan_persists_a_snapshot_the_offline_surfaces_read_back() {
         let script = install("demo", None, None, information_schema_script());
@@ -7618,7 +8013,7 @@ mod tests {
                 None,
                 stage_scan_script(&["RAW"], vec![Ok(description)]),
             );
-            let env = envelope(run_catalog_scan_outcome(
+            let outcome = run_catalog_scan_outcome(
                 OutputFormat::Json,
                 format!("{profile}-scan"),
                 profile.to_owned(),
@@ -7626,8 +8021,11 @@ mod tests {
                 "PUBLIC".to_owned(),
                 false,
                 RelationOptions::default(),
-            ));
+            );
+            assert_eq!(outcome.status, CoreExitCode::Findings);
+            let env = envelope(outcome);
             assert_eq!(env["ok"], true, "{env}");
+            assert_eq!(env["outcome_kind"], "partial_success", "{env}");
             assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
             let (snapshot, _) = stored_stage_scan(profile);
             assert!(snapshot.stage_formats_checked.is_empty());

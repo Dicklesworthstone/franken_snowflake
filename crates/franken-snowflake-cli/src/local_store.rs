@@ -435,6 +435,24 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
     record_execution_with_origin(store, facts, ReceiptOrigin::Submission)
 }
 
+/// A catalog scan can finish with incomplete metadata even when its individual
+/// SQL statements completed. Preserve that command outcome in the receipt and
+/// audit without labelling the TABLES statement's rows as truncated.
+#[cfg(feature = "live")]
+pub(crate) fn record_catalog_scan(
+    store: &Store,
+    facts: &ExecutionFacts<'_>,
+    incomplete: bool,
+) -> Result<String, CacheError> {
+    if facts.command_id != "catalog.scan" {
+        return Err(CacheError::InvalidRow {
+            field: "command_id",
+            message: "catalog coverage applies only to a catalog scan receipt".to_owned(),
+        });
+    }
+    record_execution_with_origin(store, facts, ReceiptOrigin::CatalogScan { incomplete })
+}
+
 /// Record a passive GET of an existing statement without inventing its original
 /// SQL, request ID, session, or execution time. The supplied handle identifies
 /// the observation target; it is not evidence that this client submitted it.
@@ -474,6 +492,9 @@ pub(crate) fn record_handle_observation(
 #[derive(Clone, Copy)]
 enum ReceiptOrigin<'a> {
     Submission,
+    CatalogScan {
+        incomplete: bool,
+    },
     Observation {
         target_fingerprint: &'a str,
         running: bool,
@@ -491,7 +512,7 @@ fn record_execution_with_origin(
     };
 
     let observation = match origin {
-        ReceiptOrigin::Submission => None,
+        ReceiptOrigin::Submission | ReceiptOrigin::CatalogScan { .. } => None,
         ReceiptOrigin::Observation {
             target_fingerprint,
             running,
@@ -541,11 +562,18 @@ fn record_execution_with_origin(
         }
     };
     let created_at_ms = now_unix_ms();
+    let catalog_incomplete = matches!(origin, ReceiptOrigin::CatalogScan { incomplete: true });
     let outcome_kind = if running {
         "partial_success"
     } else {
         facts.terminal_failure.map_or_else(
-            || result_completeness.map_or("success", ResultCompleteness::outcome_kind),
+            || {
+                if catalog_incomplete {
+                    "partial_success"
+                } else {
+                    result_completeness.map_or("success", ResultCompleteness::outcome_kind)
+                }
+            },
             |failure| failure.outcome_kind,
         )
     };
