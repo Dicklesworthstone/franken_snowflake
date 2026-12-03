@@ -545,11 +545,36 @@ fn raw_query_plan_refuses_invalid_limits_and_keeps_all_read_statement_kinds() {
         "plan",
         "--dataset",
         "not_scanned",
-        "--role",
-        "ANALYST",
+        "--bindings-env",
+        "UNSET_DATASET_BINDINGS",
     ]);
     assert_eq!(dataset.exit, 64, "{}", dataset.stdout);
     assert!(dataset.stderr.contains("require raw --sql mode"));
+}
+
+#[test]
+fn dataset_query_plan_and_run_refuse_raw_only_options_before_catalog_or_credentials() {
+    let h = Harness::new("dataset-raw-only-options");
+    for verb in ["plan", "run"] {
+        for extra in [
+            vec!["--bindings-env", "UNSET_DATASET_BINDINGS"],
+            vec!["--allow-multiple-statements"],
+        ] {
+            let mut args = vec!["query", verb, "--dataset", "never_scanned", "--json"];
+            args.extend(extra);
+            let run = h.run(&args);
+            assert_eq!(run.exit, 64, "{args:?}: {}", run.stdout);
+            let value = run.json();
+            assert_eq!(value["error"]["code"], "FSNOW-1002");
+            assert!(
+                value["error"]["message"].as_str().is_some_and(|message| {
+                    message.contains("require raw --sql mode")
+                        && !message.contains("UNSET_DATASET_BINDINGS")
+                }),
+                "{value}"
+            );
+        }
+    }
 }
 
 #[test]

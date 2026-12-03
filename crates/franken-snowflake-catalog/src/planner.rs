@@ -21,6 +21,22 @@ use crate::predicate::{
 
 const PLANNER_LOG_SCHEMA_VERSION: u16 = 1;
 const DATASET_STATEMENT_TIMEOUT_SECONDS: u32 = 60;
+const MAX_DATASET_STATEMENT_TIMEOUT_SECONDS: u32 = 86_400;
+
+/// Whether a dataset tag is invocation correlation, an explicit setting, or
+/// disabled. Only the generated tag's changing value is excluded from plan
+/// identity; fixed tags and the off policy remain distinct execution settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", content = "value")]
+pub enum DatasetQueryTagPolicy {
+    /// Use the request's trace/command identifier for correlation.
+    #[default]
+    Generated,
+    /// Submit this exact tag.
+    Fixed(String),
+    /// Do not set a query tag.
+    Off,
+}
 
 /// Dataset query mode. The caller supplies catalog artifacts; this planner
 /// never discovers metadata or contacts Snowflake.
@@ -59,6 +75,16 @@ pub struct DatasetQueryRequest {
     /// planner accepts `None`; profile validation can require one earlier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warehouse: Option<String>,
+    /// Resolved session role. The caller still verifies that it matches the
+    /// authority under which the catalog was discovered before execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Resolved server-side timeout. Absent preserves the 60-second default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timeout_seconds: Option<u32>,
+    /// Fixed/profile tags are semantic settings; generated trace tags are not.
+    #[serde(default)]
+    pub query_tag_policy: DatasetQueryTagPolicy,
     /// Secret-free profile fingerprint used in the deterministic plan ID.
     pub profile_fingerprint: String,
     /// CLI/MCP command identifier.
@@ -122,7 +148,7 @@ pub struct PlanGuardrails {
     pub result_row_cap: u64,
     /// Result byte cap retained locally before export.
     pub result_byte_cap: u64,
-    /// Snowflake `QUERY_TAG`.
+    /// Snowflake `QUERY_TAG`; empty means the dataset explicitly disables it.
     pub query_tag: String,
 }
 
@@ -310,6 +336,25 @@ fn plan_dataset_query_bounded(
             did_you_mean: Vec::new(),
         }]);
     }
+    let statement_timeout_seconds = request
+        .statement_timeout_seconds
+        .unwrap_or(DATASET_STATEMENT_TIMEOUT_SECONDS);
+    if !(1..=MAX_DATASET_STATEMENT_TIMEOUT_SECONDS).contains(&statement_timeout_seconds) {
+        return Err(vec![PlanRefusal {
+            code: "FSNOW_QUERY_GUARDRAIL".to_owned(),
+            message: "statement timeout must be 1..=86400 seconds".to_owned(),
+            did_you_mean: Vec::new(),
+        }]);
+    }
+    if let DatasetQueryTagPolicy::Fixed(value) = &request.query_tag_policy
+        && (value.is_empty() || value.len() > 2_000 || value.chars().any(char::is_control))
+    {
+        return Err(vec![PlanRefusal {
+            code: "FSNOW_QUERY_GUARDRAIL".to_owned(),
+            message: "query tag must be 1..=2000 bytes without control characters".to_owned(),
+            did_you_mean: Vec::new(),
+        }]);
+    }
     let mut refusals = Vec::new();
 
     if manifest.id != request.dataset_id {
@@ -409,13 +454,14 @@ fn plan_dataset_query_bounded(
         effective_limit.to_string(),
     ));
 
-    let (guardrails, mut warnings) = planner_guardrails(
+    let (guardrails, mut warnings) = planner_guardrails_with_timeout(
         &sql,
         effective_limit,
         result_byte_cap,
         request.export_mode,
         request.warehouse.clone(),
         query_tag(request),
+        statement_timeout_seconds,
     )
     .map_err(|refusal| vec![refusal])?;
     warnings.extend(warnings_for_request(request));
@@ -580,15 +626,35 @@ fn planner_guardrails(
     warehouse: Option<String>,
     query_tag: String,
 ) -> Result<(PlanGuardrails, Vec<PlanWarning>), PlanRefusal> {
+    planner_guardrails_with_timeout(
+        sql,
+        result_row_cap,
+        result_byte_cap,
+        export_mode,
+        warehouse,
+        query_tag,
+        DATASET_STATEMENT_TIMEOUT_SECONDS,
+    )
+}
+
+fn planner_guardrails_with_timeout(
+    sql: &str,
+    result_row_cap: u64,
+    result_byte_cap: u64,
+    export_mode: bool,
+    warehouse: Option<String>,
+    query_tag: String,
+    statement_timeout_seconds: u32,
+) -> Result<(PlanGuardrails, Vec<PlanWarning>), PlanRefusal> {
     let limits = QuerySafetyLimits {
         max_result_rows: result_row_cap,
         max_result_bytes: result_byte_cap,
-        statement_timeout_seconds: DATASET_STATEMENT_TIMEOUT_SECONDS,
+        statement_timeout_seconds,
         require_warehouse: false,
         ..QuerySafetyLimits::default()
     };
     let mut guard = QueryPlanGuard::new(sql.to_owned());
-    guard.statement_timeout_seconds = Some(DATASET_STATEMENT_TIMEOUT_SECONDS);
+    guard.statement_timeout_seconds = Some(statement_timeout_seconds);
     guard.result_row_cap = Some(result_row_cap);
     guard.result_byte_cap = Some(result_byte_cap);
     guard.warehouse = warehouse;
@@ -1148,6 +1214,11 @@ pub fn quote_qualified_object(database: &str, schema: &str, object: &str) -> Str
 }
 
 fn query_tag(request: &DatasetQueryRequest) -> String {
+    match &request.query_tag_policy {
+        DatasetQueryTagPolicy::Fixed(value) => return value.clone(),
+        DatasetQueryTagPolicy::Off => return String::new(),
+        DatasetQueryTagPolicy::Generated => {}
+    }
     if !request.trace_id.is_empty() {
         request.trace_id.clone()
     } else if !request.command_id.is_empty() {
@@ -1318,12 +1389,20 @@ fn plan_id(
     manifest: &DatasetManifest,
     request: &DatasetQueryRequest,
 ) -> String {
+    let mut identity_guardrails = guardrails.clone();
+    identity_guardrails.query_tag = serde_json::json!(&request.query_tag_policy).to_string();
+    let session_identity = serde_json::json!([
+        "franken_snowflake.dataset_session.v1",
+        request.profile_fingerprint,
+        request.role,
+    ])
+    .to_string();
     query_plan_identity(
         "dataset",
         sql,
         bindings,
-        guardrails,
-        &request.profile_fingerprint,
+        &identity_guardrails,
+        &session_identity,
         request.warehouse.as_deref(),
         Some(&manifest.id),
     )
@@ -1485,6 +1564,7 @@ mod tests {
             profile_fingerprint: "profile:fixture".to_owned(),
             command_id: "query.plan".to_owned(),
             trace_id: "trace-abc".to_owned(),
+            ..Default::default()
         };
 
         let plan = plan_dataset_query(
@@ -2589,6 +2669,89 @@ role = "time_index"
     }
 
     #[test]
+    fn dataset_identity_ignores_generated_trace_but_pins_effective_settings() -> Result<(), String>
+    {
+        let plan = |request: &DatasetQueryRequest| {
+            plan_dataset_query(
+                &fixture_manifest("events_daily"),
+                &fixture_columns("events_daily"),
+                &built_in_operator_catalog(),
+                request,
+            )
+            .map_err(|refusals| format!("dataset plan refused: {refusals:?}"))
+        };
+        let mut request = base_dataset_request(Some(100));
+        request.warehouse = Some("WH_A".to_owned());
+        request.role = Some("ANALYST".to_owned());
+        request.statement_timeout_seconds = Some(5);
+        let planned = plan(&request)?;
+        assert_eq!(planned.guardrails.statement_timeout_seconds, 5);
+        request.trace_id = "a-new-execution-trace".to_owned();
+        request.command_id = "query.run".to_owned();
+        let executed = plan(&request)?;
+        assert_ne!(planned.guardrails.query_tag, executed.guardrails.query_tag);
+        assert_eq!(planned.plan_id, executed.plan_id);
+
+        let mut different = request.clone();
+        different.statement_timeout_seconds = Some(6);
+        assert_ne!(plan(&different)?.plan_id, planned.plan_id);
+        different = request.clone();
+        different.warehouse = Some("WH_B".to_owned());
+        assert_ne!(plan(&different)?.plan_id, planned.plan_id);
+        different = request.clone();
+        different.role = Some("OTHER_ROLE".to_owned());
+        assert_ne!(plan(&different)?.plan_id, planned.plan_id);
+
+        // An explicit tag equal to this invocation's generated tag is still a
+        // fixed policy, not permission to omit arbitrary tag values from keys.
+        different = request.clone();
+        different.query_tag_policy = DatasetQueryTagPolicy::Fixed(executed.guardrails.query_tag);
+        let fixed = plan(&different)?;
+        assert_ne!(fixed.plan_id, planned.plan_id);
+        different.trace_id = "another-trace".to_owned();
+        assert_eq!(plan(&different)?.plan_id, fixed.plan_id);
+        different.query_tag_policy = DatasetQueryTagPolicy::Fixed("another-tag".to_owned());
+        assert_ne!(plan(&different)?.plan_id, fixed.plan_id);
+        different.query_tag_policy = DatasetQueryTagPolicy::Off;
+        let off = plan(&different)?;
+        assert!(off.guardrails.query_tag.is_empty());
+        assert_ne!(off.plan_id, planned.plan_id);
+        assert_ne!(off.plan_id, fixed.plan_id);
+
+        // Raw plans retain their exact tag semantics.
+        let raw = base_raw_request("SELECT 1 LIMIT 1");
+        let first = plan_raw_sql_dry_run(&raw).map_err(|error| format!("{error:?}"))?;
+        let mut other = raw;
+        other.trace_id = "another-raw-tag".to_owned();
+        let second = plan_raw_sql_dry_run(&other).map_err(|error| format!("{error:?}"))?;
+        assert_ne!(first.plan_id, second.plan_id);
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_guardrails_refuse_invalid_resolved_settings() {
+        for (timeout, policy) in [
+            (0, DatasetQueryTagPolicy::Generated),
+            (86_401, DatasetQueryTagPolicy::Generated),
+            (5, DatasetQueryTagPolicy::Fixed(String::new())),
+            (5, DatasetQueryTagPolicy::Fixed("unsafe\nvalue".to_owned())),
+        ] {
+            let mut request = base_dataset_request(Some(100));
+            request.statement_timeout_seconds = Some(timeout);
+            request.query_tag_policy = policy;
+            assert!(matches!(
+                plan_dataset_query(
+                    &fixture_manifest("events_daily"),
+                    &fixture_columns("events_daily"),
+                    &built_in_operator_catalog(),
+                    &request,
+                ),
+                Err(refusals) if refusals[0].code == "FSNOW_QUERY_GUARDRAIL"
+            ));
+        }
+    }
+
+    #[test]
     fn distinct_predicate_values_cannot_alias_cached_query_receipts() -> Result<(), String> {
         let plan = |left: &str, right: &str| {
             let mut request = base_dataset_request(Some(100));
@@ -2727,6 +2890,7 @@ role = "time_index"
             profile_fingerprint: "profile:fixture".to_owned(),
             command_id: "query.plan".to_owned(),
             trace_id: "trace-dataset".to_owned(),
+            ..Default::default()
         }
     }
 

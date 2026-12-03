@@ -73,12 +73,14 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","entity":"E1"}}}"#,
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"demo"}}}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"select ?","limit":"7","role":"ANALYST","warehouse":"PLAN_WH","statement_timeout":"23","query_tag":"planned-run","bindings_env":"PLAN_BINDS"}}}"#,
-        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","role":"ANALYST"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","bindings_env":"UNSET_DATASET_BINDINGS"}}}"#,
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ';'; SELECT 2","allow_multiple_statements":true,"limit":"7"}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT 1; DELETE FROM events","allow_multiple_statements":true}}}"#,
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","allow_multiple_statements":true}}}"#,
         r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT event_seq.NEXTVAL","bindings_env":"MISSING_ASYNC_BINDINGS"}}}"#,
         r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT 1","statement_timeout":120}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"query_run","arguments":{"dataset_id":"never_scanned_b3_0000","bindings_env":"UNSET_DATASET_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"query_run","arguments":{"dataset_id":"never_scanned_b3_0000","allow_multiple_statements":true}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -91,7 +93,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 14 && std::time::Instant::now() < deadline {
+    while responses.len() < 16 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -110,8 +112,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        14,
-        "expected 14 responses, got {responses:?}"
+        16,
+        "expected 16 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -311,7 +313,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert!(cli.status.success(), "{via_cli}");
     assert_eq!(stable(via_mcp), stable(via_cli));
 
-    // A dataset plan must refuse raw session controls instead of silently
+    // A dataset plan must refuse raw binding controls instead of silently
     // ignoring them and continuing to a manifest lookup.
     assert!(
         responses[&9].to_string().contains("require raw --sql mode"),
@@ -359,6 +361,20 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             .to_string()
             .contains("require raw --sql mode")
     );
+    for id in [15, 16] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("dataset run refusal envelope");
+        let value: serde_json::Value = serde_json::from_str(text).expect("refusal JSON");
+        assert_eq!(value["error"]["code"], "FSNOW-1002", "{value}");
+        assert!(
+            value["error"]["message"].as_str().is_some_and(|message| {
+                message.contains("require raw --sql mode")
+                    && !message.contains("UNSET_DATASET_BINDINGS")
+            }),
+            "{value}"
+        );
+    }
 
     // The new submit tool reaches the same safety and no-credential gates as
     // the real CLI; it never quietly falls back to waited query execution.

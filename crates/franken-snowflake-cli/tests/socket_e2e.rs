@@ -5096,6 +5096,130 @@ fn dataset_export_discovery(request: &Seen) -> Option<MockHttpResponse> {
     None
 }
 
+#[test]
+fn dataset_profile_tag_policy_and_timeout_match_preflight_over_tls() {
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if let Some(discovery) = dataset_export_discovery(request) {
+            return discovery;
+        }
+        if request.is_submit() {
+            return result_set(
+                "01b2c3d4-0000-0000-0000-00000000f169",
+                &[("ENTITY_ID", "TEXT", None, None)],
+                &[vec![Some("ENTITY123")]],
+            );
+        }
+        not_found()
+    });
+    let h = Harness::new("dataset-session-policy", &cert);
+    let scan = h.run(
+        server.port,
+        &[
+            "catalog",
+            "scan",
+            "sock",
+            "--database",
+            "DB",
+            "--schema",
+            "PUBLIC",
+            "--no-relations",
+            "--json",
+        ],
+    );
+    assert_eq!(scan.exit, 0, "{}", scan.context());
+    let dataset_id = scan.envelope["data"]["datasets"][0]["dataset_id"]
+        .as_str()
+        .expect("scanned dataset id");
+    for (profile_tag, flag_tag, expected_tag) in [
+        ("off", None, None),
+        ("profile-workload", None, Some("profile-workload")),
+        ("off", Some("flag-workload"), Some("flag-workload")),
+    ] {
+        let mut args = vec![
+            "query",
+            "plan",
+            "--dataset",
+            dataset_id,
+            "--select",
+            "ENTITY_ID",
+            "--limit",
+            "5",
+            "--json",
+        ];
+        if let Some(tag) = flag_tag {
+            args.extend(["--query-tag", tag]);
+        }
+        let before_plan = server.seen().len();
+        let planned = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", profile_tag)
+                .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "9")
+                .env("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE", "POLICY_WH")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_ACCOUNT")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_USER")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_AUTH")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_PAT")
+                .output()
+                .expect("offline dataset preflight"),
+        );
+        assert_eq!(planned.exit, 0, "{}", planned.context());
+        assert_eq!(
+            server.seen().len(),
+            before_plan,
+            "preflight must stay offline"
+        );
+        assert_eq!(
+            planned.envelope["data"]["guardrails"]["statement_timeout_seconds"],
+            9
+        );
+        assert_eq!(
+            planned.envelope["data"]["session"]["warehouse"],
+            "POLICY_WH"
+        );
+        assert_eq!(
+            planned.envelope["data"]["guardrails"]["query_tag"].as_str(),
+            expected_tag
+        );
+
+        args[1] = "run";
+        let executed = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", profile_tag)
+                .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "9")
+                .env("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE", "POLICY_WH")
+                .output()
+                .expect("dataset execution"),
+        );
+        assert_eq!(executed.exit, 0, "{}", executed.context());
+        assert_eq!(
+            executed.envelope["data"]["plan_id"],
+            planned.envelope["data"]["plan_id"]
+        );
+        let seen = server.seen();
+        assert_eq!(seen.len(), before_plan + 1);
+        let submitted = seen.last().expect("dataset submission").body_json();
+        assert_eq!(submitted["statement"], planned.envelope["data"]["sql"]);
+        assert_eq!(submitted["bindings"], planned.envelope["data"]["bindings"]);
+        assert_eq!(submitted["warehouse"], "POLICY_WH");
+        assert_eq!(submitted["timeout"], 9);
+        assert_eq!(
+            submitted["parameters"]
+                .get("QUERY_TAG")
+                .and_then(serde_json::Value::as_str),
+            expected_tag
+        );
+        if expected_tag.is_none() {
+            assert!(
+                submitted["parameters"].get("QUERY_TAG").is_none(),
+                "off must omit the tag entirely: {submitted}"
+            );
+        }
+    }
+}
+
 fn scan_export_dataset(harness: &Harness, server: &MockServer) -> String {
     let scan = harness.run(
         server.port,

@@ -1232,8 +1232,8 @@ mod fastmcp_surface {
     }
 
     /// Parameters shared by `query_plan` and `query_run`: raw `sql` or dataset
-    /// mode (`dataset_id` plus axis flags). Raw plans accept the same session
-    /// overrides and binding handle as execution, without network access.
+    /// mode (`dataset_id` plus axis flags). Plans accept the same session
+    /// overrides as execution; binding handles and batches require raw mode.
     fn query_params(run: bool) -> Vec<ParamSpec> {
         let mut params = vec![
             ParamSpec::string(
@@ -1290,38 +1290,22 @@ mod fastmcp_surface {
         params.extend([
             ParamSpec::string(
                 "role",
-                if run {
-                    "Session role override."
-                } else {
-                    "Raw SQL plans only: session role override."
-                },
+                "Session role override; dataset execution must match its catalog's authority.",
                 false,
             ),
             ParamSpec::string(
                 "warehouse",
-                if run {
-                    "Session warehouse override."
-                } else {
-                    "Raw SQL plans only: session warehouse override."
-                },
+                "Session warehouse override for the planned or executed query.",
                 false,
             ),
             ParamSpec::string(
                 "statement_timeout",
-                if run {
-                    "SQL API statement timeout in seconds (1..86400)."
-                } else {
-                    "Raw SQL plans only: SQL API statement timeout in seconds (1..86400)."
-                },
+                "SQL API statement timeout in seconds (1..86400); overrides profile settings.",
                 false,
             ),
             ParamSpec::string(
                 "query_tag",
-                if run {
-                    "QUERY_TAG session parameter for this run."
-                } else {
-                    "Raw SQL plans only: QUERY_TAG for the planned run."
-                },
+                "Explicit QUERY_TAG for the planned or executed query; overrides the profile policy.",
                 false,
             ),
             ParamSpec::string(
@@ -2576,6 +2560,22 @@ mod fastmcp_surface {
         #[test]
         fn query_tools_map_dataset_mode_and_session_flags_to_the_cli_contract() -> Result<(), String>
         {
+            let dataset_settings = json!({
+                "dataset_id": "analytics_public_events_b3_abc",
+                "warehouse": "COMPUTE_WH", "role": "ANALYST",
+                "statement_timeout": "5", "query_tag": "dataset workload",
+            });
+            let planned = ReadVerb::QueryPlan
+                .cli_args(&dataset_settings)
+                .map_err(|error| format!("{error:?}"))?;
+            let mut executed = ReadVerb::QueryRun
+                .cli_args(&dataset_settings)
+                .map_err(|error| format!("{error:?}"))?;
+            executed[1] = "plan".to_owned();
+            assert_eq!(
+                planned, executed,
+                "dataset plan/run must forward identical session settings"
+            );
             let args = ReadVerb::QueryRun
                 .cli_args(&json!({
                     "dataset_id": "analytics_public_events_b3_abc",

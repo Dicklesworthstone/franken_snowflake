@@ -548,7 +548,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.plan",
-        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--allow-multiple-statements] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>]) [--limit <n>] --json",
+        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--allow-multiple-statements] [--bindings-env <env-var>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>]) [--limit <n>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--query-tag <tag>] --json",
         output_contract_id: "fsnow.query.plan.v1",
         description: "Validate and explain a read-only SQL plan or explicitly allowed batch without submitting it.",
         read_only: true,
@@ -1329,30 +1329,6 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
         }
         Some("plan") => {
             let dataset = dataset_spec(args, output, "query.plan", "fsnow.query.plan.v1")?;
-            if dataset.is_some()
-                && [
-                    "--role",
-                    "--warehouse",
-                    "--statement-timeout",
-                    "--bindings-env",
-                    "--query-tag",
-                    "--allow-multiple-statements",
-                ]
-                .iter()
-                .any(|flag| flag_present(args, flag))
-            {
-                return Err(usage_error(
-                    output,
-                    "query.plan",
-                    "fsnow.query.plan.v1",
-                    "Session, binding and batch options on `query plan` require raw --sql mode; dataset plans derive their bindings and guardrails from the manifest.",
-                    vec![
-                        "franken-snowflake query plan --dataset <dataset-id> --limit <rows> --json"
-                            .to_owned(),
-                    ],
-                    vec![],
-                ));
-            }
             Ok(Command::QueryPlan {
                 profile: resolve_profile(value_after(args, "--profile")),
                 sql: raw_value_after(args, "--sql"),
@@ -1554,6 +1530,16 @@ fn dataset_spec(
                     .to_string(),
                 "franken-snowflake query run --profile <profile> --sql <sql> --json".to_string(),
             ],
+            vec![],
+        ));
+    }
+    if let Err(error) = query_options::validate_dataset_options(&query_run_options(args)) {
+        return Err(usage_error(
+            output,
+            command_id,
+            output_contract_id,
+            &error.message,
+            vec!["franken-snowflake query plan --dataset <dataset-id> --json".to_owned()],
             vec![],
         ));
     }
@@ -1961,7 +1947,9 @@ fn dispatch(invocation: Invocation) -> Outcome {
             options,
             dataset,
         } => match dataset {
-            Some(spec) => dataset_mode::dataset_plan_outcome(invocation.output, request_id, spec),
+            Some(spec) => {
+                dataset_mode::dataset_plan_outcome(invocation.output, request_id, spec, &options)
+            }
             None => query_plan_outcome(invocation.output, request_id, profile, sql, &options),
         },
         Command::QueryRun {
@@ -3173,11 +3161,11 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 spec
             }));
             inputs.extend([
-                input("role", "string", false, "Raw mode: session role override (--role)"),
-                input("warehouse", "string", false, "Raw mode: session warehouse override (--warehouse)"),
-                input("statement_timeout", "integer", false, "Raw mode: SQL API statement timeout in seconds, 1..=86400 (--statement-timeout; else profile, else 60)"),
+                input("role", "string", false, "Session role override; dataset execution must match its catalog authority (--role)"),
+                input("warehouse", "string", false, "Session warehouse override (--warehouse)"),
+                input("statement_timeout", "integer", false, "SQL API statement timeout in seconds, 1..=86400 (--statement-timeout; else profile, else 60)"),
                 input("bindings_env", "string", false, "Raw mode: env var holding typed positional bindings (--bindings-env); validates values but reports only their types"),
-                input("query_tag", "string", false, "Raw mode: QUERY_TAG override for the planned run (--query-tag)"),
+                input("query_tag", "string", false, "QUERY_TAG override for the planned run (--query-tag)"),
                 input("allow_multiple_statements", "boolean", false, "Raw mode: validate a read-only batch with exact statement count; bindings are refused (--allow-multiple-statements)"),
             ]);
             inputs.push(OUTPUT_INPUT);
@@ -6173,7 +6161,7 @@ fn dataset_run_dispatch(
     format: OutputFormat,
     request_id: String,
     spec: dataset_mode::DatasetQuerySpec,
-    _options: QueryRunOptions,
+    options: QueryRunOptions,
 ) -> Outcome {
     let planned = match dataset_mode::plan_dataset(
         format,
@@ -6181,6 +6169,7 @@ fn dataset_run_dispatch(
         "fsnow.query.run.v2",
         &request_id,
         &spec,
+        &options,
     ) {
         Ok(planned) => planned,
         Err(outcome) => return outcome,
@@ -6200,7 +6189,11 @@ fn dataset_run_dispatch(
         request_id,
         Some(planned.profile.clone()),
         json_object(data),
-        vec![dataset_mode::run_command_for(&spec, &planned.profile)],
+        vec![dataset_mode::run_command_for(
+            &spec,
+            &planned.profile,
+            &options,
+        )],
     )
 }
 
@@ -8067,6 +8060,69 @@ mod tests {
             let outcome = execute(args.iter().map(|a| (*a).to_string()).collect());
             assert_eq!(outcome.status.code(), 64, "{args:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_preflight_honors_session_controls_and_preserves_them_in_next_command()
+    -> Result<(), String> {
+        let dataset_id = "db_public_events_b3_session_plan";
+        seed_fixture_dataset(dataset_id)?;
+        let plan = |extra: &[&str]| -> Result<serde_json::Value, String> {
+            let mut args = vec![
+                "query",
+                "plan",
+                "--dataset",
+                dataset_id,
+                "--limit",
+                "5",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let outcome = execute(args.into_iter().map(str::to_owned).collect());
+            assert_eq!(outcome.status.code(), 0, "{outcome:?}");
+            match outcome.body {
+                Body::Envelope { envelope, .. } => {
+                    serde_json::from_str(&render_json(&envelope_json(&envelope)))
+                        .map_err(|error| error.to_string())
+                }
+                Body::Raw { data } => Err(format!("expected dataset envelope: {data}")),
+            }
+        };
+        let options = [
+            "--warehouse",
+            "RUN_WH",
+            "--role",
+            "ANALYST",
+            "--statement-timeout",
+            "5",
+            "--query-tag",
+            "dataset job",
+        ];
+        let first = plan(&options)?;
+        assert_eq!(first["data"]["session"]["warehouse"], "RUN_WH");
+        assert_eq!(first["data"]["session"]["role"], "ANALYST");
+        assert_eq!(first["data"]["session"]["database"], "DB");
+        assert_eq!(first["data"]["guardrails"]["statement_timeout_seconds"], 5);
+        assert_eq!(first["data"]["guardrails"]["query_tag"], "dataset job");
+        assert_eq!(first["data"]["query_tag_policy"]["mode"], "fixed");
+        assert_eq!(first["data"]["provider_network"], false);
+        let command = first["safe_next_commands"][0]
+            .as_str()
+            .ok_or("run command missing")?;
+        for retained in [
+            "--warehouse RUN_WH",
+            "--role ANALYST",
+            "--statement-timeout 5",
+            "--query-tag 'dataset job'",
+        ] {
+            assert!(command.contains(retained), "{command}");
+        }
+        assert_eq!(first["data"]["plan_id"], plan(&options)?["data"]["plan_id"]);
+        let generated = plan(&[])?;
+        assert_eq!(generated["data"]["plan_id"], plan(&[])?["data"]["plan_id"]);
+        assert_eq!(generated["data"]["query_tag_policy"]["mode"], "generated");
+        assert_ne!(generated["data"]["plan_id"], first["data"]["plan_id"]);
         Ok(())
     }
 

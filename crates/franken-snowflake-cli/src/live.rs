@@ -146,7 +146,8 @@ impl QueryRequestOptions {
             .collect();
         Self {
             bindings: (!bindings.is_empty()).then_some(bindings),
-            query_tag: Some(plan.guardrails.query_tag.clone()),
+            query_tag: (!plan.guardrails.query_tag.is_empty())
+                .then(|| plan.guardrails.query_tag.clone()),
             result_byte_cap: Some(plan.guardrails.result_byte_cap),
             ..Self::default()
         }
@@ -827,6 +828,7 @@ pub fn run_dataset_query_outcome(
         "fsnow.query.run.v2",
         &request_id,
         &spec,
+        options,
     ) {
         Ok(planned) => planned,
         Err(outcome) => return outcome,
@@ -843,21 +845,14 @@ pub fn run_dataset_query_outcome(
         )
     };
     let manifest = &planned.dataset.manifest;
-    let mut overrides =
-        match session_overrides(options, Some(&manifest.database), Some(&manifest.schema)) {
-            Ok(overrides) => overrides,
-            Err(error) => return fail(&error),
-        };
-    if overrides.statement_timeout.is_none() {
-        overrides.statement_timeout = Some(planned.plan.guardrails.statement_timeout_seconds);
-    }
-    let conn = match LiveConn::resolve(&profile, &overrides) {
-        Ok(conn) => conn
-            .tagged("query.run", &request_id)
-            .with_statement_tag(Some(&planned.plan.guardrails.query_tag))
-            .with_progress(options.progress),
+    let mut conn = match LiveConn::resolve(&profile, &planned.settings.session) {
+        Ok(conn) => conn.with_progress(options.progress),
         Err(error) => return fail(&error),
     };
+    // The plan has already resolved fixed/generated/off policy. In particular,
+    // an off policy must clear the tag instead of falling back to the profile.
+    conn.query_tag = (!planned.plan.guardrails.query_tag.is_empty())
+        .then(|| planned.plan.guardrails.query_tag.clone());
     // Every planner binding becomes a positional SQL API binding; values never
     // enter the SQL text.
     if let Err(error) = conn.require_catalog_target(&manifest.provenance.profile_fingerprint) {
@@ -2286,23 +2281,19 @@ pub fn export_run_outcome(
     };
     let overrides = planned
         .as_ref()
-        .map_or_else(SessionOverrides::default, |planned| SessionOverrides {
-            database: Some(planned.dataset.manifest.database.clone()),
-            schema: Some(planned.dataset.manifest.schema.clone()),
-            statement_timeout: Some(planned.plan.guardrails.statement_timeout_seconds),
-            ..SessionOverrides::default()
+        .map_or_else(SessionOverrides::default, |planned| {
+            planned.settings.session.clone()
         });
-    let conn = match LiveConn::resolve(&profile, &overrides) {
+    let mut conn = match LiveConn::resolve(&profile, &overrides) {
         Ok(conn) => conn
             .tagged("export.run", &request_id)
-            .with_statement_tag(
-                planned
-                    .as_ref()
-                    .map(|planned| planned.plan.guardrails.query_tag.as_str()),
-            )
             .with_progress(spec.progress),
         Err(error) => return fail(&error),
     };
+    if let Some(planned) = &planned {
+        conn.query_tag = (!planned.plan.guardrails.query_tag.is_empty())
+            .then(|| planned.plan.guardrails.query_tag.clone());
+    }
     if let Some(planned) = &planned
         && let Err(error) =
             conn.require_catalog_target(&planned.dataset.manifest.provenance.profile_fingerprint)
@@ -7868,6 +7859,90 @@ mod tests {
     }
 
     #[test]
+    fn dataset_preflight_settings_match_the_captured_submission() {
+        let profile = "dataset_plan_run_settings";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "dataset-settings-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .expect("scanned dataset")
+            .to_owned();
+        for explicit_tag in [None, Some("dataset workload")] {
+            let spec = crate::dataset_mode::DatasetQuerySpec {
+                dataset_id: dataset_id.clone(),
+                select: vec!["ENTITY_ID".to_owned()],
+                limit: Some("5".to_owned()),
+                ..Default::default()
+            };
+            let options = QueryRunOptions {
+                warehouse: Some("EXECUTION_WH".to_owned()),
+                statement_timeout: Some("5".to_owned()),
+                query_tag: explicit_tag.map(str::to_owned),
+                limit: Some("5".to_owned()),
+                ..Default::default()
+            };
+            let planned = envelope(crate::dataset_mode::dataset_plan_outcome(
+                OutputFormat::Json,
+                "preflight-correlation".to_owned(),
+                spec.clone(),
+                &options,
+            ));
+            assert_eq!(planned["ok"], true, "{planned}");
+            let script = install(
+                profile,
+                None,
+                None,
+                vec![Ok(completed(
+                    "01b2c3d4-0000-0000-0000-00000000ab05",
+                    &[("ENTITY_ID", "TEXT")],
+                    &[vec![Some("ENTITY123")]],
+                ))],
+            );
+            let executed = envelope(run_dataset_query_outcome(
+                OutputFormat::Json,
+                "execution-correlation".to_owned(),
+                spec,
+                &options,
+            ));
+            assert_eq!(executed["ok"], true, "{executed}");
+            assert_eq!(executed["data"]["plan_id"], planned["data"]["plan_id"]);
+            let submitted = script.submitted();
+            assert_eq!(submitted.len(), 1);
+            let request = request_json(&submitted[0]);
+            assert_eq!(request["statement"], planned["data"]["sql"]);
+            assert_eq!(request["bindings"], planned["data"]["bindings"]);
+            for field in ["warehouse", "database", "schema"] {
+                assert_eq!(request[field], planned["data"]["session"][field]);
+            }
+            assert_eq!(request["timeout"], 5);
+            assert_eq!(
+                request["timeout"],
+                planned["data"]["guardrails"]["statement_timeout_seconds"]
+            );
+            assert_eq!(
+                request["timeout"],
+                executed["data"]["guardrails"]["statement_timeout_seconds"]
+            );
+            assert_eq!(
+                request["parameters"]["QUERY_TAG"],
+                explicit_tag.unwrap_or("fsnow:query.run:execution-correlation")
+            );
+            assert_ne!(
+                request["parameters"]["QUERY_TAG"],
+                "fsnow:query.run:preflight-correlation"
+            );
+        }
+    }
+
+    #[test]
     fn catalog_source_binding_refuses_repointed_profiles_before_submission() {
         let profile = "catalog_source_binding";
         install(profile, None, None, information_schema_script());
@@ -8574,6 +8649,7 @@ mod tests {
                     to: Some("2024-02-01".to_owned()),
                     ..Default::default()
                 },
+                &QueryRunOptions::default(),
             ))
         };
         let before = plan();

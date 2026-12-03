@@ -202,6 +202,126 @@ pub(crate) fn session_overrides(
     })
 }
 
+/// Credential-free settings shared by dataset preflight and execution.
+/// Invocation-specific tags are generated separately from semantic identity.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedDatasetSettings {
+    pub(crate) session: SessionOverrides,
+    pub(crate) statement_timeout_seconds: u32,
+    pub(crate) statement_timeout_source: &'static str,
+    pub(crate) query_tag_policy: QueryTagPolicy,
+    query_tag_source: &'static str,
+}
+
+impl ResolvedDatasetSettings {
+    pub(crate) fn session_json(&self) -> Value {
+        json!({
+            "database": self.session.database,
+            "schema": self.session.schema,
+            "warehouse": self.session.warehouse,
+            "role": self.session.role,
+        })
+    }
+
+    pub(crate) fn query_tag_json(&self, command_id: &str) -> Value {
+        match &self.query_tag_policy {
+            QueryTagPolicy::Generated => json!({
+                "mode": "generated",
+                "template": self.query_tag_policy.for_request(command_id, "<request_id>"),
+                "source": self.query_tag_source,
+            }),
+            QueryTagPolicy::Fixed(value) => json!({
+                "mode": "fixed", "value": value, "source": self.query_tag_source,
+            }),
+            QueryTagPolicy::Off => json!({
+                "mode": "off", "value": null, "source": self.query_tag_source,
+            }),
+        }
+    }
+}
+
+/// Dataset SQL owns its bindings and statement count. Reject incompatible
+/// options before opening the catalog or inspecting a binding environment.
+pub(crate) fn validate_dataset_options(options: &QueryRunOptions) -> Result<(), SnowflakeError> {
+    if options.bindings_env.is_some() || options.bindings_json.is_some() {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "typed binding options require raw --sql mode; dataset bindings come from --entity, --from, --to and --filter",
+        ));
+    }
+    if options.allow_multiple_statements {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "batch options require raw --sql mode; --allow-multiple-statements cannot be applied to a dataset plan",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_dataset_settings(
+    profile: &str,
+    database: &str,
+    schema: &str,
+    options: &QueryRunOptions,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedDatasetSettings, SnowflakeError> {
+    validate_dataset_options(options)?;
+    if !crate::is_valid_profile_id(profile) {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::ProfileInvalid,
+            "profile id must be 1-128 ASCII letters, digits, dot, dash, or underscore",
+        ));
+    }
+    let mut session = session_overrides(options, Some(database), Some(schema))?;
+    let explicit_tag = options
+        .query_tag
+        .as_deref()
+        .map(validate_query_tag)
+        .transpose()?;
+    let prefix = crate::profile_env_prefix(profile);
+    let setting = |key: &str| {
+        lookup(&format!("{prefix}_{key}"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let timeout_raw = setting("STATEMENT_TIMEOUT_SECONDS");
+    let statement_timeout_seconds =
+        resolve_statement_timeout(session.statement_timeout, timeout_raw.as_deref());
+    let statement_timeout_source = if session.statement_timeout.is_some() {
+        "flag"
+    } else if timeout_raw
+        .as_deref()
+        .is_some_and(|value| value.parse::<u32>().is_ok())
+    {
+        "profile"
+    } else {
+        "default"
+    };
+    // LiveConn validates the profile policy even with a per-statement override.
+    let profile_tag = query_tag_policy(setting("QUERY_TAG").as_deref())?;
+    let (query_tag_policy, query_tag_source) = match explicit_tag {
+        Some(value) => (QueryTagPolicy::Fixed(value), "flag"),
+        None => {
+            let source = if profile_tag == QueryTagPolicy::Generated {
+                "default"
+            } else {
+                "profile"
+            };
+            (profile_tag, source)
+        }
+    };
+    session.warehouse = session.warehouse.or_else(|| setting("WAREHOUSE"));
+    session.role = session.role.or_else(|| setting("ROLE"));
+    session.statement_timeout = Some(statement_timeout_seconds);
+    Ok(ResolvedDatasetSettings {
+        session,
+        statement_timeout_seconds,
+        statement_timeout_source,
+        query_tag_policy,
+        query_tag_source,
+    })
+}
+
 pub(crate) fn parse_limit(raw: Option<&str>) -> Result<usize, SnowflakeError> {
     match raw {
         None => Ok(ROW_EMIT_CAP),
@@ -536,6 +656,90 @@ pub(crate) fn raw_execution_plan(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn dataset_settings_resolve_profile_and_flag_precedence_without_credentials()
+    -> Result<(), String> {
+        let read = RefCell::new(Vec::new());
+        let lookup = |name: &str| {
+            read.borrow_mut().push(name.to_owned());
+            match name {
+                "FRANKEN_SNOWFLAKE_DEMO_WAREHOUSE" => Some(" PROFILE_WH ".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_ROLE" => Some("ANALYST".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_STATEMENT_TIMEOUT_SECONDS" => Some("17".to_owned()),
+                "FRANKEN_SNOWFLAKE_DEMO_QUERY_TAG" => Some("off".to_owned()),
+                _ => panic!(
+                    "dataset planning must not inspect credential or unrelated handle {name}"
+                ),
+            }
+        };
+        let profile =
+            resolve_dataset_settings("demo", "DB", "PUBLIC", &QueryRunOptions::default(), &lookup)
+                .map_err(|error| error.message)?;
+        assert_eq!(profile.session.warehouse.as_deref(), Some("PROFILE_WH"));
+        assert_eq!(profile.session.role.as_deref(), Some("ANALYST"));
+        assert_eq!(profile.session.database.as_deref(), Some("DB"));
+        assert_eq!(profile.session.schema.as_deref(), Some("PUBLIC"));
+        assert_eq!(profile.statement_timeout_seconds, 17);
+        assert_eq!(profile.session.statement_timeout, Some(17));
+        assert_eq!(profile.query_tag_policy, QueryTagPolicy::Off);
+        assert_eq!(profile.query_tag_json("query.run")["mode"], "off");
+        assert_eq!(read.borrow().len(), 4);
+
+        let options = QueryRunOptions {
+            warehouse: Some("RUN_WH".to_owned()),
+            role: Some("RUN_ROLE".to_owned()),
+            statement_timeout: Some("5".to_owned()),
+            query_tag: Some("dataset workload".to_owned()),
+            ..Default::default()
+        };
+        let overridden = resolve_dataset_settings("demo", "DB", "PUBLIC", &options, &lookup)
+            .map_err(|error| error.message)?;
+        assert_eq!(overridden.session.warehouse.as_deref(), Some("RUN_WH"));
+        assert_eq!(overridden.session.role.as_deref(), Some("RUN_ROLE"));
+        assert_eq!(overridden.statement_timeout_seconds, 5);
+        assert_eq!(overridden.statement_timeout_source, "flag");
+        assert_eq!(
+            overridden.query_tag_policy,
+            QueryTagPolicy::Fixed("dataset workload".to_owned())
+        );
+        assert_eq!(overridden.query_tag_json("query.run")["source"], "flag");
+        assert!(
+            resolve_dataset_settings("demo", "DB", "PUBLIC", &options, &|name| {
+                name.ends_with("_QUERY_TAG")
+                    .then(|| "invalid\nprofile tag".to_owned())
+            })
+            .is_err(),
+            "live profile validation also applies when a flag overrides its tag"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_raw_only_options_fail_before_any_environment_lookup() {
+        for options in [
+            QueryRunOptions {
+                bindings_env: Some("NEVER_READ_DATASET_BINDINGS".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                bindings_json: Some("private-bind-value".to_owned()),
+                ..Default::default()
+            },
+            QueryRunOptions {
+                allow_multiple_statements: true,
+                ..Default::default()
+            },
+        ] {
+            let error = resolve_dataset_settings("demo", "DB", "PUBLIC", &options, &|_| {
+                panic!("incompatible dataset options must fail before environment reads")
+            })
+            .expect_err("raw-only dataset options must fail");
+            assert_eq!(error.code, SnowflakeErrorCode::UsageError);
+            assert!(error.message.contains("require raw --sql mode"));
+            assert!(!error.message.contains("private-bind-value"));
+        }
+    }
 
     #[test]
     fn result_byte_limits_are_explicit_validated_and_part_of_raw_plan_identity()

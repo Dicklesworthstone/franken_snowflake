@@ -9,7 +9,8 @@
 //! plan for the envelope; the live module executes it with the same bindings.
 
 use franken_snowflake_catalog::planner::{
-    DatasetQueryRequest, PlanRefusal, QueryPlan, plan_dataset_query_with_byte_cap,
+    DatasetQueryRequest, DatasetQueryTagPolicy, PlanRefusal, QueryPlan,
+    plan_dataset_query_with_byte_cap,
 };
 use franken_snowflake_catalog::predicate::PredicateAst;
 use franken_snowflake_core::error::SnowflakeErrorCode;
@@ -17,9 +18,10 @@ use franken_snowflake_core::exit::ExitCode as CoreExitCode;
 
 use crate::catalog_surface::{DATA_SOURCE_CACHE, StoredDataset, load_dataset};
 use crate::local_store;
+use crate::query_options::{QueryTagPolicy, ResolvedDatasetSettings};
 use crate::{
-    Body, Json, Outcome, OutputFormat, base_envelope, error_info, json_array, json_object,
-    json_object_owned, json_string, option_json,
+    Body, Json, Outcome, OutputFormat, QueryRunOptions, base_envelope, error_info, json_array,
+    json_object, json_object_owned, json_string, option_json,
 };
 
 /// Parsed dataset-mode flags.
@@ -47,6 +49,8 @@ pub struct PlannedDataset {
     pub profile: String,
     /// Export refusal boundary, independent of an intentional SQL `--limit`.
     pub export_max_rows: Option<usize>,
+    pub(crate) settings: ResolvedDatasetSettings,
+    execution_command_id: &'static str,
 }
 
 enum DatasetPlanPurpose<'a> {
@@ -130,6 +134,7 @@ pub fn plan_dataset(
     output_contract_id: &'static str,
     request_id: &str,
     spec: &DatasetQuerySpec,
+    options: &QueryRunOptions,
 ) -> Result<PlannedDataset, Outcome> {
     plan_dataset_for(
         format,
@@ -138,6 +143,7 @@ pub fn plan_dataset(
         request_id,
         spec,
         DatasetPlanPurpose::Query,
+        options,
     )
 }
 
@@ -157,6 +163,7 @@ pub fn plan_dataset_export(
         request_id,
         spec,
         DatasetPlanPurpose::Export { max_rows },
+        &QueryRunOptions::default(),
     )
 }
 
@@ -167,8 +174,9 @@ fn plan_dataset_for(
     request_id: &str,
     spec: &DatasetQuerySpec,
     purpose: DatasetPlanPurpose<'_>,
+    options: &QueryRunOptions,
 ) -> Result<PlannedDataset, Outcome> {
-    let usage = |message: String| {
+    let failure = |error: franken_snowflake_core::error::SnowflakeError| {
         let mut envelope = base_envelope(
             false,
             "error",
@@ -178,7 +186,7 @@ fn plan_dataset_for(
             json_object(vec![("dataset_id", json_string(spec.dataset_id.clone()))]),
         );
         envelope.profile_id = spec.profile.clone();
-        envelope.error = Some(error_info(SnowflakeErrorCode::UsageError, message, vec![]));
+        envelope.error = Some(error_info(error.code, error.message, vec![]));
         envelope.safe_next_commands = vec![format!(
             "franken-snowflake dataset inspect {} --json",
             spec.dataset_id
@@ -186,10 +194,17 @@ fn plan_dataset_for(
         envelope.repair_commands =
             vec!["franken-snowflake dataset describe-operator between --jsonschema".to_string()];
         Outcome {
-            status: CoreExitCode::Usage,
+            status: error.code.exit_code(),
             body: Body::Envelope { envelope, format },
         }
     };
+    let usage = |message: String| {
+        failure(franken_snowflake_core::error::SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            message,
+        ))
+    };
+    crate::query_options::validate_dataset_options(options).map_err(&failure)?;
 
     let mut limit = match spec.limit.as_deref() {
         None => None,
@@ -252,6 +267,14 @@ fn plan_dataset_for(
         )));
     }
     let profile = dataset.manifest.profile.clone();
+    let settings = crate::query_options::resolve_dataset_settings(
+        &profile,
+        &dataset.manifest.database,
+        &dataset.manifest.schema,
+        options,
+        &|name| std::env::var(name).ok(),
+    )
+    .map_err(&failure)?;
 
     let export_max_rows = match purpose {
         DatasetPlanPurpose::Query => None,
@@ -285,10 +308,24 @@ fn plan_dataset_for(
         limit,
         export_mode: export_max_rows.is_some(),
         confirmation_token: None,
-        warehouse: None,
+        warehouse: settings.session.warehouse.clone(),
+        role: settings.session.role.clone(),
+        statement_timeout_seconds: Some(settings.statement_timeout_seconds),
+        query_tag_policy: match &settings.query_tag_policy {
+            QueryTagPolicy::Generated => DatasetQueryTagPolicy::Generated,
+            QueryTagPolicy::Fixed(value) => DatasetQueryTagPolicy::Fixed(value.clone()),
+            QueryTagPolicy::Off => DatasetQueryTagPolicy::Off,
+        },
         profile_fingerprint: dataset.manifest.provenance.profile_fingerprint.clone(),
         command_id: command_id.to_owned(),
-        trace_id: request_id.to_owned(),
+        trace_id: format!(
+            "fsnow:{}:{request_id}",
+            if export_max_rows.is_some() {
+                "export.run"
+            } else {
+                "query.run"
+            },
+        ),
     };
     let columns: Vec<_> = dataset
         .snapshot
@@ -296,9 +333,12 @@ fn plan_dataset_for(
         .into_iter()
         .cloned()
         .collect();
-    let result_byte_cap =
+    let result_byte_cap = crate::query_options::planned_result_byte_cap(
         crate::query_options::result_byte_cap(&profile, export_max_rows.is_some())
-            .map_err(|error| usage(error.message))?;
+            .map_err(&failure)?,
+        options.result_byte_cap,
+    )
+    .map_err(&failure)?;
     let planner_cx = franken_snowflake_core::capabilities::current_planner_cx();
     let plan = plan_dataset_query_with_byte_cap(
         &planner_cx,
@@ -324,6 +364,12 @@ fn plan_dataset_for(
         dataset,
         profile,
         export_max_rows,
+        settings,
+        execution_command_id: if export_max_rows.is_some() {
+            "export.run"
+        } else {
+            "query.run"
+        },
     })
 }
 
@@ -353,7 +399,30 @@ pub fn plan_json(planned: &PlannedDataset) -> Vec<(&'static str, Json)> {
         ("plan_id", json_string(plan.plan_id.clone())),
         ("sql", json_string(plan.sql.clone())),
         ("bindings", json_object_owned(bindings)),
-        ("guardrails", Json::from_value(&plan.guardrails)),
+        (
+            "session",
+            Json::from_value(&planned.settings.session_json()),
+        ),
+        (
+            "guardrails",
+            Json::from_value(&serde_json::json!({
+                "statement_timeout_seconds": plan.guardrails.statement_timeout_seconds,
+                "statement_timeout_source": planned.settings.statement_timeout_source,
+                "result_row_cap": plan.guardrails.result_row_cap,
+                "result_byte_cap": plan.guardrails.result_byte_cap,
+                "query_tag": planned.settings.query_tag_policy.for_request(
+                    planned.execution_command_id, "<request_id>",
+                ),
+            })),
+        ),
+        (
+            "query_tag_policy",
+            Json::from_value(
+                &planned
+                    .settings
+                    .query_tag_json(planned.execution_command_id),
+            ),
+        ),
         ("pushdown", Json::from_value(&plan.pushdown)),
         (
             "planner_warnings",
@@ -401,6 +470,7 @@ pub fn dataset_plan_outcome(
     format: OutputFormat,
     request_id: String,
     spec: DatasetQuerySpec,
+    options: &QueryRunOptions,
 ) -> Outcome {
     let planned = match plan_dataset(
         format,
@@ -408,6 +478,7 @@ pub fn dataset_plan_outcome(
         "fsnow.query.plan.v1",
         &request_id,
         &spec,
+        options,
     ) {
         Ok(planned) => planned,
         Err(outcome) => return outcome,
@@ -415,7 +486,7 @@ pub fn dataset_plan_outcome(
     let mut data = plan_json(&planned);
     data.push(("provider_network", Json::Bool(false)));
     data.push(("will_submit", Json::Bool(false)));
-    let run_command = run_command_for(&spec, &planned.profile);
+    let run_command = run_command_for(&spec, &planned.profile, options);
     let mut envelope = base_envelope(
         true,
         "success",
@@ -440,7 +511,11 @@ pub fn dataset_plan_outcome(
 }
 
 /// The copy-pasteable `query run --dataset ...` form of a spec.
-pub fn run_command_for(spec: &DatasetQuerySpec, profile: &str) -> String {
+pub fn run_command_for(
+    spec: &DatasetQuerySpec,
+    profile: &str,
+    options: &QueryRunOptions,
+) -> String {
     let mut command = format!(
         "franken-snowflake query run --profile {} --dataset {}",
         crate::shell_argument(profile),
@@ -452,6 +527,10 @@ pub fn run_command_for(spec: &DatasetQuerySpec, profile: &str) -> String {
         ("--to", &spec.to),
         ("--as-of", &spec.as_of),
         ("--limit", &spec.limit),
+        ("--role", &options.role),
+        ("--warehouse", &options.warehouse),
+        ("--statement-timeout", &options.statement_timeout),
+        ("--query-tag", &options.query_tag),
     ] {
         if let Some(value) = value {
             command.push_str(&format!(" {flag} {}", crate::shell_argument(value)));
@@ -496,7 +575,7 @@ mod tests {
             limit: Some("10".to_string()),
             ..DatasetQuerySpec::default()
         };
-        let cmd = run_command_for(&spec, "prod");
+        let cmd = run_command_for(&spec, "prod", &QueryRunOptions::default());
         assert!(cmd.contains("--entity 'CUSTOMER 123'"), "cmd: {cmd}");
         assert!(cmd.contains("--as-of '2026-09-04 12:34:56'"), "cmd: {cmd}");
         assert!(cmd.contains("--limit 10"), "cmd: {cmd}");
@@ -536,7 +615,7 @@ mod tests {
                 limit: Some("10".to_owned()),
                 ..DatasetQuerySpec::default()
             };
-            let command = run_command_for(&spec, &profile);
+            let command = run_command_for(&spec, &profile, &QueryRunOptions::default());
             assert_eq!(
                 crate::tests::shell_command_arguments(&command)?,
                 vec![
