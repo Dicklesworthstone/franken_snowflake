@@ -217,7 +217,7 @@ pub fn build_snapshot_from_information_schema(
             &tables.tables,
             &table_rows,
             &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
-        ),
+        ) && complete_table_identities(input, &table_rows),
         columns_complete: Some(
             complete_information_schema_listing(
                 &tables.columns,
@@ -230,9 +230,7 @@ pub fn build_snapshot_from_information_schema(
                     "DATA_TYPE",
                     "ORDINAL_POSITION",
                 ],
-            ) && column_rows.iter().all(|row| {
-                parse_u32(row.get("ORDINAL_POSITION")).is_some_and(|ordinal| ordinal > 0)
-            }),
+            ) && complete_column_identities(input, &column_rows),
         ),
     });
     snapshot.operators = built_in_operator_catalog();
@@ -373,13 +371,20 @@ fn complete_information_schema_listing(
     rows: &[InformationSchemaRow],
     required_fields: &[&str],
 ) -> bool {
+    let columns = &statement.result_set.result_set_meta_data.row_type;
+    let headers = columns
+        .iter()
+        .map(|column| normalize_key(&column.name))
+        .collect::<BTreeSet<_>>();
     !statement.is_partial()
         && usize::try_from(statement.result_set.total_rows()).ok() == Some(rows.len())
+        && statement.rows.iter().all(|row| row.len() == columns.len())
+        // Row decoding stores normalized labels in a map. Duplicate labels,
+        // including optional metadata, must not silently overwrite evidence.
+        && headers.len() == columns.len()
+        && !headers.contains("")
         && required_fields.iter().all(|name| {
-            statement
-                .result_set
-                .result_set_meta_data
-                .row_type
+            columns
                 .iter()
                 .filter(|column| column.name.eq_ignore_ascii_case(name))
                 .count()
@@ -390,6 +395,50 @@ fn complete_information_schema_listing(
                 .iter()
                 .all(|name| row.get(name).is_some_and(|value| !value.is_empty()))
         })
+}
+
+/// A complete source must honor the same exact scope used to build its SQL.
+/// Filtering an unexpected object out of the useful partial inventory does not
+/// establish that the requested object was absent from Snowflake.
+fn scoped_table_identity<'a>(
+    input: &CatalogDiscoveryInput,
+    row: &'a InformationSchemaRow,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let database = row.get("TABLE_CATALOG")?;
+    let schema = row.get("TABLE_SCHEMA")?;
+    let object = row.get("TABLE_NAME")?;
+    if database.is_empty() || schema.is_empty() || object.is_empty() {
+        return None;
+    }
+    in_scope(input, database, schema, object).then_some((database, schema, object))
+}
+
+fn complete_table_identities(input: &CatalogDiscoveryInput, rows: &[InformationSchemaRow]) -> bool {
+    let mut identities = BTreeSet::new();
+    rows.iter().all(|row| {
+        scoped_table_identity(input, row).is_some_and(|identity| identities.insert(identity))
+    })
+}
+
+fn complete_column_identities(
+    input: &CatalogDiscoveryInput,
+    rows: &[InformationSchemaRow],
+) -> bool {
+    let mut names = BTreeSet::new();
+    let mut ordinals = BTreeSet::new();
+    rows.iter().all(|row| {
+        let (Some(object), Some(column), Some(ordinal)) = (
+            scoped_table_identity(input, row),
+            row.get("COLUMN_NAME").filter(|name| !name.is_empty()),
+            parse_u32(row.get("ORDINAL_POSITION")).filter(|ordinal| *ordinal > 0),
+        ) else {
+            return false;
+        };
+        // Exact quoted names are distinct. Ordinals need not be contiguous
+        // (for example after schema changes), but one slot cannot name two
+        // columns and one exact column cannot occupy two slots.
+        names.insert((object, column)) && ordinals.insert((object, ordinal))
+    })
 }
 
 pub(crate) fn rows_from_completed(completed: &CompletedStatement) -> Vec<InformationSchemaRow> {
@@ -964,7 +1013,38 @@ mod tests {
         input.database = Some("database.with.dots".to_owned());
         input.schema = Some("*".to_owned());
         input.object = Some("*".to_owned());
-        let snapshot = build_snapshot_from_information_schema(&input, &fixture_tables());
+        let mut tables = fixture_tables();
+        tables.tables = completed_statement(
+            "quoted-table-scope",
+            &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
+            vec![vec![
+                input.database.as_deref(),
+                input.schema.as_deref(),
+                input.object.as_deref(),
+            ]],
+        );
+        tables.columns = completed_statement(
+            "quoted-column-scope",
+            &[
+                "TABLE_CATALOG",
+                "TABLE_SCHEMA",
+                "TABLE_NAME",
+                "COLUMN_NAME",
+                "DATA_TYPE",
+                "ORDINAL_POSITION",
+            ],
+            vec![vec![
+                input.database.as_deref(),
+                input.schema.as_deref(),
+                input.object.as_deref(),
+                Some("ID"),
+                Some("NUMBER"),
+                Some("1"),
+            ]],
+        );
+        let snapshot = build_snapshot_from_information_schema(&input, &tables);
+        assert_eq!(snapshot.datasets.len(), 1);
+        assert_eq!(snapshot.columns.len(), 1);
         assert_eq!(
             snapshot.discovery_scope,
             Some(CatalogDiscoveryScope {
@@ -975,6 +1055,141 @@ mod tests {
                 columns_complete: Some(true),
             })
         );
+    }
+
+    #[test]
+    fn out_of_scope_table_results_cannot_falsely_remove_known_datasets() {
+        let input = fixture_input();
+        let base = build_snapshot_from_information_schema(&input, &fixture_tables());
+        for (position, unexpected) in [(0, "OTHER_DB"), (1, "OTHER_SCHEMA")] {
+            let mut tables = fixture_tables();
+            for row in &mut tables.tables.rows {
+                row[position] = Some(unexpected.to_owned());
+            }
+            let target = build_snapshot_from_information_schema(&input, &tables);
+            assert!(target.datasets.is_empty());
+            let diff = target.diff_from(&base);
+            assert!(diff.datasets_removed.is_empty());
+            assert!(!diff.is_breaking());
+            assert_eq!(diff.summary.unverified_differences, base.datasets.len());
+            assert!(matches!(target.discovery_scope, Some(scope)
+                if !scope.tables_complete && scope.columns_complete == Some(true)));
+        }
+
+        let mut object_input = input;
+        object_input.object = Some("EVENTS".to_owned());
+        // A response containing V_EVENTS does not honor the exact object filter.
+        let target = build_snapshot_from_information_schema(&object_input, &fixture_tables());
+        assert_eq!(target.datasets.len(), 1, "retain useful in-scope rows");
+        assert!(matches!(target.discovery_scope, Some(scope)
+            if !scope.tables_complete && scope.columns_complete == Some(false)));
+    }
+
+    #[test]
+    fn duplicate_table_identities_and_malformed_layouts_are_incomplete() {
+        for case in 0..4 {
+            let mut tables = fixture_tables();
+            match case {
+                0 => {
+                    tables.tables.rows.push(tables.tables.rows[0].clone());
+                    tables.tables.result_set.result_set_meta_data.num_rows += 1;
+                }
+                1 => {
+                    // Even a missing optional COMMENT cell invalidates the layout.
+                    tables.tables.rows[0].pop();
+                }
+                2 => tables.tables.rows[0].push(Some("unmapped".to_owned())),
+                _ => {
+                    tables
+                        .tables
+                        .result_set
+                        .result_set_meta_data
+                        .row_type
+                        .push(column_type("comment"));
+                    for row in &mut tables.tables.rows {
+                        row.push(Some("conflicting comment".to_owned()));
+                    }
+                }
+            }
+            for reverse in [false, true] {
+                if reverse {
+                    tables.tables.rows.reverse();
+                }
+                let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+                assert!(!snapshot.datasets.is_empty(), "retain partial inventory");
+                assert!(
+                    matches!(snapshot.discovery_scope, Some(scope) if !scope.tables_complete),
+                    "malformed table source was authoritative: case={case}, reverse={reverse}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_column_identities_slots_and_scopes_cannot_authorize_queries() {
+        for case in 0..8 {
+            let mut tables = fixture_tables();
+            match case {
+                0 => tables.columns.rows[0][3] = Some("ENTITY_ID".to_owned()),
+                1 => tables.columns.rows[0][4] = Some("1".to_owned()),
+                2 => {
+                    tables.columns.rows.push(tables.columns.rows[0].clone());
+                    tables.columns.result_set.result_set_meta_data.num_rows += 1;
+                }
+                3 => tables.columns.rows[0][0] = Some("OTHER_DB".to_owned()),
+                4 => tables.columns.rows[0][1] = Some("OTHER_SCHEMA".to_owned()),
+                5 => {
+                    tables.columns.rows[0].pop();
+                }
+                6 => tables.columns.rows[0].push(Some("unmapped".to_owned())),
+                _ => {
+                    tables
+                        .columns
+                        .result_set
+                        .result_set_meta_data
+                        .row_type
+                        .push(column_type("is_nullable"));
+                    for row in &mut tables.columns.rows {
+                        row.push(Some("NO".to_owned()));
+                    }
+                }
+            }
+            for reverse in [false, true] {
+                if reverse {
+                    tables.columns.rows.reverse();
+                }
+                let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+                assert_eq!(snapshot.datasets.len(), 2);
+                assert!(
+                    matches!(snapshot.discovery_scope, Some(scope)
+                        if scope.tables_complete && scope.columns_complete == Some(false)),
+                    "malformed columns authorized a schema: case={case}, reverse={reverse}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_case_distinct_columns_and_noncontiguous_ordinals_remain_complete() {
+        let mut tables = fixture_tables();
+        tables.columns.rows[0][3] = Some("Entity_Id".to_owned());
+        tables.columns.rows[0][4] = Some("3".to_owned());
+        let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+        assert_eq!(snapshot.columns.len(), 3);
+        assert!(
+            snapshot
+                .columns
+                .iter()
+                .any(|column| column.column == "ENTITY_ID")
+        );
+        assert!(
+            snapshot
+                .columns
+                .iter()
+                .any(|column| column.column == "Entity_Id")
+        );
+        assert!(matches!(snapshot.discovery_scope, Some(scope)
+            if scope.tables_complete && scope.columns_complete == Some(true)));
     }
 
     #[test]

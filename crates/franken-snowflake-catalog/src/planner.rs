@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use franken_snowflake_cache::ContentAddress;
 use franken_snowflake_core::error::SnowflakeErrorCode;
 use franken_snowflake_core::guardrails::{
     DEFAULT_MAX_RESULT_BYTES, DEFAULT_MAX_RESULT_ROWS, QueryPlanGuard, QuerySafetyLimits,
@@ -1317,35 +1318,15 @@ fn plan_id(
     manifest: &DatasetManifest,
     request: &DatasetQueryRequest,
 ) -> String {
-    let mut normalized = String::new();
-    normalized.push_str(sql);
-    normalized.push('|');
-    normalized.push_str(&request.profile_fingerprint);
-    normalized.push('|');
-    normalized.push_str(&manifest.id);
-    normalized.push('|');
-    normalized.push_str(&request.from.clone().unwrap_or_default());
-    normalized.push('|');
-    normalized.push_str(&request.to.clone().unwrap_or_default());
-    normalized.push('|');
-    normalized.push_str(&request.as_of.clone().unwrap_or_default());
-    normalized.push('|');
-    normalized.push_str(&guardrails.statement_timeout_seconds.to_string());
-    normalized.push('|');
-    normalized.push_str(&guardrails.result_row_cap.to_string());
-    normalized.push('|');
-    normalized.push_str(&guardrails.result_byte_cap.to_string());
-    normalized.push('|');
-    normalized.push_str(&guardrails.query_tag);
-    for (position, binding) in bindings {
-        normalized.push('|');
-        normalized.push_str(position);
-        normalized.push(':');
-        normalized.push_str(&binding.binding_type);
-        normalized.push('=');
-        normalized.push_str(&binding.value);
-    }
-    format!("plan:{:016x}", fnv1a64(normalized.as_bytes()))
+    query_plan_identity(
+        "dataset",
+        sql,
+        bindings,
+        guardrails,
+        &request.profile_fingerprint,
+        request.warehouse.as_deref(),
+        Some(&manifest.id),
+    )
 }
 
 fn raw_plan_id(
@@ -1354,36 +1335,64 @@ fn raw_plan_id(
     guardrails: &PlanGuardrails,
     request: &RawSqlPlanRequest,
 ) -> String {
-    let mut normalized = String::new();
-    normalized.push_str(sql);
-    normalized.push('|');
-    normalized.push_str(&request.profile_fingerprint);
-    normalized.push_str("|raw|");
-    normalized.push_str(&guardrails.statement_timeout_seconds.to_string());
-    normalized.push('|');
-    normalized.push_str(&guardrails.result_row_cap.to_string());
-    normalized.push('|');
-    normalized.push_str(&guardrails.result_byte_cap.to_string());
-    normalized.push('|');
-    normalized.push_str(&guardrails.query_tag);
-    for (position, binding) in bindings {
-        normalized.push('|');
-        normalized.push_str(position);
-        normalized.push(':');
-        normalized.push_str(&binding.binding_type);
-        normalized.push('=');
-        normalized.push_str(&binding.value);
-    }
-    format!("plan:{:016x}", fnv1a64(normalized.as_bytes()))
+    query_plan_identity(
+        "raw_sql",
+        sql,
+        bindings,
+        guardrails,
+        &request.profile_fingerprint,
+        request.warehouse.as_deref(),
+        None,
+    )
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+/// Cache and receipt keys must distinguish exact execution inputs. Delimiters
+/// alone are not framing: a value containing `|2:TEXT=` used to move bytes
+/// between two bindings without changing the identity. Length-prefix every
+/// component and use the same cryptographic digest as persisted artifacts.
+/// The version separates this identity from older, ambiguous plan keys, which
+/// remain readable under their original ids and must never seed a new plan.
+fn query_plan_identity(
+    mode: &str,
+    sql: &str,
+    bindings: &BTreeMap<String, TypedBinding>,
+    guardrails: &PlanGuardrails,
+    profile_fingerprint: &str,
+    warehouse: Option<&str>,
+    dataset_id: Option<&str>,
+) -> String {
+    let mut identity = Vec::new();
+    // Dataset windows and predicates already appear in exact SQL or typed
+    // bindings; keeping their request spellings separately is unnecessary.
+    for part in [
+        "franken_snowflake.query_plan.v2",
+        mode,
+        sql,
+        profile_fingerprint,
+        if warehouse.is_some() { "some" } else { "none" },
+        warehouse.unwrap_or_default(),
+        if dataset_id.is_some() { "some" } else { "none" },
+        dataset_id.unwrap_or_default(),
+        &guardrails.statement_timeout_seconds.to_string(),
+        &guardrails.result_row_cap.to_string(),
+        &guardrails.result_byte_cap.to_string(),
+        &guardrails.query_tag,
+        &bindings.len().to_string(),
+    ] {
+        push_plan_identity_part(&mut identity, part);
     }
-    hash
+    for (position, binding) in bindings {
+        push_plan_identity_part(&mut identity, position);
+        push_plan_identity_part(&mut identity, &binding.binding_type);
+        push_plan_identity_part(&mut identity, &binding.value);
+    }
+    format!("plan:{}", ContentAddress::blake3(&identity).digest_hex)
+}
+
+fn push_plan_identity_part(identity: &mut Vec<u8>, value: &str) {
+    identity.extend_from_slice(value.len().to_string().as_bytes());
+    identity.push(b':');
+    identity.extend_from_slice(value.as_bytes());
 }
 
 impl From<PredicateRefusal> for PlanRefusal {
@@ -1399,6 +1408,9 @@ impl From<PredicateRefusal> for PlanRefusal {
 
 #[cfg(test)]
 mod tests {
+    use franken_snowflake_cache::{
+        CacheBackend, ContentAddress, InMemoryCache, QueryReceiptRecord, VerifiedPayload,
+    };
     use serde_json::json;
 
     use super::*;
@@ -2572,6 +2584,110 @@ role = "time_index"
             assert!(line.contains("\"event\":\"query_plan\""));
             assert!(line.contains("\"outcome\":\"ok\""));
             assert!(line.contains("\"plan_id\""));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_predicate_values_cannot_alias_cached_query_receipts() -> Result<(), String> {
+        let plan = |left: &str, right: &str| {
+            let mut request = base_dataset_request(Some(100));
+            request.filter = Some(PredicateAst::Compound(CompoundPredicate {
+                and: vec![
+                    PredicateAst::Leaf(LeafPredicate::new("ENTITY_ID", "eq", json!(left))),
+                    PredicateAst::Leaf(LeafPredicate::new("ENTITY_ID", "neq", json!(right))),
+                ],
+                ..CompoundPredicate::default()
+            }));
+            plan_dataset_query(
+                &fixture_manifest("events_daily"),
+                &fixture_columns("events_daily"),
+                &built_in_operator_catalog(),
+                &request,
+            )
+            .map_err(|refusals| format!("predicate was refused: {refusals:?}"))
+        };
+
+        // Both pairs used to become exactly the same |position:type=value
+        // byte sequence, not merely the same hash by statistical chance.
+        let left = plan("a|2:TEXT=b", "c")?;
+        let right = plan("a", "b|2:TEXT=c")?;
+        assert_eq!(left.sql, right.sql);
+        assert_ne!(left.bindings, right.bindings);
+
+        let cache = InMemoryCache::new();
+        for (index, planned) in [&left, &right].into_iter().enumerate() {
+            let query_id = format!("query-{index}");
+            let canonical = json!({"snowflake_query_id": query_id}).to_string();
+            cache
+                .append_query_receipt(QueryReceiptRecord {
+                    receipt_id: format!("receipt-{index}"),
+                    plan_id: planned.plan_id.clone(),
+                    profile_id: "demo".to_owned(),
+                    command_id: format!("command-{index}"),
+                    trace_id: format!("trace-{index}"),
+                    outcome_kind: "ok".to_owned(),
+                    receipt_state: "completed".to_owned(),
+                    statement_handle: Some(query_id.clone()),
+                    snowflake_query_id: Some(query_id),
+                    request_id: None,
+                    row_count: Some(1),
+                    receipt: VerifiedPayload {
+                        address: ContentAddress::blake3(canonical.as_bytes()),
+                        canonical,
+                    },
+                    created_at_ms: index as u64,
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        for (index, planned) in [&left, &right].into_iter().enumerate() {
+            let receipt = cache
+                .latest_successful_receipt(&planned.plan_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "query receipt was lost".to_owned())?;
+            assert_eq!(receipt.snowflake_query_id, Some(format!("query-{index}")));
+        }
+        assert_ne!(left.plan_id, right.plan_id);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_plan_identity_frames_sql_and_profile_independently() -> Result<(), String> {
+        // Terminal comments keep these queries read-only while making the old
+        // SQL|profile serialization identical across the two request contexts.
+        let mut first = base_raw_request("SELECT 1 LIMIT 1 --|profile");
+        first.profile_fingerprint = "suffix".to_owned();
+        let mut second = base_raw_request("SELECT 1 LIMIT 1 --");
+        second.profile_fingerprint = "profile|suffix".to_owned();
+        let first = plan_raw_sql_dry_run(&first).map_err(|e| format!("{e:?}"))?;
+        let second = plan_raw_sql_dry_run(&second).map_err(|e| format!("{e:?}"))?;
+        assert_ne!(first.sql, second.sql);
+        assert_ne!(first.plan_id, second.plan_id);
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_warehouse_changes_dataset_and_raw_plan_identity() -> Result<(), String> {
+        let mut dataset_request = base_dataset_request(Some(100));
+        let mut raw_request = base_raw_request("SELECT 1 LIMIT 100");
+        let mut dataset_ids = std::collections::BTreeSet::new();
+        let mut raw_ids = std::collections::BTreeSet::new();
+        for warehouse in [None, Some("COMPUTE_A"), Some("COMPUTE_B")] {
+            dataset_request.warehouse = warehouse.map(str::to_owned);
+            raw_request.warehouse = warehouse.map(str::to_owned);
+            let dataset = plan_dataset_query(
+                &fixture_manifest("events_daily"),
+                &fixture_columns("events_daily"),
+                &built_in_operator_catalog(),
+                &dataset_request,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let raw = plan_raw_sql_dry_run(&raw_request).map_err(|e| format!("{e:?}"))?;
+            assert!(
+                dataset_ids.insert(dataset.plan_id),
+                "dataset warehouse omitted"
+            );
+            assert!(raw_ids.insert(raw.plan_id), "raw warehouse omitted");
         }
         Ok(())
     }
