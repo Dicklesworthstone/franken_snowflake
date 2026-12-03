@@ -2248,14 +2248,20 @@ pub fn export_run_outcome(
         |planned| planned.profile.clone(),
     );
     let fail = |error: &SnowflakeError| {
-        failure_outcome(
+        let mut outcome = failure_outcome(
             format,
             "export.run",
             "fsnow.export.run.v1",
             request_id.clone(),
             profile.clone(),
             error,
-        )
+        );
+        if let Body::Envelope { envelope, .. } = &mut outcome.body
+            && let Json::Object(data) = &mut envelope.data
+        {
+            data.push(("artifact_published".to_owned(), Json::Bool(false)));
+        }
+        outcome
     };
     let usage = |message: &str| SnowflakeError::new(SnowflakeErrorCode::UsageError, message);
     if profile.is_empty() {
@@ -2427,6 +2433,9 @@ pub fn export_run_outcome(
             },
         );
     }
+    // A completed download still needs serialization, disk sync, and atomic
+    // publication. Keep cancellation active through those local side effects.
+    let _in_flight = InFlight::enter();
     let created_at_ms = local_store::now_unix_ms();
     let target_label = redact(&out_path).into_owned();
     let text_format = match export_format {
@@ -2623,11 +2632,17 @@ pub fn export_run_outcome(
                 ));
             }
         };
-        if let Err(error) = crate::export_path::write_artifact(&target, &artifact.bytes) {
-            return fail(&SnowflakeError::new(
-                SnowflakeErrorCode::Internal,
-                format!("could not write {target_label}: {error}"),
-            ));
+        if let Err(error) =
+            export_fetch::write_artifact(&target, &artifact.bytes, &target_label)
+        {
+            return with_terminal_receipt(
+                fail(&error),
+                "export.run",
+                &conn,
+                &request_id,
+                &sql,
+                &error,
+            );
         }
         (rows, artifact.receipt, artifact.log_line)
     };
@@ -2639,6 +2654,7 @@ pub fn export_run_outcome(
         &rows,
         "export_written",
         serde_json::json!({
+            "artifact_published": true,
             "format": export_format,
             "compression": compression_label,
             "export_id": receipt.export_id,
@@ -2701,6 +2717,7 @@ pub fn export_run_outcome(
             ),
             ("row_count", Json::Number(rows.total_rows)),
             ("streamed", Json::Bool(streamed)),
+            ("artifact_published", Json::Bool(true)),
             (
                 "max_rows",
                 Json::Number(i64::try_from(max_rows).unwrap_or(i64::MAX)),
@@ -3252,9 +3269,7 @@ fn stream_text_export(
             "the text export did not receive the complete result; no artifact was published",
         ));
     }
-    if passive {
-        export_fetch::publication_checkpoint(deadline)?;
-    }
+    export_fetch::publication_checkpoint(deadline)?;
     let (file, receipt, log_line) = writer
         .finish(target_label.to_owned(), created_at_ms)
         .map_err(|error| {
@@ -3263,16 +3278,7 @@ fn stream_text_export(
                 format!("local export failed: {error}"),
             )
         })?;
-    if passive {
-        export_fetch::commit_artifact(file, deadline, target_label)?;
-    } else {
-        file.commit().map_err(|message| {
-            SnowflakeError::new(
-                SnowflakeErrorCode::Internal,
-                format!("could not write {target_label}: {message}"),
-            )
-        })?;
-    }
+    export_fetch::commit_artifact(file, deadline, target_label)?;
     Ok((rows, receipt, log_line))
 }
 

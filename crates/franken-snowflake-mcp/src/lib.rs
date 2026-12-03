@@ -1820,7 +1820,9 @@ mod fastmcp_surface {
             // shared CLI checks cancellation before either boundary.
             let completed_effect = match self.verb {
                 ReadVerb::QuerySubmit => successful_submit_handoff(&output),
-                ReadVerb::ExportFetch => successful_export_publication(&output),
+                ReadVerb::ExportRun | ReadVerb::ExportFetch => {
+                    successful_export_publication(self.verb, &output)
+                }
                 _ => false,
             };
             if !completed_effect {
@@ -2127,7 +2129,12 @@ mod fastmcp_surface {
             })
     }
 
-    fn successful_export_publication(output: &CliContractOutput) -> bool {
+    fn successful_export_publication(verb: ReadVerb, output: &CliContractOutput) -> bool {
+        let (command_id, output_contract_id) = match verb {
+            ReadVerb::ExportRun => ("export.run", "fsnow.export.run.v1"),
+            ReadVerb::ExportFetch => ("export.fetch", "fsnow.export.fetch.v1"),
+            _ => return false,
+        };
         if output.exit_code != 0 {
             return false;
         }
@@ -2137,12 +2144,12 @@ mod fastmcp_surface {
         let data = &envelope["data"];
         let receipt = &data["export_receipt"];
         envelope["ok"] == true
-            && envelope["command_id"] == "export.fetch"
-            && envelope["output_contract_id"] == "fsnow.export.fetch.v1"
+            && envelope["command_id"] == command_id
+            && envelope["output_contract_id"] == output_contract_id
             && envelope["outcome_kind"] == "success"
             && data["artifact_published"] == true
-            && data["passive"] == true
-            && data["status"] == "completed"
+            && (verb != ReadVerb::ExportFetch
+                || (data["passive"] == true && data["status"] == "completed"))
             && envelope["statement_handle"].as_str().is_some_and(|handle| {
                 !handle.is_empty()
                     && handle.len() <= 128
@@ -2698,15 +2705,15 @@ mod fastmcp_surface {
             Ok(())
         }
 
-        #[test]
-        fn a_published_export_remains_deliverable_after_the_final_cancellation_boundary()
-        -> Result<(), String> {
+        fn published_export_envelope(passive: bool) -> Value {
             let digest = "d".repeat(64);
-            let published = json!({
-                "ok": true, "outcome_kind": "success", "command_id": "export.fetch",
-                "output_contract_id": "fsnow.export.fetch.v1", "statement_handle": "01b2-exported",
+            let mut envelope = json!({
+                "ok": true, "outcome_kind": "success",
+                "command_id": if passive { "export.fetch" } else { "export.run" },
+                "output_contract_id": if passive { "fsnow.export.fetch.v1" } else { "fsnow.export.run.v1" },
+                "statement_handle": "01b2-exported",
                 "data": {
-                    "artifact_published": true, "passive": true, "status": "completed",
+                    "artifact_published": true,
                     "resolved_path": "/exports/result.csv",
                     "export_receipt": {
                         "export_id": format!("fsnow-export-{digest}"),
@@ -2714,51 +2721,128 @@ mod fastmcp_surface {
                     },
                 },
             });
-            let output = CliContractOutput {
-                exit_code: 0,
-                stdout: published.to_string(),
-                stderr: None,
-            };
-            assert!(successful_export_publication(&output));
-            let content = cli_output_to_mcp_result(ReadVerb::ExportFetch, output)
-                .map_err(|error| format!("{error:?}"))?;
-            assert_eq!(
-                serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
-                published.to_string()
-            );
-            for (pointer, value) in [
-                ("/ok", json!(false)),
-                ("/outcome_kind", json!("cancelled")),
-                ("/command_id", json!("export.run")),
-                ("/output_contract_id", json!("fsnow.query.fetch.v1")),
-                ("/statement_handle", json!("../invalid")),
-                ("/data/artifact_published", json!(false)),
-                ("/data/passive", json!(false)),
-                ("/data/status", json!("running")),
-                ("/data/resolved_path", Value::Null),
-                ("/data/export_receipt", Value::Null),
-                (
-                    "/data/export_receipt/content_address/digest_hex",
-                    json!("invalid"),
-                ),
-                ("/data/export_receipt/export_id", json!("mismatched-id")),
-            ] {
-                let mut envelope = published.clone();
-                *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
-                assert!(
-                    !successful_export_publication(&CliContractOutput {
-                        exit_code: 0,
-                        stdout: envelope.to_string(),
-                        stderr: None,
-                    }),
-                    "{pointer}"
-                );
+            if passive {
+                envelope["data"]["passive"] = json!(true);
+                envelope["data"]["status"] = json!("completed");
             }
-            assert!(!successful_export_publication(&CliContractOutput {
-                exit_code: 130,
-                stdout: published.to_string(),
-                stderr: None,
-            }));
+            envelope
+        }
+
+        #[test]
+        fn a_published_export_remains_deliverable_after_the_final_cancellation_boundary()
+        -> Result<(), String> {
+            for verb in [ReadVerb::ExportRun, ReadVerb::ExportFetch] {
+                let published = published_export_envelope(verb == ReadVerb::ExportFetch);
+                let output = CliContractOutput {
+                    exit_code: 0,
+                    stdout: published.to_string(),
+                    stderr: None,
+                };
+                assert!(successful_export_publication(verb, &output));
+                let other_verb = if verb == ReadVerb::ExportRun {
+                    ReadVerb::ExportFetch
+                } else {
+                    ReadVerb::ExportRun
+                };
+                assert!(!successful_export_publication(other_verb, &output));
+                let content = cli_output_to_mcp_result(verb, output)
+                    .map_err(|error| format!("{error:?}"))?;
+                assert_eq!(
+                    serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                    published.to_string()
+                );
+                for (pointer, value) in [
+                    ("/ok", json!(false)),
+                    ("/outcome_kind", json!("cancelled")),
+                    ("/command_id", json!("query.run")),
+                    ("/output_contract_id", json!("fsnow.query.fetch.v1")),
+                    ("/statement_handle", json!("../invalid")),
+                    ("/data/artifact_published", json!(false)),
+                    ("/data/resolved_path", Value::Null),
+                    ("/data/export_receipt", Value::Null),
+                    ("/data/export_receipt/content_address/algorithm", json!("sha256")),
+                    ("/data/export_receipt/content_address/byte_len", json!(-1)),
+                    (
+                        "/data/export_receipt/content_address/digest_hex",
+                        json!("invalid"),
+                    ),
+                    ("/data/export_receipt/export_id", json!("mismatched-id")),
+                ] {
+                    let mut envelope = published.clone();
+                    *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
+                    assert!(
+                        !successful_export_publication(verb, &CliContractOutput {
+                            exit_code: 0,
+                            stdout: envelope.to_string(),
+                            stderr: None,
+                        }),
+                        "{pointer}"
+                    );
+                }
+                if verb == ReadVerb::ExportFetch {
+                    for (field, value) in [("passive", json!(false)), ("status", json!("running"))] {
+                        let mut envelope = published.clone();
+                        envelope["data"][field] = value;
+                        assert!(!successful_export_publication(verb, &CliContractOutput {
+                            exit_code: 0,
+                            stdout: envelope.to_string(),
+                            stderr: None,
+                        }));
+                    }
+                }
+                assert!(!successful_export_publication(verb, &CliContractOutput {
+                    exit_code: 130,
+                    stdout: published.to_string(),
+                    stderr: None,
+                }));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn real_mcp_cancellation_retains_only_completed_export_publications() -> Result<(), String> {
+            for verb in [ReadVerb::ExportRun, ReadVerb::ExportFetch] {
+                for published in [false, true] {
+                    let runtime = mcp_runtime();
+                    let cx = runtime.request_cx_with_budget(fastmcp_rust::Budget::INFINITE);
+                    let context = McpContext::new(cx.clone(), 86753);
+                    let mut envelope = published_export_envelope(verb == ReadVerb::ExportFetch);
+                    envelope["data"]["artifact_published"] = json!(published);
+                    let expected = envelope.to_string();
+                    let output = CliContractOutput {
+                        exit_code: 0,
+                        stdout: expected.clone(),
+                        stderr: None,
+                    };
+                    let runner = Arc::new(move |_args: Vec<String>, cancel: CancelProbe| {
+                        assert!(!cancel());
+                        // Cancellation lands after the CLI has reached its
+                        // publication decision but before ReadTool returns.
+                        cx.cancel_with(
+                            franken_snowflake_core::cancel::CancelKind::User,
+                            Some("cancelled after export result"),
+                        );
+                        assert!(cancel());
+                        output.clone()
+                    });
+                    let arguments = if verb == ReadVerb::ExportRun {
+                        json!({"profile": "demo", "sql": "SELECT 1", "out": "result.csv"})
+                    } else {
+                        json!({"profile": "demo", "statement_handle": "01b2-exported", "out": "result.csv"})
+                    };
+                    let result = ReadTool::new(verb, runner).call(&context, arguments);
+                    assert!(context.checkpoint().is_err(), "cancellation must be real");
+                    if published {
+                        let content = result.map_err(|error| format!("{error:?}"))?;
+                        assert_eq!(
+                            serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                            expected,
+                        );
+                    } else {
+                        assert!(result.is_err(), "an unpublished result must remain cancelled");
+                    }
+                }
+            }
             Ok(())
         }
 

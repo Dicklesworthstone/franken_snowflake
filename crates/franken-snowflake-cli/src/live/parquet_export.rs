@@ -148,22 +148,11 @@ pub(super) fn stream_parquet_export(
             "the Parquet export did not receive the complete result; no artifact was published",
         ));
     }
-    if passive {
-        super::export_fetch::publication_checkpoint(deadline)?;
-    }
+    super::export_fetch::publication_checkpoint(deadline)?;
     let (file, receipt, log_line) = writer
         .finish(target_label.to_owned(), created_at_ms)
         .map_err(export_error)?;
-    if passive {
-        super::export_fetch::commit_artifact(file, deadline, target_label)?;
-    } else {
-        file.commit().map_err(|message| {
-            SnowflakeError::new(
-                SnowflakeErrorCode::Internal,
-                format!("could not write {target_label}: {message}"),
-            )
-        })?;
-    }
+    super::export_fetch::commit_artifact(file, deadline, target_label)?;
     Ok((rows, receipt, log_line))
 }
 

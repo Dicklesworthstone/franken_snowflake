@@ -159,6 +159,7 @@ fn confined_path(out: &str, root: &Path) -> Result<PathBuf, String> {
 ///
 /// # Errors
 /// A destination validation, write, sync or publication failure.
+#[cfg(test)]
 pub fn write_artifact(target: &ExportTarget, bytes: &[u8]) -> Result<(), String> {
     let mut artifact = open_artifact(target)?;
     franken_snowflake_export::ExportByteSink::write_chunk(&mut artifact, bytes)
@@ -167,7 +168,7 @@ pub fn write_artifact(target: &ExportTarget, bytes: &[u8]) -> Result<(), String>
 }
 
 /// A streaming export file (reality-check bead E5). Each attempt writes to a
-/// private temporary file beside the destination. Only [`ArtifactFile::commit`]
+/// private temporary file beside the destination. Only [`ArtifactFile::commit_with_checkpoint`]
 /// publishes completed bytes; dropping an attempt removes only its own temp.
 ///
 /// Without `--overwrite`, publication uses a hard link that atomically refuses
@@ -236,6 +237,7 @@ impl ArtifactFile {
     /// # Errors
     /// A flush, sync, destination validation or publication failure. Only this
     /// attempt's temp is removed on failure; an existing destination is retained.
+    #[cfg(test)]
     pub fn commit(self) -> Result<(), String> {
         self.commit_with_checkpoint(|| Ok(()))
     }

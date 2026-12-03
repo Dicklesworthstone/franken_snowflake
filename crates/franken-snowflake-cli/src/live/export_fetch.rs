@@ -399,8 +399,8 @@ pub(super) fn fetch_streaming<S: RowSink + 'static>(
     Ok((into_rows(completed, observed_stats, String::new()), sink))
 }
 
-/// Publication is the local side effect. Check cancellation and the remaining
-/// wait budget after serialization, immediately before its atomic rename.
+/// Publication is the local side effect for owned and passive exports. Check
+/// cancellation and any remaining wait budget before the atomic publication.
 /// A cancellation after this point must not erase a successful artifact receipt.
 pub(super) fn publication_checkpoint(deadline: Option<Instant>) -> Result<(), SnowflakeError> {
     let external = EXTERNAL_CANCEL.with(|slot| slot.borrow().clone());
@@ -424,7 +424,7 @@ pub(super) fn publication_checkpoint(deadline: Option<Instant>) -> Result<(), Sn
     match kind {
         Some(kind) => Err(SnowflakeError::cancelled(
             kind,
-            "export cancelled before artifact publication; the remote statement was not cancelled",
+            "export cancelled before artifact publication; no artifact was published",
         )),
         None => Ok(()),
     }
@@ -453,6 +453,26 @@ pub(super) fn commit_artifact(
             )
         })
     })
+}
+
+/// Materialized frame exports use the same cancellation boundary as streaming
+/// writers, including a final check after the complete file reaches disk.
+pub(super) fn write_artifact(
+    target: &crate::export_path::ExportTarget,
+    bytes: &[u8],
+    target_label: &str,
+) -> Result<(), SnowflakeError> {
+    publication_checkpoint(None)?;
+    let io_error = |message: String| {
+        SnowflakeError::new(
+            SnowflakeErrorCode::Internal,
+            format!("could not write {target_label}: {message}"),
+        )
+    };
+    let mut file = crate::export_path::open_artifact(target).map_err(io_error)?;
+    franken_snowflake_export::ExportByteSink::write_chunk(&mut file, bytes)
+        .map_err(|error| io_error(error.to_string()))?;
+    commit_artifact(file, None, target_label)
 }
 
 #[cfg(test)]
@@ -779,6 +799,129 @@ mod tests {
             assert_eq!(script.observations().len(), 1);
             assert!(script.submitted().is_empty());
             assert_eq!(std::fs::read(&out).unwrap(), b"previous artifact");
+            assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+        }
+    }
+
+    fn owned_export_cases() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("csv", "none"),
+            ("jsonl", "none"),
+            ("csv", "gzip"),
+            ("jsonl", "gzip"),
+            ("parquet", "snappy"),
+            ("parquet", "gzip"),
+            #[cfg(feature = "frankenpandas")]
+            ("frame", "none"),
+        ]
+    }
+
+    fn owned_spec(format: &str, compression: &str) -> ExportPlanSpec {
+        ExportPlanSpec {
+            profile: Some("owned_export".to_owned()),
+            sql: Some("SELECT id, name FROM events".to_owned()),
+            format: Some(format.to_owned()),
+            compression: Some(compression.to_owned()),
+            overwrite: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn owned_export_cancellation_preserves_destination_before_and_after_finalization() {
+        for &(format, compression) in owned_export_cases() {
+            for cancel_after in [0, 1] {
+                let directory = ExportDir::new();
+                let out = directory.0.join(format!("result.{format}"));
+                std::fs::write(&out, b"previous artifact").unwrap();
+                let script = install(
+                    "owned_export",
+                    None,
+                    None,
+                    vec![Ok(completed(
+                        "owned-ready",
+                        &[("ID", "INTEGER"), ("NAME", "TEXT")],
+                        &[vec![Some("1"), Some("alpha")], vec![Some("2"), None]],
+                    ))],
+                );
+                // Cancel once after downloading, then once only after writer
+                // finalization and disk sync, immediately before publication.
+                let checks = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&checks);
+                let env = envelope(with_external_cancel(
+                    Arc::new(move || counted.fetch_add(1, Ordering::SeqCst) >= cancel_after),
+                    || {
+                        export_run_outcome(
+                            OutputFormat::Json,
+                            format!("owned-cancel-{format}-{compression}-{cancel_after}"),
+                            owned_spec(format, compression),
+                            Some(out.display().to_string()),
+                            false,
+                        )
+                    },
+                ));
+                assert_eq!(checks.load(Ordering::SeqCst), cancel_after + 1);
+                assert_eq!(env["ok"], false, "{format}/{compression}: {env}");
+                assert_eq!(env["outcome_kind"], "cancelled", "{env}");
+                assert_eq!(env["data"]["artifact_published"], false, "{env}");
+                assert!(env["data"]["export_receipt"].is_null(), "{env}");
+                assert_eq!(script.submitted().len(), 1);
+                assert_eq!(script.request_ids().len(), 1);
+                assert!(script.observations().is_empty());
+                assert_eq!(std::fs::read(&out).unwrap(), b"previous artifact");
+                assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_exports_retain_verified_receipts_when_cancellation_follows_publication() {
+        for &(format, compression) in owned_export_cases() {
+            let directory = ExportDir::new();
+            let out = directory.0.join(format!("result.{format}"));
+            std::fs::write(&out, b"previous artifact").unwrap();
+            let script = install(
+                "owned_export",
+                None,
+                None,
+                vec![Ok(completed(
+                    "owned-published",
+                    &[("ID", "INTEGER"), ("NAME", "TEXT")],
+                    &[vec![Some("1"), Some("alpha")], vec![Some("2"), None]],
+                ))],
+            );
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_probe = Arc::clone(&cancelled);
+            let env = envelope(with_external_cancel(
+                Arc::new(move || cancel_probe.load(Ordering::SeqCst)),
+                || {
+                    let outcome = export_run_outcome(
+                        OutputFormat::Json,
+                        format!("owned-published-{format}-{compression}"),
+                        owned_spec(format, compression),
+                        Some(out.display().to_string()),
+                        false,
+                    );
+                    // The boundary has already committed the complete artifact.
+                    // A caller still needs its receipt when cancellation follows.
+                    cancelled.store(true, Ordering::SeqCst);
+                    outcome
+                },
+            ));
+            assert_eq!(env["ok"], true, "{format}/{compression}: {env}");
+            assert_eq!(env["outcome_kind"], "success", "{env}");
+            assert_eq!(env["data"]["artifact_published"], true, "{env}");
+            assert_eq!(env["data"]["overwrote"], true, "{env}");
+            assert_eq!(env["statement_handle"], "owned-published");
+            assert_eq!(script.submitted().len(), 1);
+            assert!(script.observations().is_empty());
+            let bytes = std::fs::read(&out).unwrap();
+            let receipt: ExportReceipt =
+                serde_json::from_value(env["data"]["export_receipt"].clone()).unwrap();
+            receipt.content_address.verify(&bytes).unwrap();
+            assert_eq!(receipt.row_count, Some(2));
+            assert_eq!(env["data"]["bytes_written"], bytes.len());
+            assert_ne!(bytes.as_slice(), b"previous artifact");
             assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
         }
     }
