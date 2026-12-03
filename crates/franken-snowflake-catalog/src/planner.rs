@@ -371,6 +371,16 @@ fn plan_dataset_query_bounded(
         .map(|column| (*column).clone())
         .collect::<Vec<_>>();
     let projection = resolve_projection(manifest, &dataset_columns, request, &mut refusals);
+    if projection.is_empty() && refusals.is_empty() {
+        refusals.push(PlanRefusal {
+            code: "FSNOW_COLUMN_UNKNOWN".to_owned(),
+            message: format!(
+                "dataset {:?} has no queryable columns; rescan its catalog before planning a query",
+                manifest.id
+            ),
+            did_you_mean: Vec::new(),
+        });
+    }
     validate_axes(manifest, &dataset_columns, request, &mut refusals);
 
     if let Some(predicate) = &request.filter
@@ -1796,6 +1806,33 @@ mod tests {
             assert_ne!(left.plan_id, right.plan_id);
         }
         Ok(())
+    }
+
+    #[test]
+    fn dataset_plan_refuses_an_empty_projection_without_discovery_flags() {
+        let mut manifest = fixture_manifest("events_daily");
+        manifest.fields.clear();
+        let request = base_dataset_request(Some(100));
+        let unrelated_columns = fixture_columns("another_dataset");
+        for columns in [&[][..], unrelated_columns.as_slice()] {
+            let planned =
+                plan_dataset_query(&manifest, columns, &built_in_operator_catalog(), &request);
+            assert!(
+                matches!(planned, Err(refusals) if refusals.iter().any(|refusal| {
+                    refusal.code == "FSNOW_COLUMN_UNKNOWN"
+                        && refusal.message.contains("no queryable columns")
+                }))
+            );
+        }
+        // A manifest without explicit field roles still projects its known
+        // columns normally; only a genuinely empty projection is refused.
+        let complete = plan_dataset_query(
+            &manifest,
+            &fixture_columns("events_daily"),
+            &built_in_operator_catalog(),
+            &request,
+        );
+        assert!(complete.is_ok());
     }
 
     #[test]

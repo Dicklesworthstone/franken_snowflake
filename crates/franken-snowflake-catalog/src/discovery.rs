@@ -230,7 +230,8 @@ pub fn build_snapshot_from_information_schema(
                     "DATA_TYPE",
                     "ORDINAL_POSITION",
                 ],
-            ) && complete_column_identities(input, &column_rows),
+            ) && complete_column_identities(input, &column_rows)
+                && complete_table_column_coverage(input, &table_rows, &column_rows),
         ),
     });
     snapshot.operators = built_in_operator_catalog();
@@ -439,6 +440,25 @@ fn complete_column_identities(
         // columns and one exact column cannot occupy two slots.
         names.insert((object, column)) && ordinals.insert((object, ordinal))
     })
+}
+
+/// TABLES and COLUMNS are read separately. A drop or visibility change between
+/// them can leave a known table without any column evidence even though each
+/// SQL result is complete. Keep that inventory, but do not authorize a query
+/// against its empty schema. Two empty listings still describe a complete scope.
+fn complete_table_column_coverage(
+    input: &CatalogDiscoveryInput,
+    table_rows: &[InformationSchemaRow],
+    column_rows: &[InformationSchemaRow],
+) -> bool {
+    let column_objects = column_rows
+        .iter()
+        .filter_map(|row| scoped_table_identity(input, row))
+        .collect::<BTreeSet<_>>();
+    table_rows
+        .iter()
+        .filter_map(|row| scoped_table_identity(input, row))
+        .all(|identity| column_objects.contains(&identity))
 }
 
 pub(crate) fn rows_from_completed(completed: &CompletedStatement) -> Vec<InformationSchemaRow> {
@@ -1295,8 +1315,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_complete_column_listing_is_recorded_as_complete() {
+    fn empty_complete_inventory_is_recorded_as_complete() {
         let mut tables = fixture_tables();
+        tables.tables = completed_statement(
+            "empty-tables",
+            &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
+            Vec::new(),
+        );
         tables.columns = completed_statement(
             "empty-columns",
             &[
@@ -1310,8 +1335,49 @@ mod tests {
             Vec::new(),
         );
         let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+        assert!(snapshot.datasets.is_empty());
+        assert!(snapshot.columns.is_empty());
         assert!(matches!(snapshot.discovery_scope, Some(scope)
-                if scope.columns_complete == Some(true)));
+                if scope.tables_complete && scope.columns_complete == Some(true)));
+    }
+
+    #[test]
+    fn tables_without_column_evidence_leave_columns_incomplete() {
+        for column_rows in [
+            Vec::new(),
+            vec![vec![
+                Some("DB"),
+                Some("PUBLIC"),
+                Some("EVENTS"),
+                Some("ENTITY_ID"),
+                Some("NUMBER"),
+                Some("1"),
+            ]],
+        ] {
+            let mut tables = fixture_tables();
+            tables.columns = completed_statement(
+                "columns-after-schema-change",
+                &[
+                    "TABLE_CATALOG",
+                    "TABLE_SCHEMA",
+                    "TABLE_NAME",
+                    "COLUMN_NAME",
+                    "DATA_TYPE",
+                    "ORDINAL_POSITION",
+                ],
+                column_rows,
+            );
+            let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
+            assert_eq!(snapshot.datasets.len(), 2, "retain the known inventory");
+            assert!(
+                snapshot
+                    .datasets
+                    .iter()
+                    .any(|dataset| dataset.fields.is_empty())
+            );
+            assert!(matches!(snapshot.discovery_scope, Some(scope)
+                if scope.tables_complete && scope.columns_complete == Some(false)));
+        }
     }
 
     #[test]

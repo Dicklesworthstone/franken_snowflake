@@ -1553,7 +1553,7 @@ fn append_base_catalog_gaps(snapshot: &mut CatalogSnapshot, tables: &CatalogDisc
         let detail = if truncated {
             "the base Information Schema source did not deliver every reported partition and row"
         } else {
-            "the base Information Schema source has missing or duplicate required headers, missing identities, or invalid column ordinals"
+            "the base Information Schema source has missing or duplicate required headers, missing identities, invalid column ordinals, or tables without column evidence"
         };
         snapshot.gaps.push(DiscoveryGap {
             source: source.to_owned(),
@@ -7657,6 +7657,78 @@ mod tests {
         );
         assert_eq!(script.submitted().len(), 7);
         assert_eq!(script.remaining(), 0);
+    }
+
+    #[test]
+    fn catalog_scan_without_columns_preserves_inventory_and_refuses_dataset_queries() {
+        let profile = "columns_disappeared";
+        let mut responses = information_schema_script();
+        // TABLES observed EVENTS; the table disappeared before COLUMNS and the
+        // later key discovery. Every individual response is otherwise complete.
+        for index in [1, 2] {
+            let statement = responses[index].as_mut().expect("fixture response");
+            statement.rows.clear();
+            statement.raw_partitions.clear();
+            statement.result_set.data.clear();
+            statement.result_set.result_set_meta_data.num_rows = 0;
+            for partition in &mut statement.result_set.result_set_meta_data.partition_info {
+                partition.row_count = 0;
+            }
+        }
+        let script = install(profile, None, None, responses);
+        let outcome = run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "columns-disappeared-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        );
+        assert_eq!(outcome.status, CoreExitCode::Findings);
+        let env = envelope(outcome);
+        assert_eq!(env["outcome_kind"], "partial_success", "{env}");
+        assert_eq!(env["data"]["dataset_count"], 1, "{env}");
+        assert_eq!(env["data"]["column_count"], 0, "{env}");
+        assert_eq!(env["data"]["discovery_scope"]["tables_complete"], true);
+        assert_eq!(env["data"]["discovery_scope"]["columns_complete"], false);
+        assert_catalog_receipt_outcome(&env, "partial_success", 1);
+        let (snapshot, _) = stored_stage_scan(profile);
+        assert_eq!(snapshot.datasets.len(), 1);
+        assert!(snapshot.gaps.iter().any(|gap| {
+            gap.source == "columns"
+                && gap.kind == DiscoveryGapKind::Unresolved
+                && gap.detail.contains("tables without column evidence")
+        }));
+        assert_eq!(script.remaining(), 0);
+        let spec = crate::dataset_mode::DatasetQuerySpec {
+            dataset_id: snapshot.datasets[0].id.clone(),
+            ..Default::default()
+        };
+        let query_script = install(profile, None, None, Vec::new());
+        for outcome in [
+            crate::dataset_mode::dataset_plan_outcome(
+                OutputFormat::Json,
+                "columns-disappeared-plan".to_owned(),
+                spec.clone(),
+                &QueryRunOptions::default(),
+            ),
+            run_dataset_query_outcome(
+                OutputFormat::Json,
+                "columns-disappeared-query".to_owned(),
+                spec,
+                &QueryRunOptions::default(),
+            ),
+        ] {
+            let refused = envelope(outcome);
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("incomplete column listing"))
+            );
+        }
+        assert!(query_script.submitted().is_empty());
     }
 
     #[test]
