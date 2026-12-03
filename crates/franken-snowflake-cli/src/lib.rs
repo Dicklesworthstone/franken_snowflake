@@ -603,13 +603,13 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.submit",
-        invocation: "franken-snowflake query submit [--profile <profile>] (--sql <sql> | --dataset <id>) [--entity <key>] [--from <date>] [--to <date>] [--select <columns>] [--filter <json>] [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
+        invocation: "franken-snowflake query submit [--profile <profile>] (--sql <sql> | --dataset <id>) [--entity <key>] [--from <date>] [--to <date>] [--as-of <instant>] [--select <columns>] [--filter <json>] [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
         output_contract_id: "fsnow.query.submit.v1",
-        description: "Submit one raw read or catalog dataset asynchronously and return its handle without polling or fetching results. Dataset mode preserves bound filters, source authority, and SQL row limits. Success means accepted handoff; use query status/fetch/cancel afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
+        description: "Submit one raw read or catalog dataset asynchronously and return its handle without polling or fetching results. Dataset mode preserves typed bindings, catalog provenance, server LIMIT and timeout. Success means accepted handoff; use query status/fetch/cancel or export fetch afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
         read_only: true,
         provider_network: true,
         mutates_local_state: true,
-        sensitive_output: false,
+        sensitive_output: true,
     },
     CommandSpec {
         id: "query.write",
@@ -3425,7 +3425,7 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                     "bindings_env",
                     "string",
                     false,
-                    "Env var holding typed positional bindings; values are never echoed (--bindings-env)",
+                    "Raw SQL only: env var holding typed positional bindings; dataset bindings come from its selection fields (--bindings-env)",
                 ),
                 input(
                     "query_tag",

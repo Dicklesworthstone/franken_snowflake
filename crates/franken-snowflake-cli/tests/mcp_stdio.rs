@@ -1,5 +1,5 @@
 //! Spawns the real binary as an MCP stdio server, performs the JSON-RPC
-//! handshake, lists the tools, calls two of them, and proves CLI/MCP parity:
+//! handshake, lists the tools, calls them, and proves CLI/MCP parity:
 //! the tool result is byte-for-byte the CLI envelope for the same verb
 //! (modulo the per-invocation request id and timing).
 #![cfg(feature = "mcp")]
@@ -85,6 +85,18 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"accepted-handle","profile":"demo","out":"download.parquet","format":"parquet","wait_timeout":120}}}"#,
         r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"catalog_databases","arguments":{"profile":"demo","limit":2}}}"#,
         r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"catalog_schemas","arguments":{"profile":"demo","database":"--json","from":"--toon"}}}"#,
+        r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","entity":"dataset-submit-bind-canary","from":"2024-01-01","to":"2024-01-31","as_of":"2024-02-01T00:00:00Z","select":"EVENT_DATE,VALUE","filter":"{\"column\":\"VALUE\",\"op\":\"gt\",\"value\":10}","limit":"7","role":"ANALYST","warehouse":"PLAN_WH","statement_timeout":23,"query_tag":"dataset-async-submit","require_live":true,"progress":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","bindings_env":"UNSET_DATASET_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","sql":"SELECT 1","bindings_env":"MISSING_ASYNC_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","bindings_env":"MISSING_ASYNC_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT 1","entity":"E1","bindings_env":"MISSING_ASYNC_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT 1","limit":"7","bindings_env":"MISSING_ASYNC_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","statement_timeout":"23"}}}"#,
+        r#"{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","limit":7}}}"#,
+        r#"{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","limit":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","filter":"{broken"}}}"#,
+        r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","select":","}}}"#,
+        r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","statement_timeout":0}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -97,7 +109,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 20 && std::time::Instant::now() < deadline {
+    while responses.len() < 32 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -116,8 +128,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        20,
-        "expected 20 responses, got {responses:?}"
+        32,
+        "expected 32 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -237,6 +249,48 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         let via_cli: serde_json::Value =
             serde_json::from_slice(&cli.stdout).expect("CLI catalog JSON");
         assert_eq!(stable(via_mcp), stable(via_cli));
+    }
+
+    let submit_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "query_submit")
+        .expect("query_submit tool")["inputSchema"];
+    for key in [
+        "sql",
+        "dataset_id",
+        "entity",
+        "from",
+        "to",
+        "as_of",
+        "select",
+        "filter",
+        "limit",
+    ] {
+        assert_eq!(submit_schema["properties"][key]["type"], "string", "{key}");
+    }
+    assert_eq!(
+        submit_schema["properties"]["statement_timeout"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        submit_schema["properties"]["statement_timeout"]["minimum"],
+        1
+    );
+    assert_eq!(
+        submit_schema["properties"]["statement_timeout"]["maximum"],
+        86_400
+    );
+    assert_eq!(submit_schema["additionalProperties"], false);
+    assert!(
+        !submit_schema["required"]
+            .as_array()
+            .is_some_and(|required| required
+                .iter()
+                .any(|key| key == "sql" || key == "dataset_id")),
+        "the source is selected per call: {submit_schema}"
+    );
+    for key in ["raw_cells", "allow_multiple_statements", "wait_timeout"] {
+        assert!(submit_schema["properties"].get(key).is_none(), "{key}");
     }
 
     // Parity: the tool result IS the CLI envelope for the same verb.
@@ -535,5 +589,131 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         let via_cli: serde_json::Value =
             serde_json::from_slice(&cli.stdout).expect("CLI export fetch JSON");
         assert_eq!(stable(via_mcp), stable(via_cli));
+    }
+
+    // Dataset submission reaches the same shared planner and typed admission
+    // failures as the CLI, without resolving a binding handle or credential.
+    for (id, extra, code, message) in [
+        (
+            21,
+            vec![
+                "--entity",
+                "dataset-submit-bind-canary",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-01-31",
+                "--as-of",
+                "2024-02-01T00:00:00Z",
+                "--select",
+                "EVENT_DATE,VALUE",
+                "--filter",
+                r#"{"column":"VALUE","op":"gt","value":10}"#,
+                "--limit",
+                "7",
+                "--role",
+                "ANALYST",
+                "--warehouse",
+                "PLAN_WH",
+                "--statement-timeout",
+                "23",
+                "--query-tag",
+                "dataset-async-submit",
+                "--require-live",
+                "--progress",
+            ],
+            "FSNOW-7002",
+            "never_scanned_b3_0000",
+        ),
+        (
+            22,
+            vec!["--bindings-env", "UNSET_DATASET_BINDINGS"],
+            "FSNOW-1002",
+            "require raw --sql mode",
+        ),
+        (
+            29,
+            vec!["--limit", "0"],
+            "FSNOW-1002",
+            "--limit must be a positive row count",
+        ),
+        (
+            30,
+            vec!["--filter", "{broken"],
+            "FSNOW-1002",
+            "--filter must be a predicate JSON object",
+        ),
+        (
+            31,
+            vec!["--select", ","],
+            "FSNOW-1002",
+            "--select must name at least one dataset column",
+        ),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("dataset submit refusal envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("dataset submit JSON");
+        assert_eq!(via_mcp["command_id"], "query.submit");
+        assert_eq!(via_mcp["output_contract_id"], "fsnow.query.submit.v1");
+        assert_eq!(via_mcp["ok"], false);
+        assert_eq!(via_mcp["error"]["code"], code, "{via_mcp}");
+        assert!(
+            via_mcp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{via_mcp}"
+        );
+        assert!(!text.contains("UNSET_DATASET_BINDINGS"));
+        assert!(!text.contains("dataset-submit-bind-canary"));
+        assert!(via_mcp["statement_handle"].is_null());
+        let mut args = vec![
+            "query",
+            "submit",
+            "--dataset",
+            "never_scanned_b3_0000",
+            "--json",
+        ];
+        args.extend(extra);
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI dataset submit");
+        assert_eq!(cli.status.code(), Some(if id == 21 { 7 } else { 64 }));
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI dataset submit JSON");
+        assert_eq!(stable(via_mcp), stable(via_cli), "request {id}");
+    }
+
+    // Ambiguous/missing sources, raw-only axis misuse, and mismatched JSON
+    // types fail at the MCP boundary before the CLI can open the catalog.
+    for (id, field) in [
+        (23, "dataset_id"),
+        (24, "dataset_id"),
+        (25, "entity"),
+        (26, "limit"),
+        (27, "statement_timeout"),
+        (28, "limit"),
+        (32, "statement_timeout"),
+    ] {
+        let response = &responses[&id];
+        assert!(
+            response["error"].is_object() || response["result"]["isError"] == true,
+            "request {id} must be refused: {response}"
+        );
+        let rendered = response.to_string();
+        assert!(rendered.contains(field), "request {id}: {response}");
+        assert!(
+            !rendered.contains("MISSING_ASYNC_BINDINGS"),
+            "request {id}: {response}"
+        );
+        assert!(
+            !rendered.contains("FSNOW-7002"),
+            "request {id} reached the catalog: {response}"
+        );
     }
 }

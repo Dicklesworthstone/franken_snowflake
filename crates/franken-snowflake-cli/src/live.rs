@@ -5109,12 +5109,27 @@ fn record_receipt_with_catalog_coverage(
 /// record a receipt that says how, and point the failure envelope at it, so
 /// `receipt show` can explain the attempt later (reality-check bead C6).
 fn with_terminal_receipt(
+    outcome: crate::Outcome,
+    command_id: &str,
+    conn: &LiveConn,
+    trace_id: &str,
+    sql: &str,
+    error: &SnowflakeError,
+) -> crate::Outcome {
+    with_terminal_receipt_context(outcome, command_id, conn, trace_id, sql, error, None)
+}
+
+/// Keep safe semantic dataset context beside the exact prepared-request
+/// identity even if acceptance is uncertain or execution ends without rows.
+/// Callers must omit SQL and binding values from this summary.
+fn with_terminal_receipt_context(
     mut outcome: crate::Outcome,
     command_id: &str,
     conn: &LiveConn,
     trace_id: &str,
     sql: &str,
     error: &SnowflakeError,
+    dataset: Option<&serde_json::Value>,
 ) -> crate::Outcome {
     let outcome_kind = match error.cancel_kind.map(cancel_outcome_kind) {
         Some(OutcomeKind::Timeout) => "timeout",
@@ -5126,6 +5141,10 @@ fn with_terminal_receipt(
     let message = redact(&error.message);
     let preview = crate::compact_sql(&redact(sql));
     let run = LAST_RUN.with(RefCell::take);
+    let mut extra = terminal_run_json(&run);
+    if let (Some(dataset), Some(fields)) = (dataset, extra.as_object_mut()) {
+        fields.insert("dataset".to_owned(), dataset.clone());
+    }
     let facts = ExecutionFacts {
         command_id,
         profile: &conn.profile,
@@ -5145,7 +5164,7 @@ fn with_terminal_receipt(
         statement_timeout_seconds: conn.statement_timeout_seconds,
         polls: 0,
         event_kind: "statement_terminal",
-        extra: terminal_run_json(&run),
+        extra,
         result_completeness: None,
         terminal_failure: Some(local_store::TerminalFailure {
             outcome_kind,
@@ -5165,6 +5184,9 @@ fn with_terminal_receipt(
                 "submission".to_owned(),
                 Json::from_value(&terminal_run_json(&run)),
             ));
+            if let Some(dataset) = dataset {
+                data.push(("dataset".to_owned(), Json::from_value(dataset)));
+            }
         }
         if run.statement_handle.is_none()
             && run.sql_api_request_id.is_some()

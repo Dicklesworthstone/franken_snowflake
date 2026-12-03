@@ -657,18 +657,26 @@ fsnow query submit --profile demo-prod \
 Dataset mode also supports asynchronous submission without writing raw SQL:
 
 ```bash
-fsnow query submit --dataset <dataset-id> \
+fsnow query submit --dataset '<dataset-id>' \
   --entity customer-17 --from 2025-01-01 --to 2025-02-01 \
   --select ORDER_ID,TOTAL --limit 500 \
   --warehouse BACKGROUND_WH --statement-timeout 600 --json
 ```
 
-Omitting `--profile` uses the profile recorded by the catalog scan. The planner
-compiles the same typed bindings and SQL row limit used by `query plan` and
-`query run`; live submission checks that the account, user and role still match
-the catalog's authority. The accepted response and durable receipt retain the
-dataset ID, semantic plan ID and planned row limit. Generated query tags identify
-`query.submit`; explicit tags and disabled-tag policies are preserved.
+Omitting `--profile` uses the profile recorded by the catalog scan, even if a
+different global default is configured. An explicit profile mismatch is refused.
+The planner compiles the same typed bindings and SQL row limit used by
+`query plan` and `query run`, including Time Travel, projection and filter expressions.
+Live submission checks that the account, user and role still match the catalog's
+authority before sending SQL. The existing interactive row ceiling still applies.
+
+The response and durable receipt retain dataset identity, semantic plan ID,
+session settings, guardrails and provenance without echoing binding values.
+Failure and uncertain-acceptance receipts retain that safe dataset context
+beside the exact prepared-request identity. The byte cap reported for submission
+covers its response; later retrieval has its own `query fetch` or `export fetch`
+budget. Generated query tags identify `query.submit`; explicit tags and
+disabled-tag policies are preserved.
 `--limit` is accepted only for datasets because it is pushed into the submitted
 SQL. Raw asynchronous reads can use SQL `LIMIT`, and later `query fetch --limit`
 controls how many result rows to retrieve. The MCP `query_submit` tool accepts
@@ -703,9 +711,11 @@ Raw mode accepts one side-effect-free read, including typed bindings through
 `--bindings-env`. Dataset mode supplies bindings from the planner and refuses
 raw binding options. Batches, `--raw-cells`, and `--wait-timeout` are refused;
 apply result-consumption options when calling `query fetch`.
-The MCP `query_submit` tool uses the same handler, with an integer
-`statement_timeout` parameter. It returns an accepted handle as ordinary
-content, including when cancellation arrives just after ownership transfers.
+The MCP `query_submit` tool uses the same handler: choose `sql` or `dataset_id`.
+Dataset axes and `limit` use string parameters; `statement_timeout` is an integer.
+It returns an accepted handle as ordinary content, including when cancellation
+arrives just after ownership transfers. Pass the handle to `export_fetch` to
+collect an artifact without re-executing the query.
 
 The protocol follows Snowflake's [SQL API submission and asynchronous execution
 contract](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests).

@@ -1,6 +1,7 @@
 //! Read-only asynchronous submission preflight for raw SQL and catalog datasets.
 //! Dataset plans retain the same bindings, authority checks, and server guardrails
 //! as synchronous execution; result-consumption flags remain unsupported.
+//! Compile once before the live/feature boundary and keep binding values private.
 
 use crate::{Outcome, OutputFormat, QueryRunOptions};
 use franken_snowflake_core::error::SnowflakeErrorCode;
@@ -33,15 +34,13 @@ pub(super) fn outcome(
                 format,
                 COMMAND_ID,
                 CONTRACT_ID,
-                "Choose either --dataset or --sql for query submit.",
+                "Choose either --dataset or --sql for query submit, not both.",
                 vec![EXAMPLE.to_owned()],
                 vec![],
             );
         }
-        let planned = match crate::dataset_mode::plan_dataset(
+        let planned = match crate::dataset_mode::plan_dataset_submission(
             format,
-            COMMAND_ID,
-            CONTRACT_ID,
             &request_id,
             &spec,
             &options,
@@ -176,19 +175,29 @@ fn dispatch_dataset(
     planned: crate::dataset_mode::PlannedDataset,
     options: &QueryRunOptions,
 ) -> Outcome {
-    let mut data = crate::dataset_mode::plan_json(&planned);
-    data.extend([
-        ("accepted_by_snowflake", crate::Json::Bool(false)),
-        ("require_live", crate::Json::Bool(options.require_live)),
-        ("rows_included", crate::Json::Bool(false)),
-    ]);
+    let mut data = crate::dataset_mode::submission_summary(&planned);
+    if let Some(data) = data.as_object_mut() {
+        data.extend([
+            (
+                "sql_accepted_by_local_safety_check".to_owned(),
+                serde_json::json!(true),
+            ),
+            ("accepted_by_snowflake".to_owned(), serde_json::json!(false)),
+            (
+                "require_live".to_owned(),
+                serde_json::json!(options.require_live),
+            ),
+            ("rows_included".to_owned(), serde_json::json!(false)),
+            ("execution_handed_off".to_owned(), serde_json::json!(false)),
+        ]);
+    }
     crate::live_transport_required_with_data(
         format,
         COMMAND_ID,
         CONTRACT_ID,
         request_id,
         Some(planned.profile.clone()),
-        crate::json_object(data),
+        crate::Json::from_value(&data),
         vec![format!(
             "franken-snowflake dataset inspect {} --json",
             crate::shell_argument(&planned.dataset.manifest.id),

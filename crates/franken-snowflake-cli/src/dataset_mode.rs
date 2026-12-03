@@ -55,6 +55,7 @@ pub struct PlannedDataset {
 
 enum DatasetPlanPurpose<'a> {
     Query,
+    Submission,
     Export { max_rows: Option<&'a str> },
 }
 
@@ -136,13 +137,38 @@ pub fn plan_dataset(
     spec: &DatasetQuerySpec,
     options: &QueryRunOptions,
 ) -> Result<PlannedDataset, Outcome> {
+    // Preserve the general planner entry for embedded submission callers.
+    let purpose = if command_id == "query.submit" {
+        DatasetPlanPurpose::Submission
+    } else {
+        DatasetPlanPurpose::Query
+    };
     plan_dataset_for(
         format,
         command_id,
         output_contract_id,
         request_id,
         spec,
-        DatasetPlanPurpose::Query,
+        purpose,
+        options,
+    )
+}
+
+/// Compile an explicitly handed-off read with the same policy identity as
+/// query plan/run, but a distinct submission trace in QUERY_TAG.
+pub(crate) fn plan_dataset_submission(
+    format: OutputFormat,
+    request_id: &str,
+    spec: &DatasetQuerySpec,
+    options: &QueryRunOptions,
+) -> Result<PlannedDataset, Outcome> {
+    plan_dataset_for(
+        format,
+        "query.submit",
+        "fsnow.query.submit.v1",
+        request_id,
+        spec,
+        DatasetPlanPurpose::Submission,
         options,
     )
 }
@@ -205,6 +231,20 @@ fn plan_dataset_for(
         ))
     };
     crate::query_options::validate_dataset_options(options).map_err(&failure)?;
+    if matches!(purpose, DatasetPlanPurpose::Submission) && options.raw_cells {
+        return Err(usage(
+            "query submit returns an accepted handle without rows; use query fetch for --raw-cells"
+                .to_owned(),
+        ));
+    }
+    if matches!(purpose, DatasetPlanPurpose::Submission)
+        && let Some(limit) = &options.limit
+        && spec.limit.as_ref() != Some(limit)
+    {
+        return Err(usage(
+            "query submit --limit must match the dataset plan's explicit limit".to_owned(),
+        ));
+    }
 
     let mut limit = match spec.limit.as_deref() {
         None => None,
@@ -277,7 +317,7 @@ fn plan_dataset_for(
     .map_err(&failure)?;
 
     let export_max_rows = match purpose {
-        DatasetPlanPurpose::Query => None,
+        DatasetPlanPurpose::Query | DatasetPlanPurpose::Submission => None,
         DatasetPlanPurpose::Export { max_rows: flag } => {
             let max_rows = crate::query_options::export_max_rows(flag, &profile)
                 .map_err(|error| usage(error.message))?;
@@ -366,6 +406,32 @@ fn plan_dataset_for(
         export_max_rows,
         settings,
         execution_command_id,
+    })
+}
+
+/// Secret-free dataset context for asynchronous acceptance and failure
+/// receipts. The full offline plan includes bound values, so it must not be
+/// copied into a submission receipt or its handoff envelope.
+pub(crate) fn submission_summary(planned: &PlannedDataset) -> serde_json::Value {
+    serde_json::json!({
+        "mode": "dataset",
+        "dataset_id": planned.dataset.manifest.id,
+        "plan_id": planned.plan.plan_id,
+        "result_row_cap": planned.plan.guardrails.result_row_cap,
+        "profile_id": planned.profile,
+        "session": planned.settings.session_json(),
+        "guardrails": {
+            "statement_timeout_seconds": planned.plan.guardrails.statement_timeout_seconds,
+            "statement_timeout_source": planned.settings.statement_timeout_source,
+            "result_row_cap": planned.plan.guardrails.result_row_cap,
+            "row_cap_enforcement": "sql_limit",
+            "result_byte_cap": planned.plan.guardrails.result_byte_cap,
+            "result_byte_cap_scope": "submission_response",
+            "query_tag": (!planned.plan.guardrails.query_tag.is_empty())
+                .then_some(planned.plan.guardrails.query_tag.as_str()),
+        },
+        "query_tag_policy": planned.settings.query_tag_json("query.submit"),
+        "provenance": planned.dataset.manifest.provenance,
     })
 }
 
@@ -561,6 +627,68 @@ pub fn parse_select(raw: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submission_rejects_raw_bindings_batches_and_row_format_before_catalog_lookup() {
+        let spec = DatasetQuerySpec {
+            dataset_id: "missing-submission-preflight-dataset".to_owned(),
+            ..DatasetQuerySpec::default()
+        };
+        for (options, diagnostic) in [
+            (
+                QueryRunOptions {
+                    bindings_env: Some("FSNOW_MISSING_SUBMISSION_BINDINGS".to_owned()),
+                    ..QueryRunOptions::default()
+                },
+                "typed binding options",
+            ),
+            (
+                QueryRunOptions {
+                    bindings_json: Some("invalid JSON never parsed".to_owned()),
+                    ..QueryRunOptions::default()
+                },
+                "typed binding options",
+            ),
+            (
+                QueryRunOptions {
+                    allow_multiple_statements: true,
+                    ..QueryRunOptions::default()
+                },
+                "allow-multiple-statements",
+            ),
+            (
+                QueryRunOptions {
+                    raw_cells: true,
+                    ..QueryRunOptions::default()
+                },
+                "query fetch",
+            ),
+            (
+                QueryRunOptions {
+                    limit: Some("3".to_owned()),
+                    ..QueryRunOptions::default()
+                },
+                "must match the dataset plan's explicit limit",
+            ),
+        ] {
+            let failure = plan_dataset_submission(
+                OutputFormat::Json,
+                "dataset-submission-preflight",
+                &spec,
+                &options,
+            )
+            .err()
+            .expect("incompatible dataset submission option");
+            assert_eq!(failure.status, SnowflakeErrorCode::UsageError.exit_code());
+            let Body::Envelope { envelope, .. } = failure.body else {
+                panic!("expected planner refusal envelope");
+            };
+            let json = crate::render_json(&crate::envelope_json(&envelope));
+            assert!(json.contains(diagnostic), "{json}");
+            assert_eq!(envelope.command_id, "query.submit");
+            assert!(envelope.receipt_hash.is_none());
+        }
+    }
 
     #[test]
     fn run_command_for_quotes_values_with_whitespace() {

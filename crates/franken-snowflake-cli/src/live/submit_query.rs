@@ -79,61 +79,53 @@ pub(crate) fn submit_query_outcome(
             .with_progress(options.progress),
         Err(error) => return fail(&error),
     };
-    let mut poll_plan = match submission_plan(&conn) {
-        Ok(plan) => plan,
-        Err(error) => return fail(&error),
-    };
-    poll_plan.result_byte_cap = match crate::query_options::planned_result_byte_cap(
-        conn.result_byte_cap,
-        options.result_byte_cap,
-    ) {
-        Ok(cap) => Some(cap),
-        Err(error) => return fail(&error),
-    };
-    let request = build_request(&conn, sql, request_options);
-    let submitted = match submit_request(&conn, request, poll_plan) {
-        Ok(submitted) => submitted,
-        Err(error) => {
-            return with_terminal_receipt(
-                fail(&error),
-                "query.submit",
-                &conn,
-                &request_id,
-                sql,
-                &error,
-            );
-        }
-    };
-    if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
-        return fail(&error);
-    }
-    submission_success(format, request_id, &conn, sql, submitted, None)
+    submit_prepared_outcome(
+        format,
+        request_id,
+        &conn,
+        sql,
+        request_options,
+        options,
+        None,
+    )
 }
 
-/// Submit an already validated catalog plan without dropping its source
-/// authority, bound predicates, or finite server-side execution guardrails.
+/// Hand off a previously compiled semantic query without replanning or
+/// changing its typed predicates, SQL LIMIT, session, or server timeout.
 pub(crate) fn submit_dataset_query_outcome(
     format: OutputFormat,
     request_id: String,
     planned: crate::dataset_mode::PlannedDataset,
     options: &QueryRunOptions,
 ) -> crate::Outcome {
+    let summary = crate::dataset_mode::submission_summary(&planned);
     let fail = |error: &SnowflakeError| {
-        failure_outcome(
-            format,
-            "query.submit",
-            "fsnow.query.submit.v1",
-            request_id.clone(),
-            planned.profile.clone(),
-            error,
+        with_dataset_summary(
+            failure_outcome(
+                format,
+                "query.submit",
+                "fsnow.query.submit.v1",
+                request_id.clone(),
+                planned.profile.clone(),
+                error,
+            ),
+            Some(&summary),
         )
     };
+    if let Err(error) = crate::query_options::validate_dataset_options(options) {
+        return fail(&error);
+    }
+    if options.raw_cells {
+        return fail(&SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "query submit returns an accepted handle without rows; use query fetch for --raw-cells",
+        ));
+    }
     let mut conn = match LiveConn::resolve(&planned.profile, &planned.settings.session) {
         Ok(conn) => conn.with_progress(options.progress),
         Err(error) => return fail(&error),
     };
-    // The planner resolved fixed/generated/off policy against these settings.
-    // An off policy must also clear any tag inherited from the live profile.
+    // Preserve the exact planner policy, including an explicit QUERY_TAG off.
     conn.query_tag = (!planned.plan.guardrails.query_tag.is_empty())
         .then(|| planned.plan.guardrails.query_tag.clone());
     if let Err(error) =
@@ -141,40 +133,86 @@ pub(crate) fn submit_dataset_query_outcome(
     {
         return fail(&error);
     }
-    let mut poll_plan = match submission_plan(&conn) {
+    let request_options = QueryRequestOptions::for_dataset(&planned.plan);
+    submit_prepared_outcome(
+        format,
+        request_id,
+        &conn,
+        &planned.plan.sql,
+        request_options,
+        options,
+        Some(&summary),
+    )
+}
+
+fn submit_prepared_outcome(
+    format: OutputFormat,
+    request_id: String,
+    conn: &LiveConn,
+    sql: &str,
+    request_options: QueryRequestOptions,
+    options: &QueryRunOptions,
+    dataset: Option<&serde_json::Value>,
+) -> crate::Outcome {
+    let fail = |error: &SnowflakeError| {
+        with_dataset_summary(
+            failure_outcome(
+                format,
+                "query.submit",
+                "fsnow.query.submit.v1",
+                request_id.clone(),
+                conn.profile.clone(),
+                error,
+            ),
+            dataset,
+        )
+    };
+    let mut poll_plan = match submission_plan(conn) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
-    poll_plan.result_byte_cap = Some(planned.plan.guardrails.result_byte_cap);
-    let request = build_request(
-        &conn,
-        &planned.plan.sql,
-        QueryRequestOptions::for_dataset(&planned.plan),
-    );
-    let submitted = match submit_request(&conn, request, poll_plan) {
+    poll_plan.result_byte_cap = match crate::query_options::planned_result_byte_cap(
+        conn.result_byte_cap,
+        request_options.result_byte_cap.or(options.result_byte_cap),
+    ) {
+        Ok(cap) => Some(cap),
+        Err(error) => return fail(&error),
+    };
+    let request = build_request(conn, sql, request_options);
+    let submitted = match submit_request(conn, request, poll_plan) {
         Ok(submitted) => submitted,
         Err(error) => {
-            return with_terminal_receipt(
+            return with_terminal_receipt_context(
                 fail(&error),
                 "query.submit",
-                &conn,
+                conn,
                 &request_id,
-                &planned.plan.sql,
+                sql,
                 &error,
+                dataset,
             );
         }
     };
     if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
         return fail(&error);
     }
-    submission_success(
-        format,
-        request_id,
-        &conn,
-        &planned.plan.sql,
-        submitted,
-        Some(&planned),
-    )
+    submission_success(format, request_id, conn, sql, submitted, dataset)
+}
+
+fn with_dataset_summary(
+    mut outcome: crate::Outcome,
+    dataset: Option<&serde_json::Value>,
+) -> crate::Outcome {
+    if let (Some(summary), Body::Envelope { envelope, .. }) = (dataset, &mut outcome.body)
+        && let (Some(summary), Json::Object(fields)) = (summary.as_object(), &mut envelope.data)
+    {
+        fields.extend(
+            summary
+                .iter()
+                .map(|(key, value)| (key.clone(), Json::from_value(value))),
+        );
+    }
+    outcome
 }
 
 fn submission_plan(conn: &LiveConn) -> Result<PollPlan, SnowflakeError> {
@@ -281,12 +319,12 @@ fn submission_success(
     conn: &LiveConn,
     sql: &str,
     submitted: SubmittedQuery,
-    planned: Option<&crate::dataset_mode::PlannedDataset>,
+    dataset: Option<&serde_json::Value>,
 ) -> crate::Outcome {
     let handle = submitted.submission.statement_handle().as_str();
     let running = submitted.submission.is_running();
     let status = if running { "running" } else { "completed" };
-    let (receipt_hash, warnings) = record_submission(conn, &request_id, sql, &submitted, planned);
+    let (receipt_hash, warnings) = record_submission(conn, &request_id, sql, &submitted, dataset);
     let metadata = match &submitted.submission {
         StatementSubmission::Running(_) => Json::Null,
         StatementSubmission::Completed(result) => Json::from_value(&result.result_set_meta_data),
@@ -315,22 +353,6 @@ fn submission_success(
             ("result_metadata", metadata),
         ]),
     );
-    if let Some(planned) = planned
-        && let Json::Object(fields) = &mut envelope.data
-    {
-        fields.extend([
-            ("mode".to_owned(), json_string("dataset")),
-            (
-                "dataset_id".to_owned(),
-                json_string(&planned.dataset.manifest.id),
-            ),
-            ("plan_id".to_owned(), json_string(&planned.plan.plan_id)),
-            (
-                "result_row_cap".to_owned(),
-                Json::from_value(&planned.plan.guardrails.result_row_cap),
-            ),
-        ]);
-    }
     envelope.data_source = "live";
     envelope.profile_id = Some(conn.profile.clone());
     envelope.statement_handle = Some(handle.to_owned());
@@ -350,10 +372,13 @@ fn submission_success(
             .safe_next_commands
             .push(receipt_show_command(Some(&hash)));
     }
-    crate::Outcome {
-        status: CoreExitCode::Success,
-        body: Body::Envelope { envelope, format },
-    }
+    with_dataset_summary(
+        crate::Outcome {
+            status: CoreExitCode::Success,
+            body: Body::Envelope { envelope, format },
+        },
+        dataset,
+    )
 }
 
 fn record_submission(
@@ -361,10 +386,24 @@ fn record_submission(
     trace_id: &str,
     sql: &str,
     submitted: &SubmittedQuery,
-    planned: Option<&crate::dataset_mode::PlannedDataset>,
+    dataset: Option<&serde_json::Value>,
 ) -> (Option<String>, Vec<Json>) {
     let preview = crate::compact_sql(&redact(sql));
     let stats = &submitted.stats;
+    let mut extra = serde_json::json!({
+        "submission_ms": stats.execution.map(duration_ms),
+        "submission_timeout_ms": stats.execution_timeout.map(duration_ms),
+        "result_bytes": stats.result_bytes,
+        "result_byte_cap": stats.result_byte_cap,
+        // Preserve flat fields for existing receipt consumers.
+        "mode": if dataset.is_some() { "dataset" } else { "raw" },
+        "dataset_id": dataset.map(|value| &value["dataset_id"]),
+        "plan_id": dataset.map(|value| &value["plan_id"]),
+        "result_row_cap": dataset.map(|value| &value["result_row_cap"]),
+    });
+    if let Some(dataset) = dataset {
+        extra["dataset"] = dataset.clone();
+    }
     let facts = ExecutionFacts {
         command_id: "query.submit",
         profile: &conn.profile,
@@ -384,16 +423,7 @@ fn record_submission(
         statement_timeout_seconds: conn.statement_timeout_seconds,
         polls: u64::from(stats.polls),
         event_kind: "statement_submitted",
-        extra: serde_json::json!({
-            "submission_ms": stats.execution.map(duration_ms),
-            "submission_timeout_ms": stats.execution_timeout.map(duration_ms),
-            "result_bytes": stats.result_bytes,
-            "result_byte_cap": stats.result_byte_cap,
-            "mode": if planned.is_some() { "dataset" } else { "raw" },
-            "dataset_id": planned.map(|value| &value.dataset.manifest.id),
-            "plan_id": planned.map(|value| &value.plan.plan_id),
-            "result_row_cap": planned.map(|value| value.plan.guardrails.result_row_cap),
-        }),
+        extra,
         result_completeness: None,
         terminal_failure: None,
     };
@@ -440,6 +470,351 @@ fn submission_budget(stats: &DriverStats) -> Json {
 mod tests {
     use super::*;
     use crate::live::test_support::{completed, install};
+
+    use crate::dataset_mode::{DatasetQuerySpec, plan_dataset_submission, submission_summary};
+
+    /// Persist actual discovery output to exercise lookup, inference, and planning.
+    fn seed_submission_dataset(profile: &str, options: &QueryRunOptions) -> DatasetQuerySpec {
+        let overrides =
+            session_overrides(options, Some("ANALYTICS"), Some("PUBLIC")).expect("fixture session");
+        let conn = LiveConn::resolve(profile, &overrides).expect("scripted profile");
+        let input = CatalogDiscoveryInput {
+            profile_id: profile.to_owned(),
+            profile_fingerprint: conn.catalog_profile_fingerprint(),
+            database: Some("ANALYTICS".to_owned()),
+            schema: Some("PUBLIC".to_owned()),
+            object: None,
+            snapshot_id: format!("submission-dataset-{profile}"),
+            discovered_at: "2026-11-28T00:00:00Z".to_owned(),
+            data_source: DataSourceClass::Live,
+            command_id: "catalog.scan".to_owned(),
+            trace_id: format!("submission-catalog-{profile}"),
+            redactions_applied: Vec::new(),
+        };
+        let columns = [
+            ("ENTITY_ID", "TEXT", "1"),
+            ("EVENT_DATE", "DATE", "2"),
+            ("VALUE", "NUMBER", "3"),
+        ];
+        let column_rows: Vec<_> = columns
+            .iter()
+            .map(|(name, data_type, ordinal)| {
+                vec![
+                    Some("ANALYTICS"),
+                    Some("PUBLIC"),
+                    Some("EVENTS"),
+                    Some(*name),
+                    Some(*ordinal),
+                    Some(*data_type),
+                    Some("NO"),
+                ]
+            })
+            .collect();
+        let tables = CatalogDiscoveryTables {
+            databases: None,
+            schemas: None,
+            tables: completed(
+                "submission-catalog-table",
+                &[
+                    ("TABLE_CATALOG", "TEXT"),
+                    ("TABLE_SCHEMA", "TEXT"),
+                    ("TABLE_NAME", "TEXT"),
+                    ("TABLE_TYPE", "TEXT"),
+                ],
+                &[vec![
+                    Some("ANALYTICS"),
+                    Some("PUBLIC"),
+                    Some("EVENTS"),
+                    Some("BASE TABLE"),
+                ]],
+            ),
+            columns: completed(
+                "submission-catalog-columns",
+                &[
+                    ("TABLE_CATALOG", "TEXT"),
+                    ("TABLE_SCHEMA", "TEXT"),
+                    ("TABLE_NAME", "TEXT"),
+                    ("COLUMN_NAME", "TEXT"),
+                    ("ORDINAL_POSITION", "FIXED"),
+                    ("DATA_TYPE", "TEXT"),
+                    ("IS_NULLABLE", "TEXT"),
+                ],
+                &column_rows,
+            ),
+        };
+        let snapshot = build_snapshot_from_information_schema(&input, &tables);
+        let dataset_id = snapshot.datasets[0].id.clone();
+        let store = local_store::open_store().expect("fixture store");
+        persist_snapshot(&*store.cache, &input, &snapshot, 1).expect("persist dataset fixture");
+        DatasetQuerySpec {
+            dataset_id,
+            entity: Some("PRIVATE_SUBMISSION_ENTITY".to_owned()),
+            from: Some("2024-01-01".to_owned()),
+            to: Some("2024-12-31".to_owned()),
+            select: vec!["EVENT_DATE".to_owned(), "VALUE".to_owned()],
+            limit: Some("7".to_owned()),
+            ..DatasetQuerySpec::default()
+        }
+    }
+
+    fn planned_submission(
+        trace: &str,
+        spec: &DatasetQuerySpec,
+        options: &QueryRunOptions,
+    ) -> crate::dataset_mode::PlannedDataset {
+        plan_dataset_submission(OutputFormat::Json, trace, spec, options)
+            .unwrap_or_else(|error| panic!("dataset plan failed: {}", envelope(error)))
+    }
+
+    #[test]
+    fn dataset_submit_preserves_planned_bindings_session_and_policy_identity() {
+        let profile = "submit_dataset_handoff";
+        let script = install(profile, None, None, Vec::new());
+        script.set_submissions(vec![Ok(StatementSubmission::Running(
+            StatementHandle::new("dataset-handoff"),
+        ))]);
+        let options = QueryRunOptions {
+            warehouse: Some("BOUNDED_WH".to_owned()),
+            role: Some("ANALYST".to_owned()),
+            statement_timeout: Some("5".to_owned()),
+            result_byte_cap: Some(4096),
+            limit: Some("7".to_owned()),
+            require_live: true,
+            ..QueryRunOptions::default()
+        };
+        let spec = seed_submission_dataset(profile, &options);
+        let planned = planned_submission("dataset-handoff-trace", &spec, &options);
+        let regular_plan = crate::dataset_mode::plan_dataset(
+            OutputFormat::Json,
+            "query.plan",
+            "fsnow.query.plan.v1",
+            "dataset-offline-plan",
+            &spec,
+            &options,
+        )
+        .unwrap_or_else(|error| panic!("offline plan failed: {}", envelope(error)));
+        assert_eq!(planned.plan.plan_id, regular_plan.plan.plan_id);
+        assert_ne!(
+            planned.plan.guardrails.query_tag,
+            regular_plan.plan.guardrails.query_tag
+        );
+        let compatible_plan = crate::dataset_mode::plan_dataset(
+            OutputFormat::Json,
+            "query.submit",
+            "fsnow.query.submit.v1",
+            "dataset-handoff-trace",
+            &spec,
+            &options,
+        )
+        .unwrap_or_else(|error| panic!("general submit plan failed: {}", envelope(error)));
+        assert_eq!(compatible_plan.plan.plan_id, planned.plan.plan_id);
+        assert_eq!(
+            compatible_plan.plan.guardrails.query_tag,
+            planned.plan.guardrails.query_tag
+        );
+        let expected_sql = planned.plan.sql.clone();
+        let expected_plan_id = planned.plan.plan_id.clone();
+        let expected_summary = submission_summary(&planned);
+        let env = envelope(submit_dataset_query_outcome(
+            OutputFormat::Json,
+            "dataset-handoff-trace".to_owned(),
+            planned,
+            &options,
+        ));
+        assert_eq!(env["ok"], true, "{env}");
+        assert_eq!(env["profile_id"], profile);
+        assert_eq!(env["data"]["mode"], "dataset");
+        assert_eq!(env["data"]["dataset_id"], spec.dataset_id);
+        assert_eq!(env["data"]["plan_id"], expected_plan_id);
+        assert_eq!(env["data"]["result_row_cap"], 7);
+        assert_eq!(env["data"]["guardrails"]["result_row_cap"], 7);
+        assert_eq!(env["data"]["guardrails"]["result_byte_cap"], 4096);
+        assert_eq!(env["data"]["statement_timeout_seconds"], 5);
+        assert_eq!(env["data"]["accepted_by_snowflake"], true);
+        assert_eq!(env["data"]["execution_handed_off"], true);
+        assert_eq!(env["data"]["rows_included"], false);
+        assert_eq!(env["budget_consumed"]["submission_timeout_ms"], 10_000);
+        assert!(env["data"].get("rows").is_none());
+        assert!(env["data"].get("bindings").is_none());
+        assert!(!env.to_string().contains("PRIVATE_SUBMISSION_ENTITY"));
+        let requests = script.submitted();
+        assert_eq!(requests.len(), 1);
+        let request = serde_json::to_value(&requests[0]).expect("request JSON");
+        assert_eq!(request["statement"], expected_sql);
+        assert!(expected_sql.ends_with(" LIMIT ?"), "{expected_sql}");
+        assert!(!expected_sql.contains("PRIVATE_SUBMISSION_ENTITY"));
+        assert_eq!(request["warehouse"], "BOUNDED_WH");
+        assert_eq!(request["role"], "ANALYST");
+        assert_eq!(request["database"], "ANALYTICS");
+        assert_eq!(request["schema"], "PUBLIC");
+        assert_eq!(request["timeout"], 5);
+        assert_eq!(
+            request["parameters"]["QUERY_TAG"],
+            "fsnow:query.submit:dataset-handoff-trace"
+        );
+        assert_eq!(request["bindings"].as_object().unwrap().len(), 4);
+        assert_eq!(
+            request["bindings"]["4"],
+            serde_json::json!({"type": "FIXED", "value": "7"})
+        );
+        assert!(
+            request["bindings"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|binding| {
+                    binding["type"] == "TEXT" && binding["value"] == "PRIVATE_SUBMISSION_ENTITY"
+                })
+        );
+        assert_eq!(script.row_caps(), vec![None]);
+        assert_eq!(script.remaining(), 0);
+        assert!(script.submission_params()[0].asynchronous);
+
+        let store = local_store::open_store().expect("submission store");
+        let hash = env["receipt_hash"].as_str().expect("submission receipt");
+        let receipt = store.cache.query_receipt(hash).unwrap().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&receipt.receipt.canonical).unwrap();
+        assert_eq!(body["extra"]["dataset"], expected_summary);
+        assert_eq!(body["extra"]["mode"], "dataset");
+        assert_eq!(body["extra"]["dataset_id"], spec.dataset_id);
+        assert_eq!(body["extra"]["plan_id"], expected_plan_id);
+        assert_eq!(body["extra"]["result_row_cap"], 7);
+        assert_eq!(body["identity_basis"], "submitted_request.v1");
+        assert_eq!(receipt.receipt_state, "running");
+        assert_eq!(receipt.row_count, None);
+        assert!(
+            !receipt
+                .receipt
+                .canonical
+                .contains("PRIVATE_SUBMISSION_ENTITY")
+        );
+        assert!(store.cache.partitions_for_receipt(hash).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dataset_submit_refuses_profile_target_and_policy_mismatches_before_network() {
+        let profile = "submit_dataset_refusal";
+        let script = install(profile, None, None, Vec::new());
+        let options = QueryRunOptions::default();
+        let spec = seed_submission_dataset(profile, &options);
+        let mut wrong_profile = spec.clone();
+        wrong_profile.profile = Some("unrelated_default_profile".to_owned());
+        let error = plan_dataset_submission(
+            OutputFormat::Json,
+            "dataset-profile-mismatch",
+            &wrong_profile,
+            &options,
+        )
+        .err()
+        .expect("explicit profile mismatch");
+        assert_eq!(envelope(error)["error"]["code"], "FSNOW-1002");
+        let mut over_limit = spec.clone();
+        over_limit.limit = Some("50001".to_owned());
+        assert!(
+            plan_dataset_submission(
+                OutputFormat::Json,
+                "dataset-limit-refusal",
+                &over_limit,
+                &options,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_dataset_submission(
+                OutputFormat::Json,
+                "dataset-timeout-refusal",
+                &spec,
+                &QueryRunOptions {
+                    statement_timeout: Some("0".to_owned()),
+                    ..QueryRunOptions::default()
+                },
+            )
+            .is_err()
+        );
+
+        let planned = planned_submission("dataset-target-mismatch", &spec, &options);
+        crate::live::test_support::set_catalog_target("different-account", "SVC_TEST", None);
+        let env = envelope(submit_dataset_query_outcome(
+            OutputFormat::Json,
+            "dataset-target-mismatch".to_owned(),
+            planned,
+            &options,
+        ));
+        assert_eq!(env["ok"], false, "{env}");
+        assert_eq!(env["error"]["code"], "FSNOW-7002");
+        assert_eq!(env["data"]["dataset_id"], spec.dataset_id);
+        assert!(env["receipt_hash"].is_null());
+        assert!(script.submitted().is_empty());
+    }
+
+    #[test]
+    fn unanswered_dataset_submit_keeps_safe_context_and_prepared_identity() {
+        let profile = "submit_dataset_uncertain";
+        let script = install(profile, None, None, Vec::new());
+        script.set_submissions(vec![Err(SnowflakeError::new(
+            SnowflakeErrorCode::NetworkError,
+            "acceptance response was lost",
+        ))]);
+        let options = QueryRunOptions::default();
+        let spec = seed_submission_dataset(profile, &options);
+        let planned = planned_submission("dataset-uncertain", &spec, &options);
+        let summary = submission_summary(&planned);
+        let env = envelope(submit_dataset_query_outcome(
+            OutputFormat::Json,
+            "dataset-uncertain".to_owned(),
+            planned,
+            &options,
+        ));
+        assert_eq!(env["ok"], false, "{env}");
+        assert_eq!(env["data"]["dataset_id"], spec.dataset_id);
+        assert!(env["data"]["submission"]["accepted_by_snowflake"].is_null());
+        let hash = env["receipt_hash"].as_str().expect("terminal receipt");
+        let store = local_store::open_store().expect("submission store");
+        let receipt = store.cache.query_receipt(hash).unwrap().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&receipt.receipt.canonical).unwrap();
+        assert_eq!(body["identity_basis"], "submitted_request.v1");
+        assert_eq!(body["extra"]["dataset"], summary);
+        assert!(body["extra"]["accepted_by_snowflake"].is_null());
+        assert_eq!(body["sql_api_request_id"], script.request_ids()[0]);
+        assert!(
+            !receipt
+                .receipt
+                .canonical
+                .contains("PRIVATE_SUBMISSION_ENTITY")
+        );
+        assert!(!env.to_string().contains("PRIVATE_SUBMISSION_ENTITY"));
+        assert_eq!(script.submitted().len(), 1);
+    }
+
+    #[test]
+    fn detached_dataset_guardrails_refuse_credit_monitoring_and_unbounded_timeout() {
+        let profile = "submit_dataset_bounds";
+        let script = install(profile, None, None, Vec::new());
+        let options = QueryRunOptions::default();
+        let spec = seed_submission_dataset(profile, &options);
+        let planned = planned_submission("dataset-bounds", &spec, &options);
+        let summary = submission_summary(&planned);
+        let mut conn = LiveConn::resolve(profile, &planned.settings.session)
+            .expect("scripted dataset connection");
+        for credit_cap in [Some(1_000_000), None] {
+            conn.max_microcredits = credit_cap;
+            conn.statement_timeout_seconds = if credit_cap.is_some() { 5 } else { 0 };
+            let env = envelope(submit_prepared_outcome(
+                OutputFormat::Json,
+                "dataset-bounds".to_owned(),
+                &conn,
+                &planned.plan.sql,
+                QueryRequestOptions::for_dataset(&planned.plan),
+                &options,
+                Some(&summary),
+            ));
+            assert_eq!(env["ok"], false, "{env}");
+            assert_eq!(env["data"]["dataset_id"], spec.dataset_id);
+            assert!(env["receipt_hash"].is_null());
+            assert!(conn.cost_quota.get().is_none());
+        }
+        assert!(script.submitted().is_empty());
+    }
 
     fn envelope(outcome: crate::Outcome) -> serde_json::Value {
         let Body::Envelope { envelope, .. } = outcome.body else {

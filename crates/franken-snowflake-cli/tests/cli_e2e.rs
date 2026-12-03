@@ -86,6 +86,131 @@ impl Harness {
         Self { data_dir }
     }
 
+    /// Persist the same three-column catalog shape used by the planner tests.
+    /// Child processes must resolve the real verified file store, rather than
+    /// obtaining a plan from an in-process mock or a live Snowflake account.
+    fn seed_dataset(&self, dataset_id: &str) {
+        use franken_snowflake_cache::{
+            CacheBackend, CatalogSnapshotRecord, ContentAddress, DatasetManifestRecord, FileCache,
+            VerifiedPayload,
+        };
+        use franken_snowflake_catalog::model::{
+            CatalogSnapshot, ColumnCatalogEntry, DataSourceClass, DatasetField, DatasetKind,
+            DatasetManifest, DtypeClass, FieldRole, Provenance, ProvenanceSource, RightsClass,
+            RoleConfidence,
+        };
+        use franken_snowflake_catalog::operator::built_in_operator_catalog;
+
+        let provenance = Provenance {
+            source: ProvenanceSource::Fixture,
+            data_source: DataSourceClass::Fixture,
+            snapshot_id: format!("snap-{dataset_id}"),
+            discovered_at: "2026-01-01T00:00:00Z".to_owned(),
+            profile_fingerprint: "profile:e2e".to_owned(),
+            object_fingerprint: "snowflake-object:DB.PUBLIC.EVENTS".to_owned(),
+            command_id: "catalog.scan".to_owned(),
+            trace_id: "cli-e2e-fixture".to_owned(),
+            redactions_applied: Vec::new(),
+        };
+        let definitions = [
+            ("EVENT_DATE", FieldRole::TimeIndex, DtypeClass::Date, "DATE"),
+            (
+                "ENTITY_ID",
+                FieldRole::EntityKey,
+                DtypeClass::String,
+                "TEXT",
+            ),
+            ("VALUE", FieldRole::Feature, DtypeClass::Number, "FIXED"),
+        ];
+        let manifest = DatasetManifest {
+            id: dataset_id.to_owned(),
+            profile: "e2e".to_owned(),
+            database: "DB".to_owned(),
+            schema: "PUBLIC".to_owned(),
+            object: "EVENTS".to_owned(),
+            kind: DatasetKind::Table,
+            rights_class: RightsClass::Restricted,
+            default_limit: 1000,
+            max_rows_without_export: 50_000,
+            approx_row_count: Some(42),
+            bytes: Some(4096),
+            description: None,
+            provenance: provenance.clone(),
+            fields: definitions
+                .iter()
+                .map(|(column, role, dtype, _)| DatasetField {
+                    column: (*column).to_owned(),
+                    role: *role,
+                    dtype: *dtype,
+                    required: matches!(role, FieldRole::EntityKey | FieldRole::TimeIndex),
+                    role_confidence: RoleConfidence::Confirmed,
+                })
+                .collect(),
+        };
+        let mut snapshot = CatalogSnapshot::empty(provenance.clone());
+        snapshot.datasets.push(manifest.clone());
+        snapshot.columns = definitions
+            .iter()
+            .enumerate()
+            .map(
+                |(index, (column, _, dtype, snowflake_type))| ColumnCatalogEntry {
+                    dataset_id: dataset_id.to_owned(),
+                    database: "DB".to_owned(),
+                    schema: "PUBLIC".to_owned(),
+                    object: "EVENTS".to_owned(),
+                    column: (*column).to_owned(),
+                    ordinal: u32::try_from(index + 1).expect("three column ordinals fit u32"),
+                    snowflake_type: (*snowflake_type).to_owned(),
+                    dtype_class: *dtype,
+                    nullable: true,
+                    precision: None,
+                    scale: None,
+                    length: None,
+                    aliases: Vec::new(),
+                    comment: None,
+                    tags: Vec::new(),
+                    provenance: Some(provenance.clone()),
+                },
+            )
+            .collect();
+        snapshot.operators = built_in_operator_catalog();
+        let cache = FileCache::open(&self.data_dir).expect("file catalog store");
+        let canonical = serde_json::to_string(&snapshot).expect("snapshot JSON");
+        cache
+            .insert_catalog_snapshot(CatalogSnapshotRecord {
+                snapshot_id: provenance.snapshot_id.clone(),
+                profile_id: "e2e".to_owned(),
+                source_kind: "fixture".to_owned(),
+                database_name: Some("DB".to_owned()),
+                schema_name: Some("PUBLIC".to_owned()),
+                captured_at_ms: 1,
+                payload: VerifiedPayload {
+                    address: ContentAddress::blake3(canonical.as_bytes()),
+                    canonical,
+                },
+            })
+            .expect("persist snapshot");
+        let canonical = serde_json::to_string(&manifest).expect("manifest JSON");
+        cache
+            .upsert_dataset_manifest(DatasetManifestRecord {
+                dataset_id: dataset_id.to_owned(),
+                profile_id: "e2e".to_owned(),
+                snapshot_id: Some(provenance.snapshot_id),
+                database_name: "DB".to_owned(),
+                schema_name: "PUBLIC".to_owned(),
+                object_name: "EVENTS".to_owned(),
+                rights_class: "restricted".to_owned(),
+                default_limit: 1000,
+                max_rows_without_export: 50_000,
+                manifest: VerifiedPayload {
+                    address: ContentAddress::blake3(canonical.as_bytes()),
+                    canonical,
+                },
+                created_at_ms: 1,
+            })
+            .expect("persist manifest");
+    }
+
     /// Run the binary with a scrubbed environment: only the store override, a
     /// HOME under the temp dir, and the planted profile handles.
     fn run(&self, args: &[&str]) -> Run {
@@ -321,13 +446,24 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
         "integer"
     );
     for key in [
-        "dataset", "entity", "from", "to", "as_of", "select", "filter", "limit",
+        "dataset", "entity", "from", "to", "as_of", "select", "filter",
     ] {
-        assert!(
-            command["input_schema"]["properties"].get(key).is_some(),
+        assert_eq!(
+            command["input_schema"]["properties"][key]["type"], "string",
             "{key}"
         );
     }
+    assert_eq!(
+        command["input_schema"]["properties"]["limit"]["type"],
+        "integer"
+    );
+    assert!(
+        !command["input_schema"]["required"]
+            .as_array()
+            .expect("required inputs")
+            .iter()
+            .any(|input| input == "sql" || input == "dataset")
+    );
     for key in ["raw_cells", "allow_multiple_statements", "wait_timeout"] {
         assert!(
             command["input_schema"]["properties"].get(key).is_none(),
@@ -443,6 +579,228 @@ fn dataset_async_submit_validates_source_and_planner_options_before_credentials(
         assert!(!run.stdout.contains("UNSET_DATASET_SUBMIT_BINDINGS"));
         assert!(value["statement_handle"].is_null());
     }
+}
+
+#[test]
+fn dataset_submit_validates_source_and_selection_before_catalog_or_binding_reads() {
+    let h = Harness::new("dataset-submit-preflight");
+    for (extra, message) in [
+        (vec!["--sql", "SELECT 1"], "not both"),
+        (
+            vec!["--bindings-env", "UNSET_DATASET_BINDINGS"],
+            "require raw --sql mode",
+        ),
+        (vec!["--limit", "0"], "--limit must be a positive row count"),
+        (
+            vec!["--limit", "not-a-limit"],
+            "--limit must be a positive row count",
+        ),
+        (
+            vec!["--filter", "{broken"],
+            "--filter must be a predicate JSON object",
+        ),
+        (
+            vec!["--select", ","],
+            "--select must name at least one dataset column",
+        ),
+    ] {
+        let mut args = vec!["query", "submit", "--dataset", "never_scanned", "--json"];
+        args.extend(extra);
+        let run = h.run_with(
+            &args,
+            &[("FRANKEN_SNOWFLAKE_STORE", "invalid-store-canary")],
+        );
+        assert_eq!(run.exit, 64, "{args:?}: {}", run.stdout);
+        let value = assert_envelope(&run, "query.submit");
+        assert_eq!(value["output_contract_id"], "fsnow.query.submit.v1");
+        assert_eq!(value["error"]["code"], "FSNOW-1002");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{value}"
+        );
+        assert!(!run.stdout.contains("UNSET_DATASET_BINDINGS"), "{value}");
+        assert!(!run.stdout.contains("invalid-store-canary"), "{value}");
+    }
+
+    for extra in [
+        vec!["--entity", "E1"],
+        vec!["--from", "2024-01-01"],
+        vec!["--to", "2024-01-31"],
+        vec!["--as-of", "2024-02-01T00:00:00Z"],
+        vec!["--select", "VALUE"],
+        vec!["--filter", r#"{"column":"VALUE","op":"gt","value":10}"#],
+        vec!["--limit", "7"],
+    ] {
+        let mut args = vec![
+            "query",
+            "submit",
+            "--profile",
+            "e2e",
+            "--sql",
+            "SELECT 1",
+            "--bindings-env",
+            "UNSET_DATASET_BINDINGS",
+            "--json",
+        ];
+        args.extend(extra);
+        let run = h.run(&args);
+        assert_eq!(run.exit, 64, "{args:?}: {}", run.stdout);
+        let value = assert_envelope(&run, "query.submit");
+        assert_eq!(value["error"]["code"], "FSNOW-1002");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--dataset"),
+            "{value}"
+        );
+        assert!(!run.stdout.contains("UNSET_DATASET_BINDINGS"));
+    }
+
+    let missing_source = h.run(&["query", "submit", "--profile", "e2e", "--json"]);
+    assert_eq!(missing_source.exit, 64, "{}", missing_source.stdout);
+    assert_eq!(missing_source.code(), "FSNOW-1002");
+    let missing_dataset = h.run(&[
+        "query",
+        "submit",
+        "--dataset",
+        "never_scanned",
+        "--entity",
+        "E1",
+        "--limit",
+        "7",
+        "--statement-timeout",
+        "23",
+        "--json",
+    ]);
+    let value = assert_envelope(&missing_dataset, "query.submit");
+    assert_eq!(missing_dataset.exit, 7, "{}", missing_dataset.stdout);
+    assert_eq!(value["output_contract_id"], "fsnow.query.submit.v1");
+    assert_eq!(value["error"]["code"], "FSNOW-7002");
+    assert!(value.to_string().contains("catalog scan"), "{value}");
+    assert!(value["statement_handle"].is_null());
+}
+
+#[test]
+fn dataset_submit_preserves_the_persisted_plan_and_truthfully_refuses_without_transport() {
+    let h = Harness::new("dataset-submit-context");
+    let dataset_id = "db_public_events_b3_async_context";
+    h.seed_dataset(dataset_id);
+    let selection = [
+        "--dataset",
+        dataset_id,
+        "--entity",
+        "dataset-submit-bound-canary",
+        "--from",
+        "2024-01-01",
+        "--to",
+        "2024-01-31",
+        "--as-of",
+        "2024-02-01T00:00:00Z",
+        "--select",
+        "EVENT_DATE,VALUE",
+        "--filter",
+        r#"{"column":"VALUE","op":"gt","value":10}"#,
+        "--limit",
+        "7",
+        "--role",
+        "ANALYST",
+        "--warehouse",
+        "ASYNC_WH",
+        "--statement-timeout",
+        "23",
+        "--query-tag",
+        "dataset-async-context",
+        "--json",
+    ];
+    let environment = [
+        ("FRANKEN_SNOWFLAKE_DEFAULT_PROFILE", "unrelated-default"),
+        ("FRANKEN_SNOWFLAKE_E2E_DATABASE", "IGNORED_DB"),
+        ("FRANKEN_SNOWFLAKE_E2E_SCHEMA", "IGNORED_SCHEMA"),
+        ("FRANKEN_SNOWFLAKE_E2E_MAX_RESULT_BYTES", "4096"),
+    ];
+    let mut args = vec!["query", "plan"];
+    args.extend(selection);
+    let plan_run = h.run_with(&args, &environment);
+    assert_eq!(plan_run.exit, 0, "{} {}", plan_run.stdout, plan_run.stderr);
+    let plan = assert_envelope(&plan_run, "query.plan");
+    assert!(plan["data"]["sql"].as_str().unwrap().contains("LIMIT ?"));
+    assert_eq!(plan["data"]["guardrails"]["result_row_cap"], 7);
+
+    args[1] = "submit";
+    args.push("--require-live");
+    let run = h.run_with(&args, &environment);
+    let value = assert_envelope(&run, "query.submit");
+    assert_eq!(value["output_contract_id"], "fsnow.query.submit.v1");
+    assert_eq!(value["ok"], false);
+    assert_eq!(
+        value["profile_id"], "e2e",
+        "catalog profile wins over the global default"
+    );
+    for key in ["dataset_id", "plan_id", "profile_id", "session"] {
+        assert_eq!(value["data"][key], plan["data"][key], "{key}: {value}");
+    }
+    assert_eq!(
+        value["data"]["provenance"]["snapshot_id"],
+        format!("snap-{dataset_id}")
+    );
+    assert_eq!(
+        value["data"]["provenance"]["profile_fingerprint"],
+        "profile:e2e"
+    );
+    assert_eq!(
+        value["data"]["provenance"]["object_fingerprint"],
+        "snowflake-object:DB.PUBLIC.EVENTS"
+    );
+    assert_eq!(value["data"]["provenance"]["source"], "fixture");
+    assert_eq!(value["data"]["mode"], "dataset");
+    assert_eq!(value["data"]["session"]["database"], "DB");
+    assert_eq!(value["data"]["session"]["schema"], "PUBLIC");
+    assert_eq!(value["data"]["session"]["warehouse"], "ASYNC_WH");
+    assert_eq!(value["data"]["session"]["role"], "ANALYST");
+    let guardrails = &value["data"]["guardrails"];
+    assert_eq!(guardrails["statement_timeout_seconds"], 23);
+    assert_eq!(guardrails["statement_timeout_source"], "flag");
+    assert_eq!(guardrails["result_row_cap"], 7);
+    assert_eq!(guardrails["row_cap_enforcement"], "sql_limit");
+    assert_eq!(guardrails["result_byte_cap"], 4096);
+    assert_eq!(guardrails["result_byte_cap_scope"], "submission_response");
+    assert_eq!(guardrails["query_tag"], "dataset-async-context");
+    for key in ["sql", "bindings", "rows"] {
+        assert!(value["data"].get(key).is_none(), "{key}: {value}");
+    }
+    assert!(!run.stdout.contains("dataset-submit-bound-canary"));
+    assert!(!run.stderr.contains("dataset-submit-bound-canary"));
+    assert!(value["statement_handle"].is_null());
+    assert!(value["query_id"].is_null());
+    assert!(value["receipt_hash"].is_null());
+    #[cfg(feature = "live")]
+    {
+        // The planned context survives the real profile/endpoint refusal;
+        // this harness never opts in to the testkit loopback transport.
+        assert_eq!(run.exit, 3, "{}", run.stdout);
+        assert_eq!(run.code(), "FSNOW-2002");
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        assert_eq!(run.exit, 2, "{}", run.stdout);
+        assert_eq!(run.code(), "FSNOW-3003");
+        assert_eq!(value["data"]["sql_accepted_by_local_safety_check"], true);
+        assert_eq!(value["data"]["accepted_by_snowflake"], false);
+        assert_eq!(value["data"]["execution_handed_off"], false);
+        assert_eq!(value["data"]["rows_included"], false);
+        assert_eq!(value["data"]["require_live"], true);
+    }
+
+    let mut mismatch = vec!["query", "submit", "--profile", "unrelated-default"];
+    mismatch.extend(selection);
+    let run = h.run(&mismatch);
+    assert_eq!(run.exit, 64, "{}", run.stdout);
+    assert_eq!(run.code(), "FSNOW-1002");
+    assert!(run.stdout.contains("belongs to profile `e2e`"));
 }
 
 #[test]

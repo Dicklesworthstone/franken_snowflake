@@ -728,7 +728,7 @@ mod fastmcp_surface {
                 },
                 Self::QuerySubmit => ToolSpec {
                     name: "query_submit",
-                    description: "Submit one side-effect-free raw read or catalog dataset asynchronously and return its validated handle without polling or fetching rows. Dataset filters and row limits are enforced in the submitted SQL under the catalog's source authority. Success means accepted handoff. The finite statement_timeout continues on Snowflake; use query_status, query_fetch, export_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
+                    description: "Submit one side-effect-free raw read or a semantic dataset read asynchronously and return its validated handle without polling or fetching rows. Dataset mode uses the catalog planner's typed bindings, provenance checks, pushed-down filters and SQL row limit. Success means accepted handoff; running/completed is reported separately. The finite statement_timeout continues on Snowflake; use query_status, query_fetch, export_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
                     open_world_hint: true,
                     read_only: true,
                     params: query_submit_params(),
@@ -1279,15 +1279,55 @@ mod fastmcp_surface {
     }
 
     fn query_submit_params() -> Vec<ParamSpec> {
-        let mut params = vec![
+        vec![
             ParamSpec::string(
                 "profile",
-                "Profile id; defaults to the dataset's recorded profile in dataset mode, else FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
+                "Profile id; raw mode defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE, dataset mode to the profile recorded by its catalog scan.",
                 false,
             ),
             ParamSpec::string(
                 "sql",
-                "Exactly one side-effect-free raw read to submit asynchronously; exclusive with dataset_id.",
+                "Exactly one side-effect-free raw read to submit asynchronously; mutually exclusive with dataset_id.",
+                false,
+            ),
+            ParamSpec::string(
+                "dataset_id",
+                "Dataset id from catalog_scan / dataset_inspect; mutually exclusive with sql. Uses typed bindings and the recorded catalog provenance.",
+                false,
+            ),
+            ParamSpec::string(
+                "entity",
+                "Dataset mode: entity-key value to filter on (bound, never interpolated).",
+                false,
+            ),
+            ParamSpec::string(
+                "from",
+                "Dataset mode: inclusive lower bound on the time index (ISO date/timestamp).",
+                false,
+            ),
+            ParamSpec::string(
+                "to",
+                "Dataset mode: inclusive upper bound on the time index.",
+                false,
+            ),
+            ParamSpec::string(
+                "as_of",
+                "Dataset mode: Time Travel AT(TIMESTAMP => ...) point.",
+                false,
+            ),
+            ParamSpec::string(
+                "select",
+                "Dataset mode: comma-separated column list to project.",
+                false,
+            ),
+            ParamSpec::string(
+                "filter",
+                "Dataset mode: predicate AST as JSON ({\"column\":..,\"op\":..,\"value\":..} or {\"and\":[..]}).",
+                false,
+            ),
+            ParamSpec::string(
+                "limit",
+                "Dataset mode only: positive SQL row limit enforced by Snowflake after handoff; defaults to the dataset's configured limit and must satisfy its safety policy.",
                 false,
             ),
             ParamSpec::string("role", "Session role override.", false),
@@ -1301,7 +1341,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "bindings_env",
-                "Env var holding typed positional bindings; binding values are never echoed.",
+                "Raw mode only: env var holding typed positional bindings; binding values are never echoed. Dataset bindings are supplied by the planner.",
                 false,
             ),
             ParamSpec::string("query_tag", "QUERY_TAG for the submitted read.", false),
@@ -1311,19 +1351,7 @@ mod fastmcp_surface {
                 "Emit submission progress events on stderr.",
                 false,
             ),
-        ];
-        params.extend(query_params(false).into_iter().filter(|param| {
-            matches!(
-                param.name,
-                "dataset_id" | "entity" | "from" | "to" | "as_of" | "select" | "filter"
-            )
-        }));
-        params.push(ParamSpec::string(
-            "limit",
-            "Dataset mode only: row limit enforced in the submitted SQL; raw reads must use SQL LIMIT.",
-            false,
-        ));
-        params
+        ]
     }
 
     fn query_submit_args(arguments: &Value) -> McpResult<Vec<String>> {
@@ -1332,21 +1360,21 @@ mod fastmcp_surface {
         if let Some(profile) = optional_string(arguments, "profile")? {
             args.extend(["--profile".to_owned(), profile]);
         }
-        match (
-            optional_string(arguments, "sql")?,
-            optional_string(arguments, "dataset_id")?,
-        ) {
+        let sql = optional_string(arguments, "sql")?;
+        let dataset = optional_string(arguments, "dataset_id")?;
+        let dataset_mode = dataset.is_some();
+        match (sql, dataset) {
             (Some(sql), None) => args.extend(["--sql".to_owned(), sql]),
             (None, Some(dataset)) => args.extend(["--dataset".to_owned(), dataset]),
             (Some(_), Some(_)) => {
                 return Err(invalid_params(
-                    "pass either sql or dataset_id to query_submit, not both",
+                    "pass either `sql` (raw mode) or `dataset_id` (dataset mode), not both",
                     None,
                 ));
             }
             (None, None) => {
                 return Err(invalid_params(
-                    "one of sql or dataset_id is required for query_submit",
+                    "one of `sql` (raw mode) or `dataset_id` (dataset mode) is required",
                     None,
                 ));
             }
@@ -1359,6 +1387,18 @@ mod fastmcp_surface {
             ("select", "--select"),
             ("filter", "--filter"),
             ("limit", "--limit"),
+        ] {
+            if let Some(value) = optional_string(arguments, key)? {
+                if !dataset_mode {
+                    return Err(invalid_params(
+                        format!("`{key}` requires `dataset_id` for asynchronous submission"),
+                        None,
+                    ));
+                }
+                args.extend([flag.to_owned(), value]);
+            }
+        }
+        for (key, flag) in [
             ("role", "--role"),
             ("warehouse", "--warehouse"),
             ("bindings_env", "--bindings-env"),
@@ -2781,11 +2821,22 @@ mod fastmcp_surface {
                     .is_none_or(Vec::is_empty),
                 "the handler validates exactly one of sql and dataset_id"
             );
-            assert_eq!(
-                tool.input_schema["properties"]["dataset_id"]["type"],
-                "string"
-            );
-            assert_eq!(tool.input_schema["properties"]["limit"]["type"], "string");
+            for key in [
+                "sql",
+                "dataset_id",
+                "entity",
+                "from",
+                "to",
+                "as_of",
+                "select",
+                "filter",
+                "limit",
+            ] {
+                assert_eq!(
+                    tool.input_schema["properties"][key]["type"], "string",
+                    "{key}"
+                );
+            }
             assert_eq!(tool.input_schema["additionalProperties"], false);
             assert_eq!(
                 tool.input_schema["properties"]["statement_timeout"]["minimum"],
@@ -2854,6 +2905,108 @@ mod fastmcp_surface {
                     .expect_err("submit requires one source");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
             }
+            Ok(())
+        }
+
+        #[test]
+        fn async_dataset_submit_preserves_axes_and_requires_exactly_one_source()
+        -> Result<(), String> {
+            let predicate = r#"{"column":"TOTAL","op":"gte","value":10}"#;
+            let args = ReadVerb::QuerySubmit
+                .cli_args(&json!({
+                    "dataset_id": "orders", "entity": "customer-7",
+                    "from": "2026-01-01", "to": "2026-01-31",
+                    "as_of": "2026-02-01T00:00:00Z", "select": "CUSTOMER_ID,TOTAL",
+                    "filter": predicate, "limit": "5000", "role": "ANALYST",
+                    "warehouse": "ASYNC_WH", "query_tag": "dataset-handoff",
+                    "statement_timeout": 600, "require_live": true, "progress": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "query",
+                    "submit",
+                    "--dataset",
+                    "orders",
+                    "--entity",
+                    "customer-7",
+                    "--from",
+                    "2026-01-01",
+                    "--to",
+                    "2026-01-31",
+                    "--as-of",
+                    "2026-02-01T00:00:00Z",
+                    "--select",
+                    "CUSTOMER_ID,TOTAL",
+                    "--filter",
+                    predicate,
+                    "--limit",
+                    "5000",
+                    "--role",
+                    "ANALYST",
+                    "--warehouse",
+                    "ASYNC_WH",
+                    "--query-tag",
+                    "dataset-handoff",
+                    "--statement-timeout",
+                    "600",
+                    "--require-live",
+                    "--progress",
+                    "--json",
+                ]
+                .map(str::to_owned)
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "--profile"),
+                "the handler must select the dataset's recorded profile"
+            );
+            for arguments in [
+                json!({}),
+                json!({"sql": "SELECT 1", "dataset_id": "orders"}),
+                json!({"dataset_id": false}),
+                json!({"dataset_id": "orders", "limit": 10}),
+                json!({"dataset_id": "orders", "raw_cells": true}),
+                json!({"dataset_id": "orders", "allow_multiple_statements": true}),
+            ] {
+                let error = ReadVerb::QuerySubmit
+                    .cli_args(&arguments)
+                    .expect_err("invalid asynchronous source or options");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
+            for key in ["entity", "from", "to", "as_of", "select", "filter", "limit"] {
+                let mut arguments = json!({"sql": "SELECT 1"});
+                arguments[key] = json!("10");
+                let error = ReadVerb::QuerySubmit
+                    .cli_args(&arguments)
+                    .expect_err("dataset options must not be silently ignored in raw mode");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn dataset_submit_forwards_binding_handles_for_shared_typed_refusal() -> Result<(), String>
+        {
+            let args = ReadVerb::QuerySubmit
+                .cli_args(&json!({
+                    "dataset_id": "orders",
+                    "bindings_env": "UNSET_DATASET_BINDINGS",
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "query",
+                    "submit",
+                    "--dataset",
+                    "orders",
+                    "--bindings-env",
+                    "UNSET_DATASET_BINDINGS",
+                    "--json",
+                ]
+                .map(str::to_owned)
+            );
             Ok(())
         }
 
