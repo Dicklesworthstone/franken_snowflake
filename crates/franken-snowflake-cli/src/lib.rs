@@ -8469,7 +8469,7 @@ mod tests {
             Body::Envelope { envelope, .. } => render_json(&envelope_json(&envelope)),
             Body::Raw { data } => data,
         };
-        assert!(rendered.contains("COPY INTO @stg/run FROM (select 1) FILE_FORMAT = (TYPE = JSON"));
+        assert!(rendered.contains("COPY INTO @stg/run FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM (select 1)) FILE_FORMAT = (TYPE = JSON"));
         assert!(rendered.contains("\"plan_hash\""));
         assert!(rendered.contains("query write --profile '<profile>' --sql"));
     }

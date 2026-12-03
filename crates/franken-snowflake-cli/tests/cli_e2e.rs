@@ -1135,13 +1135,14 @@ fn store_backed_lookups_are_typed_misses_on_a_fresh_store() {
 #[test]
 fn export_plan_renders_copy_into_and_hands_off_to_query_write() {
     let h = Harness::new("export");
+    let source = "/* export */ SELECT 7 AS \"Event ID\", NULL AS \"optional\"; -- source end";
     let run = h.run(&[
         "export",
         "plan",
         "--profile",
         "e2e",
         "--sql",
-        "select * from events",
+        source,
         "--location",
         "@my_stage/exports/run_001",
         "--format",
@@ -1153,7 +1154,7 @@ fn export_plan_renders_copy_into_and_hands_off_to_query_write() {
     assert_eq!(run.exit, 0, "{}", run.stderr);
     let value = assert_envelope(&run, "export.plan");
     let sql = value["data"]["plan_sql"].as_str().unwrap();
-    assert!(sql.starts_with("COPY INTO @my_stage/exports/run_001 FROM (select * from events)"));
+    assert!(sql.starts_with("COPY INTO @my_stage/exports/run_001 FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM (SELECT 7 AS \"Event ID\", NULL AS \"optional\"))"));
     assert!(sql.contains("TYPE = JSON COMPRESSION = GZIP"));
     assert_eq!(value["data"]["plan_hash"].as_str().unwrap().len(), 64);
     assert!(
@@ -1161,6 +1162,21 @@ fn export_plan_renders_copy_into_and_hands_off_to_query_write() {
             .as_str()
             .unwrap()
             .starts_with("franken-snowflake query write --profile e2e --sql")
+    );
+    let handoff = h.run(&[
+        "query",
+        "write",
+        "--profile",
+        "e2e",
+        "--sql",
+        sql,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(handoff.exit, 0, "{}", handoff.stdout);
+    assert_eq!(
+        assert_envelope(&handoff, "query.write")["data"]["will_submit"],
+        false
     );
 
     let run_csv = h.run(&[
@@ -1196,6 +1212,93 @@ fn export_plan_renders_copy_into_and_hands_off_to_query_write() {
 
     let missing = h.run(&["export", "plan", "--json"]);
     assert_eq!(missing.exit, 64);
+}
+
+#[test]
+fn export_plan_result_scan_and_parquet_options_reach_the_rendered_sql() {
+    let h = Harness::new("export-formats");
+    let query_id = "01bcaafe-0000-0000-0000-000000000001";
+    let jsonl = h.run(&[
+        "export",
+        "plan",
+        "--profile",
+        "e2e",
+        "--query-id",
+        query_id,
+        "--location",
+        "@exports/result",
+        "--format",
+        "jsonl",
+        "--json",
+    ]);
+    assert_eq!(jsonl.exit, 0, "{}", jsonl.stdout);
+    let value = assert_envelope(&jsonl, "export.plan");
+    let sql = value["data"]["plan_sql"].as_str().unwrap();
+    assert!(sql.contains("FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM (SELECT * FROM TABLE(RESULT_SCAN('01bcaafe-0000-0000-0000-000000000001'))))"));
+    assert_eq!(value["data"]["source"]["query_id"], query_id);
+    assert_eq!(value["data"]["will_submit"], false);
+
+    let mut hashes = Vec::new();
+    for header in ["true", "false"] {
+        let run = h.run(&[
+            "export",
+            "plan",
+            "--profile",
+            "e2e",
+            "--query-id",
+            query_id,
+            "--location",
+            "@exports/result",
+            "--format",
+            "parquet",
+            "--compression",
+            "snappy",
+            "--header",
+            header,
+            "--json",
+        ]);
+        assert_eq!(run.exit, 0, "{}", run.stdout);
+        let value = assert_envelope(&run, "export.plan");
+        let sql = value["data"]["plan_sql"].as_str().unwrap();
+        assert!(sql.contains("FILE_FORMAT = (TYPE = PARQUET COMPRESSION = SNAPPY)"));
+        assert!(sql.contains(&format!(" HEADER = {} ", header.to_ascii_uppercase())));
+        assert!(!sql.contains("OBJECT_CONSTRUCT"));
+        hashes.push(value["data"]["plan_hash"].clone());
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn export_plan_refuses_incompatible_server_codecs_before_handoff() {
+    let h = Harness::new("export-codecs");
+    for (format, compression) in [("csv", "snappy"), ("jsonl", "snappy"), ("parquet", "gzip")] {
+        let run = h.run(&[
+            "export",
+            "plan",
+            "--profile",
+            "e2e",
+            "--sql",
+            "SELECT 1 AS ID",
+            "--location",
+            "@exports/result",
+            "--format",
+            format,
+            "--compression",
+            compression,
+            "--json",
+        ]);
+        assert_eq!(run.exit, 64, "{}", run.stdout);
+        let value = assert_envelope(&run, "export.plan");
+        assert_eq!(value["error"]["code"], "FSNOW-1001");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not support")
+        );
+        assert!(value["data"].get("plan_sql").is_none());
+        assert!(value["data"].get("execute_with").is_none());
+    }
 }
 
 #[test]

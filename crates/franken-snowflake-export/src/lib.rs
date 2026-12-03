@@ -14,6 +14,7 @@ use std::error::Error;
 use std::fmt;
 
 use franken_snowflake_core::redact::redact;
+use franken_snowflake_core::sql_lexer::{self, SqlTokenKind};
 use serde::{Deserialize, Serialize};
 
 /// Crate version string.
@@ -54,6 +55,11 @@ pub enum ExportError {
     InvalidCopyLocation { location: String, reason: String },
     /// The COPY INTO query/source text is empty or unsafe for a single statement.
     UnsafeCopySource { reason: String },
+    /// Snowflake cannot unload the requested format with this compression.
+    UnsupportedCopyCompression {
+        format: ExportFormat,
+        compression: CopyCompression,
+    },
     /// Content address verification failed because byte length differed.
     ByteLengthMismatch { expected: u64, actual: u64 },
     /// Content address verification failed because the BLAKE3 digest differed.
@@ -96,6 +102,18 @@ impl fmt::Display for ExportError {
                 write!(f, "invalid COPY INTO location {location:?}: {reason}")
             }
             Self::UnsafeCopySource { reason } => write!(f, "unsafe COPY INTO source: {reason}"),
+            Self::UnsupportedCopyCompression {
+                format,
+                compression,
+            } => write!(
+                f,
+                "COPY INTO {format} does not support {} compression; use {}",
+                compression.snowflake_sql(),
+                match format {
+                    ExportFormat::Csv | ExportFormat::Jsonl => "NONE or GZIP",
+                    ExportFormat::Parquet => "NONE or SNAPPY",
+                }
+            ),
             Self::ByteLengthMismatch { expected, actual } => {
                 write!(
                     f,
@@ -234,8 +252,8 @@ impl CopyCompression {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CopySource {
-    /// A single read-only SELECT query. Semicolons are refused to prevent
-    /// multi-statement export plans.
+    /// A single read-only SELECT or WITH query. One trailing terminator and
+    /// surrounding comments are removed before nesting it in the export SQL.
     Query { sql: String },
     /// Re-fetch a completed query through RESULT_SCAN using its query id.
     ResultScan { query_id: String },
@@ -245,10 +263,7 @@ impl CopySource {
     /// Render the source SELECT for a COPY INTO plan.
     pub fn to_sql(&self) -> ExportResult<String> {
         match self {
-            Self::Query { sql } => {
-                validate_single_statement_sql(sql)?;
-                Ok(sql.trim().to_owned())
-            }
+            Self::Query { sql } => normalized_copy_source_sql(sql),
             Self::ResultScan { query_id } => {
                 validate_result_scan_query_id(query_id)?;
                 Ok(format!(
@@ -267,7 +282,7 @@ pub struct CopyIntoOptions {
     pub format: ExportFormat,
     /// Snowflake-side compression.
     pub compression: CopyCompression,
-    /// Include a header row for CSV unloads.
+    /// Include a CSV header row or preserve Parquet column names. Ignored for JSONL.
     pub header: bool,
     /// Ask Snowflake to overwrite target files.
     pub overwrite: bool,
@@ -330,17 +345,47 @@ impl CopyIntoPlan {
         self
     }
 
-    /// Render deterministic COPY INTO SQL.
+    /// Render deterministic COPY INTO SQL. JSONL constructs one object per
+    /// source row, retaining the column names and SQL NULL-valued fields.
     pub fn to_sql(&self) -> ExportResult<String> {
+        // Snowflake's server-side codecs differ from the local Parquet writer.
+        // https://docs.snowflake.com/en/sql-reference/sql/copy-into-location
+        // (format type options, consulted 2026-12-03).
+        if matches!(
+            (self.options.format, self.options.compression),
+            (
+                ExportFormat::Csv | ExportFormat::Jsonl,
+                CopyCompression::Snappy
+            ) | (ExportFormat::Parquet, CopyCompression::Gzip)
+        ) {
+            return Err(ExportError::UnsupportedCopyCompression {
+                format: self.options.format,
+                compression: self.options.compression,
+            });
+        }
         let location_sql = copy_location_sql(&self.location)?;
         let source_sql = self.source.to_sql()?;
+        // JSON unloads require one semi-structured value, not arbitrary
+        // relational columns. Match local JSONL's object-per-row contract and
+        // retain NULL fields (OBJECT_CONSTRUCT alone would omit them).
+        // https://docs.snowflake.com/en/user-guide/data-unload-considerations#unload-a-relational-table-to-json
+        // https://docs.snowflake.com/en/sql-reference/functions/object_construct_keep_null
+        // (consulted 2026-12-03).
+        let source_sql = if self.options.format == ExportFormat::Jsonl {
+            format!("SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM ({source_sql})")
+        } else {
+            source_sql
+        };
         let mut sql = format!(
             "COPY INTO {} FROM ({}) FILE_FORMAT = ({})",
             location_sql,
             source_sql,
             self.file_format_clause()
         );
-        if self.options.format == ExportFormat::Csv {
+        if matches!(
+            self.options.format,
+            ExportFormat::Csv | ExportFormat::Parquet
+        ) {
             sql.push_str(if self.options.header {
                 " HEADER = TRUE"
             } else {
@@ -1681,118 +1726,50 @@ fn is_copy_location_byte(byte: u8) -> bool {
     )
 }
 
-fn validate_single_statement_sql(sql: &str) -> ExportResult<()> {
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return Err(ExportError::UnsafeCopySource {
-            reason: "source query is empty".to_owned(),
-        });
+fn normalized_copy_source_sql(sql: &str) -> ExportResult<String> {
+    let refused = |reason: &str| ExportError::UnsafeCopySource {
+        reason: reason.to_owned(),
+    };
+    // Use the same Snowflake string/comment rules as the read guard. Taking
+    // the significant source span removes a trailing ';' and line comments
+    // that would otherwise swallow the generated closing parentheses.
+    let lexed = sql_lexer::lex(sql);
+    if lexed.is_unreliable() {
+        return Err(refused("source query has unterminated or ambiguous SQL"));
     }
-    if !starts_with_keyword(trimmed, "select") && !starts_with_keyword(trimmed, "with") {
-        return Err(ExportError::UnsafeCopySource {
-            reason: "source query must begin with SELECT or WITH".to_owned(),
-        });
+    let Some(first) = lexed.significant().next() else {
+        return Err(refused("source query is empty"));
+    };
+    if lexed.statement_count() != 1 || lexed.has_empty_statement() {
+        return Err(refused("source query must contain exactly one statement"));
     }
-    validate_wrapped_copy_source_sql(trimmed)?;
-    Ok(())
-}
-
-fn validate_wrapped_copy_source_sql(sql: &str) -> ExportResult<()> {
-    let mut paren_depth = 0i32;
-    let mut chars = sql.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
-        match ch {
-            ';' => {
-                return Err(ExportError::UnsafeCopySource {
-                    reason: "source query must be one statement without semicolons".to_owned(),
-                });
-            }
-            '\'' => scan_single_quoted_sql_string(&mut chars)?,
-            '"' => scan_double_quoted_sql_identifier(&mut chars)?,
-            '(' => paren_depth = paren_depth.saturating_add(1),
-            ')' => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    return Err(ExportError::UnsafeCopySource {
-                        reason: "source query closes the COPY INTO wrapper".to_owned(),
-                    });
-                }
-            }
-            '-' if matches!(chars.peek(), Some((_, '-'))) => {
-                return Err(ExportError::UnsafeCopySource {
-                    reason: "source query must not contain SQL comments".to_owned(),
-                });
-            }
-            '/' if matches!(chars.peek(), Some((_, '*'))) => {
-                return Err(ExportError::UnsafeCopySource {
-                    reason: "source query must not contain SQL comments".to_owned(),
-                });
+    if !matches!(first.word().as_deref(), Some("select" | "with")) {
+        return Err(refused("source query must begin with SELECT or WITH"));
+    }
+    if !sql_lexer::is_read_statement(&lexed) || sql_lexer::read_side_effect(&lexed).is_some() {
+        return Err(refused("source query must be a side-effect-free read"));
+    }
+    let mut paren_depth = 0usize;
+    let mut end = first.start + first.text.len();
+    for token in lexed.significant() {
+        if token.kind == SqlTokenKind::Semicolon {
+            break;
+        }
+        match token.text {
+            "(" => paren_depth += 1,
+            ")" => {
+                paren_depth = paren_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| refused("source query closes the COPY INTO wrapper"))?;
             }
             _ => {}
         }
+        end = token.start + token.text.len();
     }
     if paren_depth != 0 {
-        return Err(ExportError::UnsafeCopySource {
-            reason: "source query has unbalanced parentheses".to_owned(),
-        });
+        return Err(refused("source query has unbalanced parentheses"));
     }
-    Ok(())
-}
-
-fn scan_single_quoted_sql_string<I>(chars: &mut std::iter::Peekable<I>) -> ExportResult<()>
-where
-    I: Iterator<Item = (usize, char)>,
-{
-    while let Some((_, ch)) = chars.next() {
-        if ch == '\\' {
-            if chars.next().is_none() {
-                break;
-            }
-            continue;
-        }
-        if ch == '\'' {
-            if matches!(chars.peek(), Some((_, '\''))) {
-                chars.next();
-            } else {
-                return Ok(());
-            }
-        }
-    }
-    Err(ExportError::UnsafeCopySource {
-        reason: "source query has an unterminated string literal".to_owned(),
-    })
-}
-
-fn scan_double_quoted_sql_identifier<I>(chars: &mut std::iter::Peekable<I>) -> ExportResult<()>
-where
-    I: Iterator<Item = (usize, char)>,
-{
-    while let Some((_, ch)) = chars.next() {
-        if ch == '"' {
-            if matches!(chars.peek(), Some((_, '"'))) {
-                chars.next();
-            } else {
-                return Ok(());
-            }
-        }
-    }
-    Err(ExportError::UnsafeCopySource {
-        reason: "source query has an unterminated quoted identifier".to_owned(),
-    })
-}
-
-fn starts_with_keyword(input: &str, keyword: &str) -> bool {
-    if input.len() < keyword.len() {
-        return false;
-    }
-    let (head, rest) = input.split_at(keyword.len());
-    if !head.eq_ignore_ascii_case(keyword) {
-        return false;
-    }
-    match rest.chars().next() {
-        Some(ch) => ch.is_ascii_whitespace() || ch == '(',
-        None => true,
-    }
+    Ok(sql[first.start..end].to_owned())
 }
 
 fn validate_result_scan_query_id(query_id: &str) -> ExportResult<()> {
@@ -1966,9 +1943,17 @@ mod tests {
         for sql in [
             "select 1) FILE_FORMAT=(TYPE=CSV) --",
             "select (1",
-            "select 1 -- hide wrapper",
-            "select 1 /* hide wrapper */",
+            "select 1 -- comment\n) FILE_FORMAT=(TYPE=CSV)",
+            "select 1 /* unterminated comment",
+            "select 1 /* /* ambiguous */ ) */",
             "select 'safe\\'s fine') FILE_FORMAT=(TYPE=CSV)",
+            "select $$it's safe$$; drop table t",
+            "select 1;;",
+            ";select 1",
+            "with x as (select 1) delete from t",
+            "select system$abort_session(1)",
+            "select my_sequence.nextval",
+            "a€€ select 1",
         ] {
             let plan = CopyIntoPlan::new(
                 "@exports/run_001",
@@ -1976,11 +1961,152 @@ mod tests {
                     sql: sql.to_owned(),
                 },
             );
-            assert!(matches!(
-                plan.to_sql(),
-                Err(ExportError::UnsafeCopySource { .. })
-            ));
+            assert!(
+                matches!(plan.to_sql(), Err(ExportError::UnsafeCopySource { .. })),
+                "{sql}"
+            );
         }
+    }
+
+    #[test]
+    fn copy_into_source_preserves_sql_while_removing_wrapper_unsafe_trivia() -> ExportResult<()> {
+        for (sql, expected) in [
+            ("-- before\nSELECT 1; -- after ) ; DROP TABLE t", "SELECT 1"),
+            ("SELECT 1 /* trailing block */;", "SELECT 1"),
+            ("SELECT 1 // trailing line ) ;", "SELECT 1"),
+            ("SELECT 1 -- trailing line ) ;", "SELECT 1"),
+            ("SELECT 1 /* trailing block */", "SELECT 1"),
+            (
+                "SELECT 1 -- keep this newline\n + 2; /* after */",
+                "SELECT 1 -- keep this newline\n + 2",
+            ),
+            ("SELECT/* a separator */1;", "SELECT/* a separator */1"),
+            (
+                "SELECT $$it's a ); -- literal$$ AS \"Semi;\"\"Quote\", NULL AS \"日本語\";",
+                "SELECT $$it's a ); -- literal$$ AS \"Semi;\"\"Quote\", NULL AS \"日本語\"",
+            ),
+            (
+                "WITH x AS (SELECT ';' AS n) SELECT n FROM x;",
+                "WITH x AS (SELECT ';' AS n) SELECT n FROM x",
+            ),
+        ] {
+            let source = CopySource::Query {
+                sql: sql.to_owned(),
+            };
+            assert_eq!(source.to_sql()?, expected, "{sql}");
+            let plan = CopyIntoPlan::new("@exports/sources", source);
+            let canonical = CopyIntoPlan::new(
+                "@exports/sources",
+                CopySource::Query {
+                    sql: expected.to_owned(),
+                },
+            );
+            assert_eq!(plan.to_sql()?, canonical.to_sql()?, "{sql}");
+            assert_eq!(plan.plan_hash()?, canonical.plan_hash()?, "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_into_jsonl_constructs_named_rows_and_keeps_nulls() -> ExportResult<()> {
+        for source_sql in [
+            "SELECT 7 AS \"Event ID\", NULL AS \"nullable\", 'a  b' AS \"quoted\"\"name\"",
+            "SELECT PARSE_JSON('{\"a\":1}') AS \"Payload\"",
+        ] {
+            let plan = CopyIntoPlan::new(
+                "@exports/rows",
+                CopySource::Query {
+                    sql: format!("{source_sql}; -- end"),
+                },
+            )
+            .with_options(CopyIntoOptions {
+                format: ExportFormat::Jsonl,
+                max_file_size: None,
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.to_sql()?,
+                format!(
+                    "COPY INTO @exports/rows FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM ({source_sql})) FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) OVERWRITE = FALSE SINGLE = FALSE"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_into_parquet_preserves_column_names_and_honors_header_choice() -> ExportResult<()> {
+        let mut plan = CopyIntoPlan::new(
+            "@exports/rows",
+            CopySource::Query {
+                sql: "SELECT 7 AS \"Event ID\", 'x' AS NAME".to_owned(),
+            },
+        )
+        .with_options(CopyIntoOptions {
+            format: ExportFormat::Parquet,
+            compression: CopyCompression::Snappy,
+            max_file_size: None,
+            ..Default::default()
+        });
+        assert_eq!(
+            plan.to_sql()?,
+            "COPY INTO @exports/rows FROM (SELECT 7 AS \"Event ID\", 'x' AS NAME) FILE_FORMAT = (TYPE = PARQUET COMPRESSION = SNAPPY) HEADER = TRUE OVERWRITE = FALSE SINGLE = FALSE"
+        );
+        let with_names = plan.plan_hash()?;
+        plan.options.header = false;
+        assert!(plan.to_sql()?.contains(" HEADER = FALSE "));
+        assert_ne!(with_names, plan.plan_hash()?);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_into_plan_refuses_server_format_codec_mismatches() -> ExportResult<()> {
+        for (format, compression) in [
+            (ExportFormat::Csv, CopyCompression::None),
+            (ExportFormat::Csv, CopyCompression::Gzip),
+            (ExportFormat::Jsonl, CopyCompression::None),
+            (ExportFormat::Jsonl, CopyCompression::Gzip),
+            (ExportFormat::Parquet, CopyCompression::None),
+            (ExportFormat::Parquet, CopyCompression::Snappy),
+        ] {
+            CopyIntoPlan::new(
+                "@exports/codecs",
+                CopySource::Query {
+                    sql: "SELECT 1 AS ID".to_owned(),
+                },
+            )
+            .with_options(CopyIntoOptions {
+                format,
+                compression,
+                ..Default::default()
+            })
+            .to_sql()?;
+        }
+        for (format, compression) in [
+            (ExportFormat::Csv, CopyCompression::Snappy),
+            (ExportFormat::Jsonl, CopyCompression::Snappy),
+            (ExportFormat::Parquet, CopyCompression::Gzip),
+        ] {
+            let plan = CopyIntoPlan::new(
+                "@exports/codecs",
+                CopySource::Query {
+                    sql: "SELECT 1 AS ID".to_owned(),
+                },
+            )
+            .with_options(CopyIntoOptions {
+                format,
+                compression,
+                ..Default::default()
+            });
+            let expected = ExportError::UnsupportedCopyCompression {
+                format,
+                compression,
+            };
+            assert_eq!(plan.to_sql(), Err(expected.clone()));
+            assert_eq!(plan.plan_hash(), Err(expected.clone()));
+            assert_eq!(plan.plan_receipt(123), Err(expected));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2381,7 +2507,7 @@ mod tests {
         let sql = plan.to_sql().map_err(|e| e.to_string())?;
         assert_eq!(
             sql,
-            "COPY INTO @exports/run_jsonl FROM (SELECT * FROM TABLE(RESULT_SCAN('01bcaafe-0000-0000-0000-000000000001'))) FILE_FORMAT = (TYPE = JSON COMPRESSION = GZIP) OVERWRITE = TRUE SINGLE = TRUE"
+            "COPY INTO @exports/run_jsonl FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM (SELECT * FROM TABLE(RESULT_SCAN('01bcaafe-0000-0000-0000-000000000001')))) FILE_FORMAT = (TYPE = JSON COMPRESSION = GZIP) OVERWRITE = TRUE SINGLE = TRUE"
         );
         let address = plan.plan_address().map_err(|e| e.to_string())?;
         assert_eq!(address.algorithm, "blake3");

@@ -860,7 +860,7 @@ that live transport and credentials are required); it never fakes an execution.
 | `fsnow catalog cycles <profile> --json` | Dependency cycles in the catalog graph |
 | `fsnow receipt show <receipt-hash> --json` | Look up a content-addressed query receipt, its partition evidence, and the audit events that reference it |
 | `fsnow receipt refetch <receipt-hash> [--profile <p>] [--limit <rows>] [--raw-cells] --json` | Re-read a completed statement's rows from Snowflake's result cache (`RESULT_SCAN` on the receipt's query id, kept about 24 hours) without running it again; an older receipt is refused (`FSNOW-7001`), an unknown one is `FSNOW-7002` (live feature) |
-| `fsnow export plan --profile <p> --sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl] [--compression gzip] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json` | Build a content-addressed `COPY INTO <stage>` plan (Snowflake-side unload) and the exact `query write` command that executes it |
+| `fsnow export plan --profile <p> --sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl\|parquet] [--compression none\|gzip\|snappy] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json` | Build a content-addressed `COPY INTO <stage>` plan (Snowflake-side unload) and the exact `query write` command that executes it |
 | `fsnow export run [--profile <p>] --dataset <id>\|--sql <select>\|--query-id <id> --format csv\|jsonl\|parquet\|frame [--compression none\|snappy\|gzip] --out <path> [--overwrite] [--max-rows <n>] [--progress] --json` | Run a read live and write a content-addressed local CSV/JSONL/Parquet/frame artifact (live feature; frame requires `--features frankenpandas`). CSV, JSONL, and Parquet stream to an atomic temporary file as partitions arrive; a result over `--max-rows` (default 1000000) is refused with no file left. `--progress` (also on `query run`) writes one JSON object per statement event (`submitted`, `polled`, `partition_fetched` with rows and bytes, `completed`) to stderr; stdout stays the single envelope. An existing file is replaced only with `--overwrite` (atomically, via rename); a symlink or non-file target is refused. The envelope reports `resolved_path` and `overwrote` |
 
 ```bash
@@ -870,6 +870,24 @@ fsnow export run --profile demo-prod --sql "select * from events" --format jsonl
 fsnow export run --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --max-rows 2000000 --format parquet --out events.parquet --json
 fsnow receipt show 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 --json
 ```
+
+Server-side JSONL plans construct one object per source row with
+[`OBJECT_CONSTRUCT_KEEP_NULL(*)`](https://docs.snowflake.com/en/sql-reference/functions/object_construct_keep_null),
+using the result column names as keys and retaining SQL NULL-valued fields.
+This works for relational `--sql` queries and `--query-id` results, matching
+local JSONL's row structure. A single VARIANT column is now nested under its
+column name instead of being emitted as the whole record. Quote column aliases
+to preserve their case; Snowflake controls the order of object keys. Source SQL
+may include comments and one trailing semicolon; the planner removes surrounding
+comments and that terminator before safely nesting the single read query.
+
+[Snowflake-side format options](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location)
+differ from local export codecs: CSV/JSONL plans accept `none` (the default) or
+`gzip`, while Parquet plans accept `none` (the default) or `snappy`. Unsupported
+pairs are refused before producing an execution command. `--header true` (the
+default) includes CSV headings and preserves Parquet column names;
+`--header false` asks Snowflake for generic Parquet column names. Local Parquet
+continues to support gzip compression.
 
 Catalog indexes bind the exact profile, snapshot provenance, and scoped metadata
 contents. Changing a comment, switching scopes, or replacing a snapshot rebuilds
