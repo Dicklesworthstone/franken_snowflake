@@ -576,7 +576,9 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
     /// Fetch completed partitions in order and stream them into the caller's
     /// sink. Non-200 responses are typed failures, never partition data. A
     /// cancellation at any await boundary honors the request's cleanup policy
-    /// before preserving the original cancellation reason.
+    /// before preserving the original cancellation reason. The child deadline
+    /// covers the entire stream, including inline seeds and sink delivery;
+    /// cleanup retains its independent bounded reserve.
     pub async fn stream_partitions<S>(
         &self,
         cx: &Cx,
@@ -590,25 +592,53 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             Ok(summary) => summary,
             Err(error) => return TransportOutcome::err(error.into_snowflake_error()),
         };
-        if cx.checkpoint().is_err() {
-            let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
+        if let Some(reason) = partition_stream_interruption(cx, request.child_budget) {
             return self
                 .cancel_stream_after_local_cancel(cx, &request, reason)
                 .await;
         }
+
+        // An exchange or sink may remain pending without observing the child
+        // budget. Bound the whole operation, then release its future before
+        // starting cleanup. Unlike a submit, this GET-only operation cannot
+        // lose an as-yet-unknown statement handle when it is interrupted.
+        let streaming = self.stream_partitions_with_budget(cx, &request, sink);
+        let outcome = match cx.budget().meet(request.child_budget).deadline {
+            Some(deadline) => match asupersync::time::timeout_at(deadline, streaming).await {
+                Ok(outcome) => outcome,
+                Err(_elapsed) => {
+                    TransportOutcome::cancelled(cancel_reason_or(cx, CancelReason::deadline))
+                }
+            },
+            None => streaming.await,
+        };
+        match outcome {
+            TransportOutcome::Ok(()) => TransportOutcome::ok(summary),
+            TransportOutcome::Err(error) => TransportOutcome::err(error),
+            TransportOutcome::Cancelled(reason) => {
+                self.cancel_stream_after_local_cancel(cx, &request, reason)
+                    .await
+            }
+            TransportOutcome::Panicked(payload) => TransportOutcome::panicked(payload),
+        }
+    }
+
+    async fn stream_partitions_with_budget<S>(
+        &self,
+        cx: &Cx,
+        request: &PartitionStreamRequest,
+        sink: &mut S,
+    ) -> TransportOutcome<()>
+    where
+        S: PartitionSink,
+    {
         for partition in request.seed_partitions.iter().cloned() {
-            if cx.checkpoint().is_err() {
-                let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
-                return self
-                    .cancel_stream_after_local_cancel(cx, &request, reason)
-                    .await;
+            if let Some(reason) = partition_stream_interruption(cx, request.child_budget) {
+                return TransportOutcome::cancelled(reason);
             }
             let accepted = sink.accept(cx, partition).await;
-            if cx.checkpoint().is_err() {
-                let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
-                return self
-                    .cancel_stream_after_local_cancel(cx, &request, reason)
-                    .await;
+            if let Some(reason) = partition_stream_interruption(cx, request.child_budget) {
+                return TransportOutcome::cancelled(reason);
             }
             if let Err(error) = accepted {
                 return TransportOutcome::err(error.into_snowflake_error());
@@ -616,11 +646,8 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         }
 
         for partition in request.first_partition..request.end_partition_exclusive {
-            if cx.checkpoint().is_err() {
-                let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
-                return self
-                    .cancel_stream_after_local_cancel(cx, &request, reason)
-                    .await;
+            if let Some(reason) = partition_stream_interruption(cx, request.child_budget) {
+                return TransportOutcome::cancelled(reason);
             }
             let fetched: TransportOutcome<PartitionBody> = self
                 .execute(
@@ -635,19 +662,19 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                 )
                 .await;
             // A successful exchange can become ready on the same wake as a
-            // local cancel. Check before handing its bytes to a side-effecting
-            // sink, and do not let a transport error hide that cancellation.
+            // local cancel or the child deadline. Check before handing its
+            // bytes to a side-effecting sink, and do not let a transport error
+            // hide that cancellation. timeout_at prefers ready work, so this
+            // check is also necessary at the exact deadline.
             let reason = match &fetched {
                 TransportOutcome::Cancelled(reason) => Some(reason.clone()),
-                TransportOutcome::Ok(_) | TransportOutcome::Err(_) if cx.checkpoint().is_err() => {
-                    Some(cancel_reason_or(cx, CancelReason::parent_cancelled))
+                TransportOutcome::Ok(_) | TransportOutcome::Err(_) => {
+                    partition_stream_interruption(cx, request.child_budget)
                 }
                 _ => None,
             };
             if let Some(reason) = reason {
-                return self
-                    .cancel_stream_after_local_cancel(cx, &request, reason)
-                    .await;
+                return TransportOutcome::cancelled(reason);
             }
             let body = match fetched {
                 TransportOutcome::Ok(body) => body,
@@ -664,18 +691,18 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                 compression: body.compression,
             };
             let accepted = sink.accept(cx, decoded).await;
-            if cx.checkpoint().is_err() {
-                let reason = cancel_reason_or(cx, CancelReason::parent_cancelled);
-                return self
-                    .cancel_stream_after_local_cancel(cx, &request, reason)
-                    .await;
+            if let Some(reason) = partition_stream_interruption(cx, request.child_budget) {
+                return TransportOutcome::cancelled(reason);
             }
             if let Err(error) = accepted {
                 return TransportOutcome::err(error.into_snowflake_error());
             }
         }
 
-        TransportOutcome::ok(summary)
+        match partition_stream_interruption(cx, request.child_budget) {
+            Some(reason) => TransportOutcome::cancelled(reason),
+            None => TransportOutcome::ok(()),
+        }
     }
 
     async fn cancel_stream_after_local_cancel(
@@ -2211,6 +2238,16 @@ fn cancel_reason_or(cx: &Cx, fallback: fn() -> CancelReason) -> CancelReason {
     cx.cancel_reason().unwrap_or_else(fallback)
 }
 
+/// A child budget constrains delivery as well as transport. Checking the
+/// caller first preserves explicit cancellation without cancelling the parent
+/// when only this stream's deadline or quota is exhausted.
+fn partition_stream_interruption(cx: &Cx, child_budget: Budget) -> Option<CancelReason> {
+    if cx.checkpoint().is_err() {
+        return Some(cancel_reason_or(cx, CancelReason::parent_cancelled));
+    }
+    budget_exhaustion_reason_at(cx.budget().meet(child_budget), cx.now_for_observability())
+}
+
 /// Backoff is query work too: a partition's tighter child deadline must bound
 /// both the exchange and its retry delay. Sleeping against only the ambient
 /// context can keep a cancelled child waiting for a long `Retry-After` before
@@ -2337,7 +2374,9 @@ fn bounded_cleanup_context(cx: &Cx, limit: Duration) -> Result<(Cx, Budget), Tra
 
 /// Async partition sink.
 pub trait PartitionSink {
-    /// Accept a decoded partition in order.
+    /// Accept a decoded partition in order. The stream may drop this future
+    /// when its deadline expires, so delivery must tolerate cancellation.
+    /// Effects completed before that boundary are not rolled back by transport.
     fn accept(
         &mut self,
         cx: &Cx,
@@ -2358,7 +2397,8 @@ pub struct PartitionStreamRequest {
     pub end_partition_exclusive: u32,
     /// Maximum concurrent fetches.
     pub max_concurrent_fetches: usize,
-    /// Child budget meet-composed with the ambient query budget for each fetch.
+    /// Child budget meet-composed with the ambient query budget. Its deadline
+    /// bounds the whole stream, including seed delivery, fetches and sinks.
     pub child_budget: Budget,
     /// Whether a local cancellation should attempt a remote statement cancel.
     pub remote_cancel_on_local_cancel: bool,
@@ -5008,6 +5048,358 @@ mod tests {
             assert_eq!(requests[0].method, Method::Post);
             assert!(requests[0].url.ends_with("/stmt-stream/cancel"));
         });
+    }
+
+    #[test]
+    fn partition_stream_exhausted_child_budget_blocks_seeds_and_empty_success() {
+        asupersync::test_utils::run_test(|| async {
+            for (budget, kind) in [
+                (
+                    Budget::new().with_deadline(Time::ZERO),
+                    CancelKind::Deadline,
+                ),
+                (Budget::new().with_poll_quota(0), CancelKind::PollQuota),
+                (Budget::new().with_cost_quota(0), CancelKind::CostBudget),
+            ] {
+                for seeds in [false, true] {
+                    for cleanup in [false, true] {
+                        let cx = Cx::for_testing();
+                        let client = scripted_client(1, vec![ok_json(200, "{}")]);
+                        let request = PartitionStreamRequest {
+                            child_budget: budget,
+                            end_partition_exclusive: 1,
+                            remote_cancel_on_local_cancel: cleanup,
+                            seed_partitions: if seeds {
+                                vec![decoded_partition(0)]
+                            } else {
+                                Vec::new()
+                            },
+                            ..partition_stream_request()
+                        };
+                        let mut sink = RecordingPartitionSink::default();
+                        let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                        assert!(
+                            matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                                if reason.kind == kind),
+                            "{kind:?}, seeds={seeds}, cleanup={cleanup}: {outcome:?}",
+                        );
+                        assert!(
+                            sink.accepted.is_empty(),
+                            "no seed escapes the exhausted budget"
+                        );
+                        let requests = client.client.requests();
+                        assert_eq!(requests.len(), usize::from(cleanup));
+                        assert!(requests.iter().all(|request| {
+                            request.method == Method::Post
+                                && request.url.ends_with("/stmt-stream/cancel")
+                        }));
+                        assert!(cx.cancel_reason().is_none(), "child does not cancel parent");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Deliberately disregard RawHttp's supplied timeout. The stream's child
+    /// deadline must also cover uncooperative and exact-boundary responses.
+    struct DelayedPartitionRaw {
+        script: ScriptedRaw,
+        delay: Option<Duration>,
+    }
+
+    impl RawHttp for DelayedPartitionRaw {
+        async fn send(
+            &self,
+            cx: &Cx,
+            method: Method,
+            url: String,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+            timeout: Option<Duration>,
+        ) -> Result<Response, AsupersyncClientError> {
+            let partition = url.contains("?partition=");
+            let response = self
+                .script
+                .send(cx, method, url, headers, body, timeout)
+                .await;
+            if partition {
+                match self.delay {
+                    Some(delay) => asupersync::time::sleep(cx.now_for_observability(), delay).await,
+                    None => std::future::pending().await,
+                }
+            }
+            response
+        }
+    }
+
+    #[test]
+    fn partition_stream_deadline_rejects_ready_and_pending_fetches_before_sink() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        for delay_ms in [Some(24_u64), Some(25), Some(26), None] {
+            for cleanup in [false, true] {
+                let within_budget = delay_ms == Some(24);
+                let mut runtime = LabRuntime::new(LabConfig::new(31));
+                let region = runtime.state.create_root_region(Budget::INFINITE);
+                let (task, mut handle) = runtime
+                    .state
+                    .create_task(region, Budget::INFINITE, async move {
+                        let cx = Cx::current().expect("active lab task");
+                        let started = cx.now_for_observability();
+                        let client = SnowflakeHttpClient::new(
+                            fast_retry_config(1),
+                            DelayedPartitionRaw {
+                                script: ScriptedRaw::new(vec![
+                                    ok_json(200, r#"[["bounded row"]]"#),
+                                    ok_json(200, "{}"),
+                                ]),
+                                delay: delay_ms.map(Duration::from_millis),
+                            },
+                        );
+                        let request = PartitionStreamRequest {
+                            child_budget: Budget::new()
+                                .with_deadline(started + Duration::from_millis(25)),
+                            end_partition_exclusive: 2,
+                            remote_cancel_on_local_cancel: cleanup,
+                            seed_partitions: Vec::new(),
+                            ..partition_stream_request()
+                        };
+                        let mut sink = RecordingPartitionSink::default();
+                        let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                        if within_budget {
+                            assert!(matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+                            assert_eq!(sink.accepted.len(), 1);
+                            assert_eq!(sink.accepted[0].body, br#"[["bounded row"]]"#);
+                        } else {
+                            assert!(
+                                matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                                    if reason.kind == CancelKind::Deadline),
+                                "delay={delay_ms:?}: {outcome:?}",
+                            );
+                            assert!(sink.accepted.is_empty(), "late response cannot reach sink");
+                        }
+                        assert_eq!(
+                            cx.now_for_observability().duration_since(started),
+                            if within_budget {
+                                24_000_000
+                            } else {
+                                25_000_000
+                            },
+                        );
+                        let requests = client.client.script.requests();
+                        assert_eq!(requests.len(), 1 + usize::from(cleanup && !within_budget));
+                        assert_eq!(requests[0].method, Method::Get);
+                        assert_eq!(requests[0].timeout, Some(Duration::from_millis(25)));
+                        if cleanup && !within_budget {
+                            assert_eq!(requests[1].method, Method::Post);
+                            assert!(requests[1].url.ends_with("/stmt-stream/cancel"));
+                            assert!(requests[1].timeout.is_some_and(|limit| {
+                                !limit.is_zero() && limit <= DEFAULT_CANCEL_ATTEMPT_TIMEOUT
+                            }));
+                        }
+                        assert!(cx.cancel_reason().is_none());
+                    })
+                    .expect("spawn bounded stream");
+                runtime.scheduler.lock().schedule(task, 0);
+                runtime.run_until_idle();
+                assert!(matches!(handle.try_join(), Ok(None)));
+                runtime.advance_time(if within_budget {
+                    24_000_000
+                } else {
+                    25_000_000
+                });
+                runtime.run_until_quiescent();
+                assert!(matches!(handle.try_join(), Ok(Some(()))));
+                assert!(runtime.is_quiescent());
+                assert!(runtime.check_invariants().is_empty());
+            }
+        }
+    }
+
+    struct DelayedPartitionSink {
+        delay: Option<Duration>,
+        started: Vec<u32>,
+        completed: Vec<u32>,
+        reject: bool,
+    }
+
+    impl PartitionSink for DelayedPartitionSink {
+        async fn accept(
+            &mut self,
+            cx: &Cx,
+            partition: DecodedPartition,
+        ) -> Result<(), TransportError> {
+            self.started.push(partition.partition);
+            match self.delay {
+                Some(delay) => asupersync::time::sleep(cx.now_for_observability(), delay).await,
+                None => std::future::pending().await,
+            }
+            self.completed.push(partition.partition);
+            if self.reject {
+                Err(TransportError::new(
+                    TransportErrorCode::ResponseDecodeFailed,
+                    "sink returned after its wait",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn partition_stream_deadline_bounds_final_seed_and_download_sink_waits() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        for seed in [false, true] {
+            for delay_ms in [Some(24_u64), Some(25), Some(26), None] {
+                let within_budget = delay_ms == Some(24);
+                let mut runtime = LabRuntime::new(LabConfig::new(37));
+                let region = runtime.state.create_root_region(Budget::INFINITE);
+                let (task, mut handle) = runtime
+                    .state
+                    .create_task(region, Budget::INFINITE, async move {
+                        let cx = Cx::current().expect("active lab task");
+                        let started = cx.now_for_observability();
+                        let client = scripted_client(
+                            1,
+                            if seed {
+                                vec![ok_json(200, "{}")]
+                            } else {
+                                vec![ok_json(200, "[]"), ok_json(200, "{}")]
+                            },
+                        );
+                        let request = PartitionStreamRequest {
+                            child_budget: Budget::new()
+                                .with_deadline(started + Duration::from_millis(25)),
+                            end_partition_exclusive: if seed { 1 } else { 2 },
+                            seed_partitions: if seed {
+                                vec![decoded_partition(0)]
+                            } else {
+                                Vec::new()
+                            },
+                            ..partition_stream_request()
+                        };
+                        let mut sink = DelayedPartitionSink {
+                            delay: delay_ms.map(Duration::from_millis),
+                            started: Vec::new(),
+                            completed: Vec::new(),
+                            reject: false,
+                        };
+                        let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                        if within_budget {
+                            assert!(matches!(outcome, TransportOutcome::Ok(_)), "{outcome:?}");
+                        } else {
+                            assert!(
+                                matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                                    if reason.kind == CancelKind::Deadline),
+                                "seed={seed}, delay={delay_ms:?}: {outcome:?}",
+                            );
+                        }
+                        assert_eq!(sink.started, vec![u32::from(!seed)]);
+                        // The timeout cannot roll back effects a ready sink
+                        // already performed. It must reject its late success
+                        // and drop a still-pending delivery at the deadline.
+                        assert_eq!(
+                            sink.completed.len(),
+                            usize::from(delay_ms.is_some_and(|ms| ms <= 25))
+                        );
+                        assert_eq!(
+                            cx.now_for_observability().duration_since(started),
+                            if within_budget {
+                                24_000_000
+                            } else {
+                                25_000_000
+                            },
+                        );
+                        let requests = client.client.requests();
+                        assert_eq!(
+                            requests.len(),
+                            usize::from(!seed) + usize::from(!within_budget)
+                        );
+                        if !within_budget {
+                            assert!(requests.last().is_some_and(|request| {
+                                request.method == Method::Post
+                                    && request.url.ends_with("/stmt-stream/cancel")
+                            }));
+                        }
+                        assert!(cx.cancel_reason().is_none());
+                    })
+                    .expect("spawn bounded sink");
+                runtime.scheduler.lock().schedule(task, 0);
+                runtime.run_until_idle();
+                assert!(matches!(handle.try_join(), Ok(None)));
+                runtime.advance_time(if within_budget {
+                    24_000_000
+                } else {
+                    25_000_000
+                });
+                runtime.run_until_quiescent();
+                assert!(matches!(handle.try_join(), Ok(Some(()))));
+                assert!(runtime.is_quiescent());
+                assert!(runtime.check_invariants().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn partition_stream_sink_deadline_stops_followup_work_and_wins_over_sink_error() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        for seed in [false, true] {
+            let mut runtime = LabRuntime::new(LabConfig::new(41));
+            let region = runtime.state.create_root_region(Budget::INFINITE);
+            let (task, mut handle) = runtime
+                .state
+                .create_task(region, Budget::INFINITE, async move {
+                    let cx = Cx::current().expect("active lab task");
+                    let client = scripted_client(
+                        1,
+                        if seed {
+                            vec![ok_json(200, "{}")]
+                        } else {
+                            vec![ok_json(200, "[]"), ok_json(200, "{}")]
+                        },
+                    );
+                    let request = PartitionStreamRequest {
+                        child_budget: Budget::new()
+                            .with_deadline(cx.now_for_observability() + Duration::from_millis(25)),
+                        seed_partitions: if seed {
+                            vec![decoded_partition(0)]
+                        } else {
+                            Vec::new()
+                        },
+                        ..partition_stream_request()
+                    };
+                    let mut sink = DelayedPartitionSink {
+                        delay: Some(Duration::from_millis(25)),
+                        started: Vec::new(),
+                        completed: Vec::new(),
+                        reject: true,
+                    };
+                    let outcome = client.stream_partitions(&cx, request, &mut sink).await;
+                    assert!(
+                        matches!(outcome, TransportOutcome::Cancelled(ref reason)
+                            if reason.kind == CancelKind::Deadline),
+                        "{outcome:?}",
+                    );
+                    assert_eq!(sink.started, vec![u32::from(!seed)]);
+                    let requests = client.client.requests();
+                    assert_eq!(requests.len(), 1 + usize::from(!seed));
+                    assert!(requests.last().is_some_and(|request| {
+                        request.method == Method::Post
+                            && request.url.ends_with("/stmt-stream/cancel")
+                    }));
+                })
+                .expect("spawn deadline/error race");
+            runtime.scheduler.lock().schedule(task, 0);
+            runtime.run_until_idle();
+            assert!(matches!(handle.try_join(), Ok(None)));
+            runtime.advance_time(25_000_000);
+            runtime.run_until_quiescent();
+            assert!(matches!(handle.try_join(), Ok(Some(()))));
+            assert!(runtime.is_quiescent());
+            assert!(runtime.check_invariants().is_empty());
+        }
     }
 
     #[test]
