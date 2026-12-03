@@ -21,8 +21,9 @@ pub struct CliContractOutput {
 /// Asks whether the MCP request behind a running CLI invocation was
 /// cancelled (a `notifications/cancelled` for it, or the client went away).
 /// The CLI stops local work when it turns true. A statement submitted by that
-/// invocation also receives remote cleanup; passive `query status` / `query fetch`
-/// observers leave the existing statement running (reality-check bead E2).
+/// invocation also receives remote cleanup until ownership is transferred by a
+/// successful `query submit`; passive `query status` / `query fetch` observers
+/// leave the existing statement running (reality-check bead E2).
 pub type CancelProbe = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Minimal contract this adapter needs from the CLI crate.
@@ -269,6 +270,7 @@ mod fastmcp_surface {
         DatasetDescribeOperator,
         QueryPlan,
         QueryRun,
+        QuerySubmit,
         QueryFetch,
         QueryStatus,
         QueryCancel,
@@ -302,6 +304,7 @@ mod fastmcp_surface {
         ReadVerb::DatasetDescribeOperator,
         ReadVerb::QueryPlan,
         ReadVerb::QueryRun,
+        ReadVerb::QuerySubmit,
         ReadVerb::QueryFetch,
         ReadVerb::QueryStatus,
         ReadVerb::QueryCancel,
@@ -660,6 +663,14 @@ mod fastmcp_surface {
                     params: query_params(true),
                     tags: &["query", "snowflake"],
                 },
+                Self::QuerySubmit => ToolSpec {
+                    name: "query_submit",
+                    description: "Submit one side-effect-free raw read asynchronously and return its validated handle without polling or fetching rows. Success means accepted handoff, not completed execution. The finite statement_timeout continues on Snowflake; use query_status, query_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
+                    open_world_hint: true,
+                    read_only: true,
+                    params: query_submit_params(),
+                    tags: &["query", "snowflake", "submit"],
+                },
                 Self::QueryFetch => ToolSpec {
                     name: "query_fetch",
                     description: "Fetch an existing SQL API statement by handle using GET only, without submitting SQL or cancelling the statement. Wait within a bounded observation window and return typed rows, preserving temporal and binary cells as wire strings because original output formats are unknown (raw_cells keeps every cell as wire). Completed batch children appear in data.statements. Local cancellation or timeout stops observation only.",
@@ -986,6 +997,7 @@ mod fastmcp_surface {
                 ]),
                 Self::QueryPlan => query_args("plan", arguments),
                 Self::QueryRun => query_args("run", arguments),
+                Self::QuerySubmit => query_submit_args(arguments),
                 Self::QueryFetch => query_handle_args("fetch", arguments),
                 Self::QueryStatus => query_handle_args("status", arguments),
                 Self::QueryCancel => {
@@ -1144,6 +1156,75 @@ mod fastmcp_surface {
                 if optional_bool(arguments, key)?.unwrap_or(false) {
                     args.push(flag.to_owned());
                 }
+            }
+        }
+        args.push("--json".to_owned());
+        Ok(args)
+    }
+
+    fn query_submit_params() -> Vec<ParamSpec> {
+        vec![
+            ParamSpec::string(
+                "profile",
+                "Profile id; defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
+                false,
+            ),
+            ParamSpec::string(
+                "sql",
+                "Exactly one side-effect-free raw read to submit asynchronously.",
+                true,
+            ),
+            ParamSpec::string("role", "Session role override.", false),
+            ParamSpec::string("warehouse", "Session warehouse override.", false),
+            ParamSpec::bounded_integer(
+                "statement_timeout",
+                "Finite server execution timeout that remains in force after handoff; else profile value, else 60 seconds.",
+                1,
+                86_400,
+                60,
+            ),
+            ParamSpec::string(
+                "bindings_env",
+                "Env var holding typed positional bindings; binding values are never echoed.",
+                false,
+            ),
+            ParamSpec::string("query_tag", "QUERY_TAG for the submitted read.", false),
+            ParamSpec::boolean("require_live", "Require live SQL API transport.", false),
+            ParamSpec::boolean(
+                "progress",
+                "Emit submission progress events on stderr.",
+                false,
+            ),
+        ]
+    }
+
+    fn query_submit_args(arguments: &Value) -> McpResult<Vec<String>> {
+        // cli_args already rejects unknown keys against query_submit_params.
+        let mut args = vec!["query".to_owned(), "submit".to_owned()];
+        if let Some(profile) = optional_string(arguments, "profile")? {
+            args.extend(["--profile".to_owned(), profile]);
+        }
+        args.extend(["--sql".to_owned(), required_string(arguments, "sql")?]);
+        for (key, flag) in [
+            ("role", "--role"),
+            ("warehouse", "--warehouse"),
+            ("bindings_env", "--bindings-env"),
+            ("query_tag", "--query-tag"),
+        ] {
+            if let Some(value) = optional_string(arguments, key)? {
+                args.extend([flag.to_owned(), value]);
+            }
+        }
+        if let Some(timeout) = optional_bounded_integer(arguments, "statement_timeout", 1, 86_400)?
+        {
+            args.extend(["--statement-timeout".to_owned(), timeout.to_string()]);
+        }
+        for (key, flag) in [
+            ("require_live", "--require-live"),
+            ("progress", "--progress"),
+        ] {
+            if optional_bool(arguments, key)?.unwrap_or(false) {
+                args.push(flag.to_owned());
             }
         }
         args.push("--json".to_owned());
@@ -1626,7 +1707,9 @@ mod fastmcp_surface {
                 annotations: Some(
                     ToolAnnotations::new()
                         .read_only(spec.read_only)
-                        .idempotent(spec.read_only)
+                        // A new async handoff creates a new remote execution;
+                        // its internal retries retain one request ID instead.
+                        .idempotent(spec.read_only && self.verb != ReadVerb::QuerySubmit)
                         .destructive(!spec.read_only)
                         .open_world_hint(spec.open_world_hint),
                 ),
@@ -1652,7 +1735,12 @@ mod fastmcp_surface {
             });
             let output = self.runner.run_cli_contract(args, cancel);
             CANCELLATIONS.finish(request_id);
-            ctx.checkpoint()?;
+            // Once submit transfers ownership, a late cancellation must not
+            // discard the caller's handle. All pre-handoff cancellation still
+            // runs through the shared CLI/driver cleanup path.
+            if self.verb != ReadVerb::QuerySubmit || !successful_submit_handoff(&output) {
+                ctx.checkpoint()?;
+            }
             cli_output_to_mcp_result(self.verb, output)
         }
     }
@@ -1926,6 +2014,31 @@ mod fastmcp_surface {
             }
         }
         McpError::with_data(McpErrorCode::InvalidParams, message, Value::Object(payload))
+    }
+
+    fn successful_submit_handoff(output: &CliContractOutput) -> bool {
+        if output.exit_code != 0 {
+            return false;
+        }
+        let Ok(envelope) = serde_json::from_str::<Value>(&output.stdout) else {
+            return false;
+        };
+        envelope["ok"] == true
+            && envelope["command_id"] == "query.submit"
+            && envelope["output_contract_id"] == "fsnow.query.submit.v1"
+            && envelope["outcome_kind"] == "success"
+            && envelope["data"]["accepted_by_snowflake"] == true
+            && matches!(
+                envelope["data"]["statement_status"].as_str(),
+                Some("running" | "completed")
+            )
+            && envelope["statement_handle"].as_str().is_some_and(|handle| {
+                !handle.is_empty()
+                    && handle.len() <= 128
+                    && handle
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
     }
 
     fn cli_output_to_mcp_result(
@@ -2314,6 +2427,149 @@ mod fastmcp_surface {
                     }
                 }
             }
+            Ok(())
+        }
+
+        #[test]
+        fn async_submit_tool_preserves_options_and_rejects_result_or_dataset_arguments()
+        -> Result<(), String> {
+            let args = ReadVerb::QuerySubmit
+                .cli_args(&json!({
+                    "profile": "demo", "sql": "-- preserve ;\nSELECT ?",
+                    "role": "ANALYST", "warehouse": "ASYNC_WH",
+                    "bindings_env": "ASYNC_BINDS", "query_tag": "background-read",
+                    "statement_timeout": 600, "require_live": true, "progress": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "query",
+                    "submit",
+                    "--profile",
+                    "demo",
+                    "--sql",
+                    "-- preserve ;\nSELECT ?",
+                    "--role",
+                    "ANALYST",
+                    "--warehouse",
+                    "ASYNC_WH",
+                    "--bindings-env",
+                    "ASYNC_BINDS",
+                    "--query-tag",
+                    "background-read",
+                    "--statement-timeout",
+                    "600",
+                    "--require-live",
+                    "--progress",
+                    "--json",
+                ]
+                .map(str::to_owned)
+            );
+            for key in [
+                "dataset_id",
+                "entity",
+                "limit",
+                "raw_cells",
+                "allow_multiple_statements",
+                "wait_timeout",
+            ] {
+                let mut arguments = json!({"sql": "SELECT 1"});
+                arguments[key] = json!(true);
+                let error = ReadVerb::QuerySubmit
+                    .cli_args(&arguments)
+                    .expect_err("unsupported option");
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{key}");
+            }
+            for timeout in [
+                json!(0),
+                json!(86401),
+                json!(-1),
+                json!(1.5),
+                json!("60"),
+                Value::Null,
+            ] {
+                let error = ReadVerb::QuerySubmit
+                    .cli_args(&json!({
+                        "sql": "SELECT 1", "statement_timeout": timeout,
+                    }))
+                    .expect_err("timeout must be a bounded integer");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
+            let tools = build_mcp_server(fake_runner).tools();
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == "query_submit")
+                .ok_or("submit tool missing")?;
+            assert_eq!(tool.input_schema["required"], json!(["sql"]));
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            assert_eq!(
+                tool.input_schema["properties"]["statement_timeout"]["minimum"],
+                1
+            );
+            assert_eq!(
+                tool.input_schema["properties"]["statement_timeout"]["maximum"],
+                86400
+            );
+            let annotations =
+                serde_json::to_value(&tool.annotations).map_err(|error| error.to_string())?;
+            assert_eq!(annotations["readOnlyHint"], true);
+            assert_eq!(annotations["idempotentHint"], false);
+            assert_eq!(annotations["destructiveHint"], false);
+            assert!(read_only_tool_names().contains(&"query_submit"));
+            Ok(())
+        }
+
+        #[test]
+        fn accepted_submit_results_remain_deliverable_after_ownership_transfer()
+        -> Result<(), String> {
+            let accepted = json!({
+                "ok": true, "outcome_kind": "success", "command_id": "query.submit",
+                "output_contract_id": "fsnow.query.submit.v1", "statement_handle": "01b2-accepted",
+                "data": {"accepted_by_snowflake": true, "statement_status": "running", "rows_included": false},
+            });
+            for status in ["running", "completed"] {
+                let mut envelope = accepted.clone();
+                envelope["data"]["statement_status"] = json!(status);
+                let output = CliContractOutput {
+                    exit_code: 0,
+                    stdout: envelope.to_string(),
+                    stderr: None,
+                };
+                assert!(successful_submit_handoff(&output));
+                let content = cli_output_to_mcp_result(ReadVerb::QuerySubmit, output)
+                    .map_err(|error| format!("{error:?}"))?;
+                assert_eq!(
+                    serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                    envelope.to_string()
+                );
+            }
+            for (pointer, value) in [
+                ("/ok", json!(false)),
+                ("/outcome_kind", json!("cancelled")),
+                ("/command_id", json!("query.run")),
+                ("/output_contract_id", json!("fsnow.query.run.v2")),
+                ("/statement_handle", Value::Null),
+                ("/statement_handle", json!("../invalid")),
+                ("/data/accepted_by_snowflake", json!(false)),
+                ("/data/statement_status", json!("unknown")),
+            ] {
+                let mut envelope = accepted.clone();
+                *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
+                assert!(
+                    !successful_submit_handoff(&CliContractOutput {
+                        exit_code: 0,
+                        stdout: envelope.to_string(),
+                        stderr: None,
+                    }),
+                    "{pointer}"
+                );
+            }
+            assert!(!successful_submit_handoff(&CliContractOutput {
+                exit_code: 6,
+                stdout: accepted.to_string(),
+                stderr: None,
+            }));
             Ok(())
         }
 

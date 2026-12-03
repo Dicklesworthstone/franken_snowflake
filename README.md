@@ -593,6 +593,7 @@ fsnow dataset profile events_daily --json
 | `fsnow query plan --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>] [--limit <n>] --json` | Dataset mode: compile pushed-down SQL with positional typed bindings, Time Travel `AT(TIMESTAMP => ...)` for `--as-of`, and an enforced limit, offline from the local snapshot |
 | `fsnow query run --profile <profile> --sql <sql> [--limit <rows>] [--role <r>] [--warehouse <w>] [--statement-timeout <s>] [--require-live] [--raw-cells] [--allow-multiple-statements] --json` | Submit a single read statement (SELECT / WITH / SHOW / DESCRIBE / EXPLAIN); every flag is honored or rejected, never silently ignored. `--allow-multiple-statements` runs a batch of reads as one request (`MULTI_STATEMENT_COUNT` = the batch size) and answers each statement in order under `data.statements[]`; a mutation anywhere in the batch, bindings, or an empty statement is refused before any request. Rows are typed (`row_encoding: typed.v1`, see [Result cells](#result-cells)); `--raw-cells` returns the SQL API jsonv2 wire strings instead. Result partitions are fetched in a concurrent window and the fetch stops once `--limit` rows are assembled (`partitions_fetched` and a warning say so). `--require-live` hard-refuses with `FSNOW-3003` unless the envelope is backed by the live transport |
 | `fsnow query run --dataset <id> ... --json` | Dataset mode: plan as above, then execute live with the same bindings |
+| `fsnow query submit --profile <profile> --sql <sql> [--statement-timeout <secs>] [--role <r>] [--warehouse <w>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json` | Submit one read asynchronously and return a handle for later status/fetch/cancel. Accepted handoff is exit 0; the response reports running/completed separately and includes no rows. A finite server timeout remains in force; client credit caps, batches, dataset mode and result-fetch options are refused |
 | `fsnow query write --profile <profile> --sql <sql> [--dry-run \| --confirm <token>] --json` | Execute a mutation; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
 | `fsnow query --sql <sql> --profile <profile> --json` | Shorthand that maps to `query run` |
 | `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. No SQL submission or implicit remote cancellation |
@@ -614,6 +615,52 @@ fsnow query plan --profile demo-prod --sql 'SELECT 1; SHOW TABLES' --allow-multi
 
 The MCP `query_plan` tool accepts the same `allow_multiple_statements: true`
 option and returns the same plan and deterministic plan ID.
+
+### Submitting a read for later collection
+
+Use `query submit` when the caller should return after Snowflake accepts the
+statement, while the read continues on the server:
+
+```bash
+fsnow query submit --profile demo-prod \
+  --sql 'SELECT customer_id, SUM(amount) FROM sales GROUP BY customer_id' \
+  --statement-timeout 600 --query-tag nightly-read --json
+```
+
+The command sends `async=true` with a stable request ID for retry recovery. An
+accepted response is `ok:true`, `outcome_kind:success`, exit 0, and carries the
+validated `statement_handle`. `data.statement_status` says `running` or
+`completed`; successful submission does not claim that execution has finished.
+`data.accepted_by_snowflake` is true and `data.rows_included` is false. Even an
+immediately completed response returns no rows and downloads no later
+partitions. `safe_next_commands` supplies the exact `query status`, `query fetch`,
+and `query cancel` commands for that handle and profile.
+
+The acceptance wait is bounded by the smaller of 60 seconds and the configured
+server timeout plus its 5-second request margin, also respecting any tighter
+caller deadline. `--statement-timeout` sets the finite server execution timeout
+(1–86400 seconds, else the profile value, else 60); it continues to apply after
+handoff. A successful handoff leaves cancellation to the caller through
+`query cancel`. Failure or cancellation before handoff retains bounded
+idempotent recovery and cleanup.
+
+Submission receipts preserve the SQL/request identity and session settings,
+record the observed server state, and leave row counts and result completeness
+unknown. A running receipt cannot be reused as a completed cached result.
+Budget fields distinguish the local submission duration from subsequent server
+execution; no execution-credit estimate is claimed. Profiles with `MAX_CREDITS`
+must use waited `query run`, because a client cannot keep enforcing that cap
+after handing off execution.
+
+This command accepts one side-effect-free raw read, including typed bindings
+through `--bindings-env`. Dataset mode, batches, `--limit`, `--raw-cells`, and
+`--wait-timeout` are refused; apply result limits when calling `query fetch`.
+The MCP `query_submit` tool uses the same handler, with an integer
+`statement_timeout` parameter. It returns an accepted handle as ordinary
+content, including when cancellation arrives just after ownership transfers.
+
+The protocol follows Snowflake's [SQL API submission and asynchronous execution
+contract](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests).
 
 ### Retrieving an existing statement
 

@@ -77,6 +77,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ';'; SELECT 2","allow_multiple_statements":true,"limit":"7"}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT 1; DELETE FROM events","allow_multiple_statements":true}}}"#,
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"query_plan","arguments":{"dataset_id":"never_scanned_b3_0000","allow_multiple_statements":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT event_seq.NEXTVAL","bindings_env":"MISSING_ASYNC_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"query_submit","arguments":{"profile":"demo","sql":"SELECT 1","statement_timeout":120}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -89,7 +91,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 12 && std::time::Instant::now() < deadline {
+    while responses.len() < 14 && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -108,8 +110,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     assert_eq!(
         responses.len(),
-        12,
-        "expected 12 responses, got {responses:?}"
+        14,
+        "expected 14 responses, got {responses:?}"
     );
 
     let init = &responses[&1]["result"];
@@ -130,24 +132,33 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 28, "{names:?}");
+    assert_eq!(tools.len(), 31, "{names:?}");
     for expected in [
         "capabilities",
         "onboard",
         "doctor",
+        "agent_handbook",
+        "robot_docs_guide",
         "selftest",
         "profile_validate",
         "catalog_scan",
         "catalog_graph",
         "catalog_diff",
         "catalog_search",
+        "catalog_relates",
+        "catalog_lineage",
+        "catalog_cycles",
         "dataset_inspect",
         "dataset_describe_operator",
         "dataset_validate_manifest",
         "query_plan",
         "query_run",
+        "query_submit",
+        "query_fetch",
+        "query_status",
         "query_cancel",
         "receipt_show",
+        "receipt_refetch",
         "export_plan",
         "export_run",
         "dataset_profile",
@@ -169,6 +180,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert_eq!(hint("capabilities", "openWorldHint"), Some(false.into()));
     assert_eq!(hint("query_run", "openWorldHint"), Some(true.into()));
     assert_eq!(hint("query_run", "readOnlyHint"), Some(true.into()));
+    assert_eq!(hint("query_submit", "readOnlyHint"), Some(true.into()));
+    assert_eq!(hint("query_submit", "idempotentHint"), Some(false.into()));
     assert_eq!(hint("export_run", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("text_index", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("text_search", "readOnlyHint"), Some(true.into()));
@@ -346,4 +359,59 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             .to_string()
             .contains("require raw --sql mode")
     );
+
+    // The new submit tool reaches the same safety and no-credential gates as
+    // the real CLI; it never quietly falls back to waited query execution.
+    for (id, args) in [
+        (
+            13,
+            vec![
+                "query",
+                "submit",
+                "--profile",
+                "demo",
+                "--sql",
+                "SELECT event_seq.NEXTVAL",
+                "--bindings-env",
+                "MISSING_ASYNC_BINDINGS",
+                "--json",
+            ],
+        ),
+        (
+            14,
+            vec![
+                "query",
+                "submit",
+                "--profile",
+                "demo",
+                "--sql",
+                "SELECT 1",
+                "--statement-timeout",
+                "120",
+                "--json",
+            ],
+        ),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("submit refusal envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("submit JSON");
+        assert_eq!(via_mcp["command_id"], "query.submit");
+        assert_eq!(via_mcp["output_contract_id"], "fsnow.query.submit.v1");
+        assert_eq!(via_mcp["ok"], false);
+        if id == 13 {
+            assert_eq!(via_mcp["error"]["code"], "FSNOW-3001");
+            assert!(!text.contains("MISSING_ASYNC_BINDINGS"));
+        }
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI submit");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI submit JSON");
+        assert_eq!(stable(via_mcp), stable(via_cli));
+    }
 }

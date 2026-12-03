@@ -143,6 +143,11 @@ enum Command {
         options: QueryRunOptions,
         dataset: Option<dataset_mode::DatasetQuerySpec>,
     },
+    QuerySubmit {
+        profile: Option<String>,
+        sql: Option<String>,
+        options: QueryRunOptions,
+    },
     QueryWrite {
         profile: Option<String>,
         sql: Option<String>,
@@ -560,6 +565,16 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         provider_network: true,
         mutates_local_state: false,
         sensitive_output: true,
+    },
+    CommandSpec {
+        id: "query.submit",
+        invocation: "franken-snowflake query submit --profile <profile> --sql <sql> [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
+        output_contract_id: "fsnow.query.submit.v1",
+        description: "Submit one read asynchronously and return its handle without polling or fetching results. Success means accepted handoff, not completed execution; use query status/fetch/cancel afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
+        read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
+        sensitive_output: false,
     },
     CommandSpec {
         id: "query.write",
@@ -1354,6 +1369,11 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                 dataset,
             })
         }
+        Some("submit") => Ok(Command::QuerySubmit {
+            profile: resolve_profile(value_after(args, "--profile")),
+            sql: raw_value_after(args, "--sql"),
+            options: query_run_options(args),
+        }),
         Some("write") => Ok(Command::QueryWrite {
             profile: resolve_profile(value_after(args, "--profile")),
             sql: raw_value_after(args, "--sql"),
@@ -1415,7 +1435,9 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
             ],
             did_you_mean(
                 other,
-                &["plan", "run", "write", "fetch", "status", "cancel"],
+                &[
+                    "plan", "run", "submit", "write", "fetch", "status", "cancel",
+                ],
             ),
         )),
         None => Err(usage_error(
@@ -1951,6 +1973,11 @@ fn dispatch(invocation: Invocation) -> Outcome {
             Some(spec) => dataset_run_dispatch(invocation.output, request_id, spec, options),
             None => query_run_outcome(invocation.output, request_id, profile, sql, options),
         },
+        Command::QuerySubmit {
+            profile,
+            sql,
+            options,
+        } => query_submit::outcome(invocation.output, request_id, profile, sql, options),
         Command::QueryWrite {
             profile,
             sql,
@@ -2848,6 +2875,7 @@ fn environment_docs() -> Json {
             string_array(vec![
                 "query plan".to_string(),
                 "query run".to_string(),
+                "query submit".to_string(),
                 "query write".to_string(),
                 "catalog scan".to_string(),
                 "catalog graph".to_string(),
@@ -3228,6 +3256,53 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             inputs.push(OUTPUT_INPUT);
             inputs
         }
+        "query.submit" => vec![
+            PROFILE_INPUT,
+            input(
+                "sql",
+                "string",
+                true,
+                "Exactly one side-effect-free read to submit asynchronously (--sql)",
+            ),
+            input("role", "string", false, "Session role override (--role)"),
+            input(
+                "warehouse",
+                "string",
+                false,
+                "Session warehouse override (--warehouse)",
+            ),
+            input(
+                "statement_timeout",
+                "integer",
+                false,
+                "Finite server execution timeout in seconds, 1..=86400; remains enforced after handoff (--statement-timeout; else profile, else 60)",
+            ),
+            input(
+                "bindings_env",
+                "string",
+                false,
+                "Env var holding typed positional bindings; values are never echoed (--bindings-env)",
+            ),
+            input(
+                "query_tag",
+                "string",
+                false,
+                "QUERY_TAG for the submitted read (--query-tag)",
+            ),
+            input(
+                "require_live",
+                "boolean",
+                false,
+                "Require live SQL API transport (--require-live)",
+            ),
+            input(
+                "progress",
+                "boolean",
+                false,
+                "Emit submission progress events on stderr (--progress)",
+            ),
+            OUTPUT_INPUT,
+        ],
         "query.write" => vec![
             PROFILE_INPUT,
             input(
@@ -6480,6 +6555,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::DatasetDescribeOperator { .. } => "dataset.describe_operator",
         Command::QueryPlan { .. } => "query.plan",
         Command::QueryRun { .. } => "query.run",
+        Command::QuerySubmit { .. } => "query.submit",
         Command::QueryWrite { .. } => "query.write",
         Command::QueryCancel { .. } => "query.cancel",
         Command::QueryHandle { status_only, .. } => handle_command_ids(*status_only).0,
@@ -7056,6 +7132,7 @@ mod dataset_mode;
 mod health;
 mod local_store;
 mod query_options;
+mod query_submit;
 mod wif_profile;
 
 fn toon_output_available() -> bool {

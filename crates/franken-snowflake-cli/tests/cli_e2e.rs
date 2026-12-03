@@ -304,6 +304,109 @@ fn raw_query_plan_preserves_sql_and_reports_effective_run_options() {
 }
 
 #[test]
+fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_credentials() {
+    let h = Harness::new("async-submit");
+    let capabilities = h.run(&["capabilities", "--json"]).json();
+    let command = capabilities["data"]["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .find(|command| command["command_id"] == "query.submit")
+        .expect("query.submit is discoverable");
+    assert_eq!(command["output_contract_id"], "fsnow.query.submit.v1");
+    assert_eq!(command["safety"]["read_only"], true);
+    assert_eq!(command["safety"]["mutates_local_state"], true);
+    assert_eq!(
+        command["input_schema"]["properties"]["statement_timeout"]["type"],
+        "integer"
+    );
+    for key in [
+        "dataset",
+        "limit",
+        "raw_cells",
+        "allow_multiple_statements",
+        "wait_timeout",
+    ] {
+        assert!(
+            command["input_schema"]["properties"].get(key).is_none(),
+            "{key}"
+        );
+    }
+
+    for (sql, code) in [
+        ("DELETE FROM events", "FSNOW-3001"),
+        ("SELECT event_seq.NEXTVAL", "FSNOW-3001"),
+        ("SELECT 1; SELECT 2", "FSNOW-3002"),
+        ("SELECT 1;;", "FSNOW-3002"),
+        ("SELECT 'unterminated", "FSNOW-3002"),
+    ] {
+        let run = h.run(&[
+            "query",
+            "submit",
+            "--profile",
+            "e2e",
+            "--sql",
+            sql,
+            "--bindings-env",
+            "MISSING_ASYNC_BINDINGS",
+            "--json",
+        ]);
+        assert_eq!(run.exit, 2, "{sql}: {}", run.stdout);
+        assert_eq!(run.code(), code, "{sql}: {}", run.stdout);
+        assert_eq!(run.json()["command_id"], "query.submit");
+        assert_eq!(run.json()["output_contract_id"], "fsnow.query.submit.v1");
+        assert!(
+            !run.stdout.contains("MISSING_ASYNC_BINDINGS"),
+            "guard must run before binding lookup"
+        );
+    }
+
+    for extra in [
+        vec!["--dataset", "never-scanned"],
+        vec!["--entity", "E1"],
+        vec!["--limit", "10"],
+        vec!["--raw-cells"],
+        vec!["--allow-multiple-statements"],
+        vec!["--wait-timeout", "10"],
+        vec!["--dry-run"],
+    ] {
+        let mut args = vec![
+            "query",
+            "submit",
+            "--profile",
+            "e2e",
+            "--sql",
+            "SELECT 1",
+            "--json",
+        ];
+        args.extend(extra);
+        let run = h.run(&args);
+        assert_eq!(run.exit, 64, "{args:?}: {}", run.stdout);
+        assert_eq!(run.json()["command_id"], "query.submit");
+    }
+
+    for sql in [
+        "SELECT ';'",
+        "-- leading ; comment\nSELECT 1",
+        "WITH q AS (SELECT 1) SELECT * FROM q",
+    ] {
+        let run = h.run_with(
+            &["query", "submit", "--sql", sql, "--json"],
+            &[("FRANKEN_SNOWFLAKE_DEFAULT_PROFILE", "e2e")],
+        );
+        // A valid read reaches only the feature/auth gate in this no-account
+        // harness, whose live account points to a rejected loopback URL.
+        assert_eq!(run.json()["command_id"], "query.submit");
+        assert_eq!(run.json()["profile_id"], "e2e");
+        #[cfg(feature = "live")]
+        assert_eq!(run.code(), "FSNOW-2002", "{}", run.stdout);
+        #[cfg(not(feature = "live"))]
+        assert_eq!(run.code(), "FSNOW-3003", "{}", run.stdout);
+        assert!(run.json()["statement_handle"].is_null());
+    }
+}
+
+#[test]
 fn raw_batch_plan_uses_execution_guards_and_counts_only_real_statements() {
     let h = Harness::new("raw-batch-plan");
     let sql = "SELECT ';' AS \"semi;colon\"; -- keep this ; comment\nSELECT $$literal;value$$; SHOW TABLES";

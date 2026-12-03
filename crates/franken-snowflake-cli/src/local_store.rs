@@ -435,6 +435,52 @@ pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<Str
     record_execution_with_origin(store, facts, ReceiptOrigin::Submission)
 }
 
+/// Record an explicitly handed-off read. Submission succeeded, but a running
+/// handle is not a completed result and no rows were retrieved by this command.
+/// Unlike a passive observation, this receipt knows the original request and
+/// session and must retain them for later reconciliation.
+#[cfg(feature = "live")]
+pub(crate) fn record_statement_submission(
+    store: &Store,
+    facts: &ExecutionFacts<'_>,
+    running: bool,
+) -> Result<String, CacheError> {
+    if facts.command_id != "query.submit" {
+        return Err(CacheError::InvalidRow {
+            field: "command_id",
+            message: "submission handoff applies only to query.submit".to_owned(),
+        });
+    }
+    if facts
+        .statement_handle
+        .is_none_or(|handle| handle.trim().is_empty())
+        || facts
+            .sql_api_request_id
+            .is_none_or(|request_id| request_id.trim().is_empty())
+        || facts.request_identity.is_none()
+    {
+        return Err(CacheError::InvalidRow {
+            field: "submission",
+            message:
+                "an accepted submission requires its handle, request ID, and exact request identity"
+                    .to_owned(),
+        });
+    }
+    if facts.terminal_failure.is_some()
+        || facts.result_completeness.is_some()
+        || facts.row_count != 0
+        || !facts.partitions.is_empty()
+    {
+        return Err(CacheError::InvalidRow {
+            field: "submission",
+            message:
+                "an accepted submission cannot claim a terminal failure or retrieved result rows"
+                    .to_owned(),
+        });
+    }
+    record_execution_with_origin(store, facts, ReceiptOrigin::SubmissionHandoff { running })
+}
+
 /// A catalog scan can finish with incomplete metadata even when its individual
 /// SQL statements completed. Preserve that command outcome in the receipt and
 /// audit without labelling the TABLES statement's rows as truncated.
@@ -492,6 +538,9 @@ pub(crate) fn record_handle_observation(
 #[derive(Clone, Copy)]
 enum ReceiptOrigin<'a> {
     Submission,
+    SubmissionHandoff {
+        running: bool,
+    },
     CatalogScan {
         incomplete: bool,
     },
@@ -512,17 +561,24 @@ fn record_execution_with_origin(
     };
 
     let observation = match origin {
-        ReceiptOrigin::Submission | ReceiptOrigin::CatalogScan { .. } => None,
+        ReceiptOrigin::Submission
+        | ReceiptOrigin::SubmissionHandoff { .. }
+        | ReceiptOrigin::CatalogScan { .. } => None,
         ReceiptOrigin::Observation {
             target_fingerprint,
             running,
         } => Some((target_fingerprint, running)),
     };
     let passive = observation.is_some();
-    let running =
-        observation.is_some_and(|(_, running)| running) && facts.terminal_failure.is_none();
-    let result_observed = !passive
-        || (!running && facts.terminal_failure.is_none() && facts.result_completeness.is_some());
+    let handed_off = matches!(origin, ReceiptOrigin::SubmissionHandoff { .. });
+    let running = (observation.is_some_and(|(_, running)| running)
+        || matches!(origin, ReceiptOrigin::SubmissionHandoff { running: true }))
+        && facts.terminal_failure.is_none();
+    let result_observed = !handed_off
+        && (!passive
+            || (!running
+                && facts.terminal_failure.is_none()
+                && facts.result_completeness.is_some()));
     let row_count = result_observed.then_some(facts.row_count);
     let result_completeness = result_observed
         .then_some(facts.result_completeness)
@@ -555,6 +611,7 @@ fn record_execution_with_origin(
         }
     } else {
         match facts.terminal_failure.map(|failure| failure.outcome_kind) {
+            None if running => "running",
             None => "completed",
             Some("cancelled") => "cancelled",
             Some("timeout") => "timed_out",
@@ -563,7 +620,7 @@ fn record_execution_with_origin(
     };
     let created_at_ms = now_unix_ms();
     let catalog_incomplete = matches!(origin, ReceiptOrigin::CatalogScan { incomplete: true });
-    let outcome_kind = if running {
+    let outcome_kind = if running && !handed_off {
         "partial_success"
     } else {
         facts.terminal_failure.map_or_else(
@@ -737,6 +794,9 @@ fn record_execution_with_origin(
             budget.insert("statements_submitted".to_owned(), serde_json::json!(0));
         }
     }
+    if handed_off {
+        stamp_submission_handoff(&mut receipt, statement_status, receipt_state);
+    }
     if let (Some(completeness), Some(body)) = (result_completeness, receipt.as_object_mut()) {
         body.insert(
             "result_completeness".to_owned(),
@@ -871,6 +931,9 @@ fn record_execution_with_origin(
         );
         body.insert("receipt_state".to_owned(), serde_json::json!(receipt_state));
     }
+    if handed_off {
+        stamp_submission_handoff(&mut audit, statement_status, receipt_state);
+    }
     if let (Some(completeness), Some(body)) = (result_completeness, audit.as_object_mut()) {
         body.insert(
             "result_completeness".to_owned(),
@@ -886,6 +949,34 @@ fn record_execution_with_origin(
         Some(&receipt_id),
     )?;
     Ok(receipt_id)
+}
+
+#[cfg(feature = "live")]
+fn stamp_submission_handoff(
+    payload: &mut serde_json::Value,
+    statement_status: &str,
+    receipt_state: &str,
+) {
+    let Some(body) = payload.as_object_mut() else {
+        return;
+    };
+    for (key, value) in [
+        ("accepted_by_snowflake", serde_json::json!(true)),
+        ("submission_status", serde_json::json!("accepted")),
+        ("statement_status", serde_json::json!(statement_status)),
+        ("receipt_state", serde_json::json!(receipt_state)),
+        ("execution_handed_off", serde_json::json!(true)),
+        ("rows_included", serde_json::json!(false)),
+        ("statements_submitted", serde_json::json!(1)),
+    ] {
+        body.insert(key.to_owned(), value);
+    }
+    if let Some(budget) = body
+        .get_mut("budget_consumed")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        budget.insert("statements_submitted".to_owned(), serde_json::json!(1));
+    }
 }
 
 /// Nonsecret destination and session settings of a mutating statement.
@@ -1165,6 +1256,157 @@ mod tests {
             }),
             terminal_failure: None,
         }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn submitted_handoff_preserves_request_identity_without_claiming_result_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = observation_store("submitted-handoff");
+        let identity = RequestIdentity {
+            sql_hash: "exact-sql-hash".to_owned(),
+            request_fingerprint: "exact-request-hash".to_owned(),
+            bindings_shape_json: r#"{"1":{"type":"TEXT","value_redacted":true}}"#.to_owned(),
+        };
+        for (running, handle, expected_state) in [
+            (true, "running-handoff", "running"),
+            (false, "completed-handoff", "completed"),
+        ] {
+            let facts = ExecutionFacts {
+                command_id: "query.submit",
+                request_identity: Some(&identity),
+                sql_preview_redacted: "SELECT ?",
+                row_count: 0,
+                partitions: &[],
+                result_completeness: None,
+                polls: 0,
+                event_kind: "statement_submitted",
+                ..observation_facts(handle)
+            };
+            let hash = record_statement_submission(&store, &facts, running)?;
+            let record = store
+                .cache
+                .query_receipt(&hash)?
+                .ok_or("submission receipt")?;
+            let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical)?;
+            assert_eq!(record.outcome_kind, "ok");
+            assert_eq!(record.receipt_state, expected_state);
+            assert_eq!(record.row_count, None);
+            assert_eq!(record.plan_id, identity.request_fingerprint);
+            assert_eq!(record.request_id.as_deref(), facts.sql_api_request_id);
+            assert_eq!(record.statement_handle.as_deref(), Some(handle));
+            assert_eq!(record.is_successful_result_scan_candidate(), !running);
+            assert_eq!(
+                store
+                    .cache
+                    .latest_successful_receipt(&record.plan_id)?
+                    .is_some(),
+                !running
+            );
+            assert_eq!(body["identity_basis"], "submitted_request.v1");
+            assert_eq!(body["request_fingerprint"], identity.request_fingerprint);
+            assert_eq!(body["normalized_sql_hash"], identity.sql_hash);
+            assert_eq!(body["sql_preview_redacted"], "SELECT ?");
+            assert_eq!(body["session"]["warehouse"], "LOCAL_WAREHOUSE");
+            assert_eq!(body["session"]["role"], "LOCAL_ROLE");
+            assert_eq!(body["session"]["query_tag"], "LOCAL_QUERY_TAG");
+            assert_eq!(body["session"]["statement_timeout_seconds"], 60);
+            assert_eq!(body["outcome_kind"], "success");
+            assert_eq!(body["statement_status"], expected_state);
+            assert_eq!(body["receipt_state"], expected_state);
+            assert_eq!(body["accepted_by_snowflake"], true);
+            assert_eq!(body["execution_handed_off"], true);
+            assert_eq!(body["rows_included"], false);
+            assert_eq!(body["statements_submitted"], 1);
+            assert_eq!(body["budget_consumed"]["statements_submitted"], 1);
+            assert!(body["row_count"].is_null());
+            assert!(body.get("result_completeness").is_none());
+            assert!(body.get("error").is_none());
+            assert!(body.get("passive").is_none());
+            assert!(store.cache.partitions_for_receipt(&hash)?.is_empty());
+            let plan = store
+                .cache
+                .query_plan(&record.plan_id)?
+                .ok_or("submission plan")?;
+            assert_eq!(plan.safety_class, "read");
+            assert_eq!(plan.mode, "raw_sql");
+            assert_eq!(plan.bindings_shape_json, identity.bindings_shape_json);
+            let audit = store.cache.audit_events()?;
+            let event = audit
+                .iter()
+                .find(|event| event.receipt_id.as_deref() == Some(hash.as_str()))
+                .ok_or("submission audit event")?;
+            let event: serde_json::Value = serde_json::from_str(&event.event_json)?;
+            assert_eq!(event["outcome_kind"], "success");
+            assert_eq!(event["statement_status"], expected_state);
+            assert_eq!(event["receipt_state"], expected_state);
+            assert_eq!(event["accepted_by_snowflake"], true);
+            assert!(event["row_count"].is_null());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn submitted_handoff_requires_accepted_identity_and_cannot_record_fetched_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = observation_store("invalid-handoff");
+        let identity = RequestIdentity {
+            sql_hash: "sql-hash".to_owned(),
+            request_fingerprint: "request-hash".to_owned(),
+            bindings_shape_json: "{}".to_owned(),
+        };
+        let facts = || ExecutionFacts {
+            command_id: "query.submit",
+            request_identity: Some(&identity),
+            row_count: 0,
+            partitions: &[],
+            result_completeness: None,
+            ..observation_facts("accepted-handle")
+        };
+        for invalid in [
+            ExecutionFacts {
+                command_id: "query.run",
+                ..facts()
+            },
+            ExecutionFacts {
+                statement_handle: None,
+                ..facts()
+            },
+            ExecutionFacts {
+                sql_api_request_id: None,
+                ..facts()
+            },
+            ExecutionFacts {
+                request_identity: None,
+                ..facts()
+            },
+            ExecutionFacts {
+                row_count: 3,
+                ..facts()
+            },
+            ExecutionFacts {
+                partitions: &[(0, 3, None, None)],
+                ..facts()
+            },
+            ExecutionFacts {
+                result_completeness: Some(ResultCompleteness::default()),
+                ..facts()
+            },
+            ExecutionFacts {
+                terminal_failure: Some(TerminalFailure {
+                    outcome_kind: "timeout",
+                    error_code: "FSNOW-5004",
+                    message: "submission deadline expired",
+                    cancel_kind: Some("Deadline"),
+                }),
+                ..facts()
+            },
+        ] {
+            assert!(record_statement_submission(&store, &invalid, true).is_err());
+        }
+        assert!(store.cache.audit_events()?.is_empty());
+        Ok(())
     }
 
     #[cfg(feature = "live")]

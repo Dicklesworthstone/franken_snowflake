@@ -18,8 +18,9 @@ pub fn run_mcp_serve_process(http: Option<McpHttpArgs>) -> ! {
     franken_snowflake_mcp::run_mcp_serve_process(mode, run_cli_contract)
 }
 
-/// Run one CLI invocation for an MCP tool call; a statement it starts is
-/// cancelled (remote cancel included) when the MCP request is.
+/// Run one CLI invocation for an MCP tool call. Cancellation includes remote
+/// cleanup while execution is owned by the call; a successful query.submit
+/// explicitly transfers that ownership to the caller's returned handle.
 fn run_cli_contract(
     args: Vec<String>,
     cancel: franken_snowflake_mcp::CancelProbe,

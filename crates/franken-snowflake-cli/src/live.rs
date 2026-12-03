@@ -106,8 +106,10 @@ use crate::{
 
 mod handle_query;
 mod parquet_export;
+mod submit_query;
 
 pub(crate) use handle_query::run_query_handle_outcome;
+pub(crate) use submit_query::submit_query_outcome;
 
 /// Poll budget if a profile does not override `<PREFIX>_MAX_POLLS`.
 const DEFAULT_MAX_POLLS: u32 = 120;
@@ -5910,7 +5912,10 @@ mod test_support {
 
     struct ScriptState {
         responses: VecDeque<Result<CompletedStatement, SnowflakeError>>,
+        submission_responses:
+            VecDeque<Result<franken_snowflake_sqlapi::driver::StatementSubmission, SnowflakeError>>,
         submitted: Vec<SubmitStatementRequest>,
+        submission_params: Vec<SubmitQueryParams>,
         row_caps: Vec<Option<usize>>,
         /// The SQL API `requestId` each statement was submitted with.
         request_ids: Vec<String>,
@@ -5922,6 +5927,68 @@ mod test_support {
     pub(super) struct Script(Rc<RefCell<ScriptState>>);
 
     impl Script {
+        pub(super) fn set_submissions(
+            &self,
+            responses: Vec<
+                Result<franken_snowflake_sqlapi::driver::StatementSubmission, SnowflakeError>,
+            >,
+        ) {
+            self.0.borrow_mut().submission_responses = responses.into();
+        }
+
+        /// The submit-only seam records the request without pretending that
+        /// polls or result downloads happened before its accepted response.
+        pub(super) fn submit(
+            &self,
+            request: SubmitStatementRequest,
+            params: SubmitQueryParams,
+            poll_plan: PollPlan,
+        ) -> Result<
+            (
+                franken_snowflake_sqlapi::driver::StatementSubmission,
+                DriverStats,
+            ),
+            SnowflakeError,
+        > {
+            let mut state = self.0.borrow_mut();
+            state.submitted.push(request);
+            state.row_caps.push(poll_plan.row_cap);
+            state
+                .request_ids
+                .push(params.request_id.clone().unwrap_or_default());
+            LAST_RUN.with(|slot| {
+                *slot.borrow_mut() = RunFacts {
+                    sql_api_request_id: params.request_id.clone(),
+                    result_byte_cap: poll_plan.result_byte_cap,
+                    ..RunFacts::default()
+                };
+            });
+            state.submission_params.push(params);
+            let response = state.submission_responses.pop_front().unwrap_or_else(|| {
+                Err(SnowflakeError::new(
+                    SnowflakeErrorCode::Internal,
+                    "scripted transport has no response left for this submission",
+                ))
+            })?;
+            LAST_RUN.with(|slot| {
+                slot.borrow_mut().statement_handle =
+                    Some(response.statement_handle().as_str().to_owned());
+            });
+            Ok((
+                response,
+                DriverStats {
+                    execution_timeout: poll_plan.execution_timeout,
+                    result_byte_cap: poll_plan.result_byte_cap,
+                    execution: Some(Duration::from_millis(7)),
+                    ..DriverStats::default()
+                },
+            ))
+        }
+
+        pub(super) fn submission_params(&self) -> Vec<SubmitQueryParams> {
+            self.0.borrow().submission_params.clone()
+        }
+
         /// Stands in for the driver: answers the next scripted response and,
         /// like the driver, reports the plan's bounds in the stats.
         pub(super) fn execute(
@@ -5968,7 +6035,8 @@ mod test_support {
         }
 
         pub(super) fn remaining(&self) -> usize {
-            self.0.borrow().responses.len()
+            let state = self.0.borrow();
+            state.responses.len() + state.submission_responses.len()
         }
 
         /// The fetch row cap each submitted statement was driven with.
@@ -6007,7 +6075,9 @@ mod test_support {
     ) -> Script {
         let script = Script(Rc::new(RefCell::new(ScriptState {
             responses: responses.into(),
+            submission_responses: VecDeque::new(),
             submitted: Vec::new(),
+            submission_params: Vec::new(),
             row_caps: Vec::new(),
             request_ids: Vec::new(),
         })));
