@@ -2044,6 +2044,138 @@ fn query_cancel_still_requires_valid_credentials_endpoint_and_tls() {
     }
 }
 
+#[test]
+fn query_cancel_does_not_retry_rejected_pat_or_oauth_credentials() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f254";
+    for (lane, setting, token_type) in [
+        ("pat", "PAT", "PROGRAMMATIC_ACCESS_TOKEN"),
+        ("oauth_bearer", "OAUTH_BEARER", "OAUTH"),
+    ] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, |request, _| {
+            if request.method == "POST"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            {
+                return json(
+                    401,
+                    &serde_json::json!({
+                        "code": "390144",
+                        "message": format!("rejected {CANARY_PAT}"),
+                    }),
+                );
+            }
+            not_found()
+        });
+        let h = Harness::new("cancel-rejected-bearer", &cert);
+        let args = ["query", "cancel", HANDLE, "--profile", "sock", "--json"];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_PAT")
+                .env("FRANKEN_SNOWFLAKE_SOCK_AUTH", lane)
+                .env(format!("FRANKEN_SNOWFLAKE_SOCK_{setting}"), CANARY_PAT)
+                .output()
+                .expect("cancel with a rejected bearer"),
+        );
+        assert_eq!(run.exit, 3, "{lane}: {}", run.context());
+        assert_eq!(run.envelope["ok"], false);
+        assert_eq!(run.envelope["error"]["code"], "FSNOW-2004");
+        assert_eq!(run.envelope["statement_handle"], HANDLE);
+        assert_eq!(run.envelope["data"]["cancel_status"], "unauthorized");
+        assert_eq!(run.envelope["data"]["acknowledged"], false);
+        assert!(run.envelope["data"]["audit_event_id"].is_string());
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1, "nonrefreshable credentials cannot retry");
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path(), format!("{SUBMIT_PATH}/{HANDLE}/cancel"));
+        assert!(seen[0].body.is_empty(), "cancel must never submit SQL");
+        assert_eq!(
+            seen[0].header("X-Snowflake-Authorization-Token-Type"),
+            Some(token_type)
+        );
+    }
+}
+
+#[test]
+fn query_cancel_refreshes_jwt_at_most_once_on_unauthorized() {
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f255";
+    let key = rsa::PrivateKey::new(&mut rand::rng(), 2_048).expect("RSA key");
+    let pem = key
+        .to_pkcs8_pem(LineEnding::LF)
+        .expect("PKCS#8 PEM")
+        .to_string();
+    for reject_retry in [false, true] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, before| {
+            if request.method == "POST"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            {
+                return if before.is_empty() || reject_retry {
+                    json(
+                        401,
+                        &serde_json::json!({"code": "390144", "message": "JWT token is invalid."}),
+                    )
+                } else {
+                    scenarios::cancel()
+                };
+            }
+            not_found()
+        });
+        let h = Harness::new("cancel-jwt-refresh", &cert);
+        let args = ["query", "cancel", HANDLE, "--profile", "sock", "--json"];
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_PAT")
+                .env("FRANKEN_SNOWFLAKE_SOCK_AUTH", "key_pair_jwt")
+                .env("FRANKEN_SNOWFLAKE_SOCK_PRIVATE_KEY_PEM", &pem)
+                .output()
+                .expect("cancel with one JWT refresh"),
+        );
+        assert_eq!(
+            run.exit,
+            if reject_retry { 3 } else { 0 },
+            "{}",
+            run.context()
+        );
+        assert_eq!(run.envelope["ok"], !reject_retry);
+        if reject_retry {
+            assert_eq!(run.envelope["error"]["code"], "FSNOW-2004");
+            assert_eq!(run.envelope["statement_handle"], HANDLE);
+            assert_eq!(run.envelope["data"]["cancel_status"], "unauthorized");
+            assert_eq!(run.envelope["data"]["acknowledged"], false);
+            assert!(run.envelope["data"]["audit_event_id"].is_string());
+        } else {
+            assert_eq!(run.envelope["data"]["acknowledged"], true);
+        }
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "one rejected POST and exactly one retry");
+        assert_eq!(seen[0].target, seen[1].target);
+        let output = run.envelope.to_string();
+        assert!(!output.contains("PRIVATE KEY") && !run.stderr.contains("PRIVATE KEY"));
+        for request in &seen {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path(), format!("{SUBMIT_PATH}/{HANDLE}/cancel"));
+            assert!(request.body.is_empty(), "refresh cannot submit SQL");
+            assert_eq!(
+                request.header("X-Snowflake-Authorization-Token-Type"),
+                Some("KEYPAIR_JWT")
+            );
+            let bearer = request.header("Authorization").expect("JWT bearer");
+            assert!(bearer.starts_with("Bearer ey"));
+            let token = bearer.strip_prefix("Bearer ").expect("bearer prefix");
+            assert!(!output.contains(token) && !run.stderr.contains(token));
+            for file in files_under(&h.dir.join("store")) {
+                let bytes = fs::read(&file).expect("persisted cancellation output");
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains(token) && !text.contains(&pem));
+            }
+        }
+    }
+}
+
 /// Ctrl-C while a statement runs (reality-check bead E1): the binary fires the
 /// SQL API cancel for the in-flight handle and reports `cancelled`.
 #[cfg(unix)]
@@ -6138,6 +6270,242 @@ fn scan_export_dataset(harness: &Harness, server: &MockServer) -> String {
         .to_owned()
 }
 
+/// The persisted catalog and offline plan feed the actual async POST. Handoff
+/// retains SQL bounds and provenance without polling or exposing bound values.
+#[test]
+fn dataset_submit_hands_off_the_exact_bounded_plan_over_tls() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f257";
+    const ENTITY: &str = "PRIVATE_SUBMISSION_ENTITY";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if let Some(discovery) = dataset_export_discovery(request) {
+            return discovery;
+        }
+        if request.is_submit() {
+            return running(HANDLE);
+        }
+        if request.is_poll_of(HANDLE) {
+            return result_set(
+                HANDLE,
+                &[
+                    ("ENTITY_ID", "TEXT", None, None),
+                    ("AMOUNT", "FIXED", Some(38), Some(2)),
+                ],
+                &[vec![Some("PUBLIC_RESULT"), Some("9.75")]],
+            );
+        }
+        not_found()
+    });
+    let h = Harness::new("dataset-async-handoff", &cert);
+    let dataset_id = scan_export_dataset(&h, &server);
+    for (profile_tag, limit) in [(None, "2"), (Some("off"), "3"), (Some("async-team"), "7")] {
+        let mut args = vec![
+            "query",
+            "plan",
+            "--dataset",
+            &dataset_id,
+            "--entity",
+            ENTITY,
+            "--from",
+            "2019-01-01",
+            "--to",
+            "2021-01-01",
+            "--select",
+            "ENTITY_ID,AMOUNT",
+            "--limit",
+            limit,
+            "--statement-timeout",
+            "9",
+            "--warehouse",
+            "ASYNC_WH",
+            "--json",
+        ];
+        let command = |args: &[&str]| {
+            let mut command = h.command(server.port, args);
+            command
+                .env("FRANKEN_SNOWFLAKE_DEFAULT_PROFILE", "wrong")
+                .env("FRANKEN_SNOWFLAKE_SOCK_DATABASE", "WRONG_DB")
+                .env("FRANKEN_SNOWFLAKE_SOCK_SCHEMA", "WRONG_SCHEMA")
+                .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "120")
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES", "65536");
+            if let Some(tag) = profile_tag {
+                command.env("FRANKEN_SNOWFLAKE_SOCK_QUERY_TAG", tag);
+            }
+            command
+        };
+        let before = server.seen().len();
+        let planned = h.finish(
+            &args,
+            command(&args)
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_ACCOUNT")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_USER")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_AUTH")
+                .env_remove("FRANKEN_SNOWFLAKE_SOCK_PAT")
+                .output()
+                .expect("offline dataset plan"),
+        );
+        assert_eq!(planned.exit, 0, "{}", planned.context());
+        assert_eq!(server.seen().len(), before, "planning stays offline");
+        args[1] = "submit";
+        args.push("--require-live");
+        let run = h.finish(
+            &args,
+            command(&args).output().expect("async dataset handoff"),
+        );
+        assert_eq!(run.exit, 0, "{}", run.context());
+        assert_eq!(run.envelope["ok"], true);
+        assert_eq!(run.envelope["command_id"], "query.submit");
+        assert_eq!(run.envelope["data_source"], "live");
+        assert_eq!(run.envelope["profile_id"], "sock");
+        assert_eq!(run.envelope["statement_handle"], HANDLE);
+        let data = &run.envelope["data"];
+        assert_eq!(data["dataset_id"], dataset_id);
+        assert_eq!(data["plan_id"], planned.envelope["data"]["plan_id"]);
+        assert_eq!(data["accepted_by_snowflake"], true);
+        assert_eq!(data["execution_handed_off"], true);
+        assert_eq!(data["statement_status"], "running");
+        assert_eq!(data["rows_included"], false);
+        assert_eq!(
+            data["guardrails"]["result_row_cap"],
+            limit.parse::<u64>().unwrap()
+        );
+        assert_eq!(data["guardrails"]["row_cap_enforcement"], "sql_limit");
+        assert_eq!(data["guardrails"]["result_byte_cap"], 65536);
+        assert_eq!(
+            data["guardrails"]["result_byte_cap_scope"],
+            "submission_response"
+        );
+        assert_eq!(run.envelope["budget_consumed"]["statements_submitted"], 1);
+        assert_eq!(run.envelope["budget_consumed"]["polls"], 0);
+        assert_eq!(run.envelope["budget_consumed"]["partitions_fetched"], 0);
+        for field in ["rows", "sql", "bindings"] {
+            assert!(data.get(field).is_none(), "handoff must not expose {field}");
+        }
+        assert!(!run.envelope.to_string().contains(ENTITY));
+
+        let seen = server.seen();
+        assert_eq!(seen.len(), before + 1, "one submit, no poll or cancel");
+        let request = &seen[before];
+        assert!(request.is_submit());
+        assert_eq!(request.query("async"), Some("true"));
+        assert_eq!(request.query("retry"), Some("true"));
+        assert_eq!(
+            request.query("requestId"),
+            data["sql_api_request_id"].as_str()
+        );
+        let body = request.body_json();
+        assert_eq!(body["statement"], planned.envelope["data"]["sql"]);
+        assert_eq!(body["bindings"], planned.envelope["data"]["bindings"]);
+        assert!(
+            body["statement"]
+                .as_str()
+                .is_some_and(|sql| sql.ends_with(" LIMIT ?"))
+        );
+        assert_eq!(
+            body["bindings"],
+            serde_json::json!({
+                "1": {"type": "TEXT", "value": ENTITY},
+                "2": {"type": "TEXT", "value": "2019-01-01"},
+                "3": {"type": "TEXT", "value": "2021-01-01"},
+                "4": {"type": "FIXED", "value": limit},
+            })
+        );
+        assert_eq!(body["database"], "DB");
+        assert_eq!(body["schema"], "PUBLIC");
+        assert_eq!(body["warehouse"], "ASYNC_WH");
+        assert_eq!(body["timeout"], 9);
+        let expected_tag = match profile_tag {
+            Some("off") => None,
+            Some(tag) => Some(tag.to_owned()),
+            None => Some(format!(
+                "fsnow:query.submit:{}",
+                run.envelope["request_id"].as_str().expect("trace id")
+            )),
+        };
+        assert_eq!(
+            body["parameters"]["QUERY_TAG"].as_str(),
+            expected_tag.as_deref()
+        );
+        if expected_tag.is_none() {
+            assert!(body["parameters"].get("QUERY_TAG").is_none());
+        }
+
+        let hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("submission receipt");
+        let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+        assert_eq!(shown.exit, 0, "{}", shown.context());
+        let receipt = &shown.envelope["data"]["receipt"];
+        assert_eq!(receipt["receipt_state"], "running");
+        assert_eq!(receipt["identity_basis"], "submitted_request.v1");
+        assert_eq!(receipt["statement_handle"], HANDLE);
+        assert!(receipt["row_count"].is_null());
+        assert_eq!(receipt["extra"]["dataset"]["dataset_id"], dataset_id);
+        assert_eq!(receipt["extra"]["dataset"]["plan_id"], data["plan_id"]);
+        assert_eq!(
+            receipt["extra"]["dataset"]["provenance"],
+            data["provenance"]
+        );
+        assert_eq!(
+            receipt["extra"]["dataset"]["guardrails"],
+            data["guardrails"]
+        );
+        assert_eq!(
+            receipt["session"]["query_tag"].as_str(),
+            expected_tag.as_deref()
+        );
+        assert!(!receipt.to_string().contains(ENTITY));
+        assert_eq!(
+            server.seen().len(),
+            before + 1,
+            "receipt lookup stays offline"
+        );
+
+        let fetched = h.run(
+            server.port,
+            &["query", "fetch", HANDLE, "--profile", "sock", "--json"],
+        );
+        assert_eq!(fetched.exit, 0, "{}", fetched.context());
+        assert_passive_handle_contract(&fetched, "fetch", HANDLE);
+        let after_fetch = server.seen();
+        assert_eq!(after_fetch.len(), before + 2);
+        assert!(after_fetch[before + 1].is_poll_of(HANDLE));
+        assert_passive_wire(&after_fetch[before + 1..]);
+    }
+
+    // Changed authority and an unmonitorable credit cap both refuse before
+    // the handoff or any SHOW WAREHOUSES probe can reach the server.
+    let args = [
+        "query",
+        "submit",
+        "--dataset",
+        &dataset_id,
+        "--limit",
+        "7",
+        "--json",
+    ];
+    for (setting, value, code) in [
+        ("USER", "DIFFERENT_USER", "FSNOW-7002"),
+        ("MAX_CREDITS", "1", "FSNOW-3005"),
+    ] {
+        let before = server.seen().len();
+        let refused = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env(format!("FRANKEN_SNOWFLAKE_SOCK_{setting}"), value)
+                .output()
+                .expect("unsafe dataset handoff refuses"),
+        );
+        assert_ne!(refused.exit, 0, "{setting}: {}", refused.context());
+        assert_eq!(refused.envelope["error"]["code"], code);
+        assert_eq!(
+            server.seen().len(),
+            before,
+            "refusal must precede all requests"
+        );
+    }
+}
+
 /// Semantic exports keep the catalog's profile, session, axes, projection,
 /// time travel, typed bindings, and receipt identity across all streaming formats.
 #[test]
@@ -7097,6 +7465,113 @@ mod workload_identity {
     #[test]
     fn a_second_poll_401_refuses_and_cancels_the_accepted_statement() {
         rotating_poll(true);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefreshedCancel {
+        Acknowledge,
+        Reject,
+        Stall,
+    }
+
+    fn rotating_cancel(response: RefreshedCancel) {
+        const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f256";
+        let cert = TestCert::mint();
+        let harness = Harness::new("wif-cancel-refresh", &cert);
+        let token_file = harness.dir.join("projected-wif-cancel.jwt");
+        fs::write(&token_file, TOKEN_FIRST).expect("project the first provider token");
+        let rotated_file = token_file.clone();
+        let server = MockServer::start(&cert, move |request, before| {
+            if request.method != "POST"
+                || request.path() != format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            {
+                return not_found();
+            }
+            if before.is_empty() {
+                if response == RefreshedCancel::Stall {
+                    // Spend most of the ten-second total bound before refresh.
+                    // Restarting it for the second POST would take >=16 s.
+                    std::thread::sleep(Duration::from_secs(6));
+                }
+                fs::write(&rotated_file, format!("{TOKEN_SECOND}\n"))
+                    .expect("rotate the projected token before rejecting cancel");
+                return unauthorized(request);
+            }
+            match response {
+                RefreshedCancel::Acknowledge => scenarios::cancel(),
+                RefreshedCancel::Reject => unauthorized(request),
+                RefreshedCancel::Stall => unanswered(),
+            }
+        });
+        let args = ["query", "cancel", HANDLE, "--profile", "sock", "--json"];
+        let started = Instant::now();
+        let run = finish(
+            &harness,
+            &args,
+            command(&harness, server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_WIF_PROVIDER", "oidc")
+                .env("FRANKEN_SNOWFLAKE_SOCK_WIF_TOKEN_FILE", token_file)
+                .env(
+                    "FRANKEN_SNOWFLAKE_SOCK_WIF_REFRESH_BEFORE_EXPIRY_SECONDS",
+                    "0",
+                )
+                .output()
+                .expect("cancel with a rotating provider token"),
+            &[TOKEN_FIRST, TOKEN_SECOND],
+        );
+        match response {
+            RefreshedCancel::Acknowledge => {
+                assert_eq!(run.exit, 0, "{}", run.context());
+                assert_eq!(run.envelope["ok"], true);
+                assert_eq!(run.envelope["data"]["acknowledged"], true);
+            }
+            RefreshedCancel::Reject => {
+                assert_eq!(run.exit, 3, "{}", run.context());
+                assert_eq!(run.envelope["ok"], false);
+                assert_eq!(run.envelope["error"]["code"], "FSNOW-2004");
+                assert_eq!(run.envelope["statement_handle"], HANDLE);
+                assert_eq!(run.envelope["data"]["cancel_status"], "unauthorized");
+                assert_eq!(run.envelope["data"]["acknowledged"], false);
+                assert!(run.envelope["data"]["audit_event_id"].is_string());
+            }
+            RefreshedCancel::Stall => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(14),
+                    "refresh must not restart the original ten-second bound"
+                );
+                assert_eq!(run.exit, 5, "{}", run.context());
+                assert_eq!(run.envelope["ok"], false);
+                assert_eq!(run.envelope["outcome_kind"], "timeout");
+                assert_eq!(run.envelope["error"]["code"], "FSNOW-5004");
+                assert_eq!(run.envelope["statement_handle"], HANDLE);
+                assert_ne!(run.envelope["data"]["acknowledged"], true);
+            }
+        }
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "only the rejected cancel and one retry");
+        assert_authorization(&seen[0], "OIDC", TOKEN_FIRST);
+        assert_authorization(&seen[1], "OIDC", TOKEN_SECOND);
+        assert_eq!(seen[0].target, seen[1].target);
+        for request in &seen {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path(), format!("{SUBMIT_PATH}/{HANDLE}/cancel"));
+            assert!(request.body.is_empty(), "refresh must never submit SQL");
+        }
+    }
+
+    #[test]
+    fn a_cancel_401_rereads_the_rotated_token_file_and_retries_the_same_handle() {
+        rotating_cancel(RefreshedCancel::Acknowledge);
+    }
+
+    #[test]
+    fn a_second_cancel_401_is_credential_expired_without_another_request() {
+        rotating_cancel(RefreshedCancel::Reject);
+    }
+
+    #[test]
+    fn a_cancel_refresh_shares_the_original_deadline_when_the_retry_stalls() {
+        rotating_cancel(RefreshedCancel::Stall);
     }
 
     #[test]

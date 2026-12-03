@@ -71,8 +71,8 @@ use franken_snowflake_export::{
     CopySource, ExportColumn, ExportReceipt, StreamingTextExport, TextCompression, TextFormat,
 };
 use franken_snowflake_http::{
-    AuthorizationDescriptor, CancelHttpRequest, SnowflakeAuthTokenType, SnowflakeEndpoint,
-    SnowflakeHttpClient, StatusClass, TlsRootPolicy, TransportConfig, TransportError,
+    AuthorizationDescriptor, SnowflakeAuthTokenType, SnowflakeEndpoint, SnowflakeHttpClient,
+    StatusClass, TlsRootPolicy, TransportConfig, TransportError,
     capture::{CAPTURE_DIR_ENV, TranscriptRecorder},
 };
 use franken_snowflake_sqlapi::driver::{
@@ -103,6 +103,7 @@ use crate::{
     json_object, json_object_owned, json_string, option_json,
 };
 
+mod cancel_query;
 mod catalog_list;
 mod export_fetch;
 mod handle_query;
@@ -2006,14 +2007,36 @@ pub fn run_query_cancel_outcome(
     statement_handle: String,
 ) -> crate::Outcome {
     let fail = |error: &SnowflakeError| {
-        failure_outcome(
+        let mut outcome = failure_outcome(
             format,
             "query.cancel",
             "fsnow.query.cancel.v1",
             request_id.clone(),
             profile.clone(),
             error,
-        )
+        );
+        if crate::query_options::validate_statement_handle(&statement_handle).is_ok()
+            && let Body::Envelope { envelope, .. } = &mut outcome.body
+        {
+            envelope.statement_handle = Some(statement_handle.clone());
+            envelope.query_id = Some(statement_handle.clone());
+            if let Json::Object(fields) = &mut envelope.data {
+                fields.push((
+                    "statement_handle".to_owned(),
+                    json_string(statement_handle.clone()),
+                ));
+                fields.push(("acknowledged".to_owned(), Json::Bool(false)));
+            }
+            envelope.safe_next_commands.insert(
+                0,
+                format!(
+                    "franken-snowflake query status {} --profile {} --json",
+                    crate::shell_argument(&statement_handle),
+                    crate::shell_argument(&profile),
+                ),
+            );
+        }
+        outcome
     };
     if let Err(error) = crate::query_options::validate_statement_handle(&statement_handle) {
         return fail(&error);
@@ -2024,29 +2047,28 @@ pub fn run_query_cancel_outcome(
     };
     let handle = StatementHandle::new(statement_handle.clone());
     let response = match with_runtime(&conn, None, |cx, client, auth| {
-        Box::pin(async move {
-            let auth = auth.descriptor()?;
-            let outcome = client
-                .cancel_statement(
-                    cx,
-                    CancelHttpRequest {
-                        auth,
-                        statement_handle: handle,
-                        reason_kind: CancelKind::User,
-                    },
-                )
-                .await;
-            outcome_into_result(outcome, "the cancel request", false)
-        })
+        Box::pin(cancel_query::cancel_with_auth(cx, client, auth, handle))
     }) {
         Ok(response) => response,
         Err(error) => return fail(&error),
     };
     let status_label = status_class_label(response.status);
-    let preview = redact(&String::from_utf8_lossy(
-        &response.body[..response.body.len().min(CANCEL_BODY_PREVIEW_BYTES)],
-    ))
-    .into_owned();
+    // Authentication rejection bodies can echo an opaque credential that a
+    // generic secret-pattern redactor cannot recognize. Keep the status and
+    // audited handle, but never copy that body into user-visible output.
+    let preview = if response.status == StatusClass::Unauthorized {
+        "authentication rejection body omitted".to_owned()
+    } else {
+        redact(&String::from_utf8_lossy(
+            &response.body[..response.body.len().min(CANCEL_BODY_PREVIEW_BYTES)],
+        ))
+        .into_owned()
+    };
+    let failure_code = if response.status == StatusClass::Unauthorized {
+        SnowflakeErrorCode::CredentialExpired
+    } else {
+        SnowflakeErrorCode::UpstreamError
+    };
     let acknowledged = matches!(response.status, StatusClass::Completed);
     let audit = local_store::open_store().ok().and_then(|store| {
         local_store::append_audit(
@@ -2081,11 +2103,16 @@ pub fn run_query_cancel_outcome(
     );
     envelope.data_source = "live";
     envelope.profile_id = Some(profile.clone());
+    envelope.query_id = Some(statement_handle.clone());
     envelope.statement_handle = Some(statement_handle);
     if !acknowledged {
         envelope.error = Some(error_info(
-            SnowflakeErrorCode::UpstreamError,
-            format!("cancel endpoint returned {status_label}: {preview}"),
+            failure_code,
+            if failure_code == SnowflakeErrorCode::CredentialExpired {
+                "cancel endpoint rejected the credential after its permitted refresh; obtain a valid credential and retry cancellation".to_owned()
+            } else {
+                format!("cancel endpoint returned {status_label}: {preview}")
+            },
             vec![json_string("live SQL API transport")],
         ));
         envelope.repair_commands = vec![format!(
@@ -2099,7 +2126,7 @@ pub fn run_query_cancel_outcome(
         status: if acknowledged {
             CoreExitCode::Success
         } else {
-            SnowflakeErrorCode::UpstreamError.exit_code()
+            failure_code.exit_code()
         },
         body: Body::Envelope { envelope, format },
     }

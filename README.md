@@ -758,6 +758,22 @@ cancellation. Observation receipts record zero submitted statements and use
 eligible for `receipt refetch`'s execution-age check; their timestamp records
 when the result was observed, not when it originally ran.
 
+Existing-handle recovery validates the profile's credentials and transport
+without depending on execution-only settings such as query tags or credit-rate
+configuration. Fetch/status retain their relevant retrieval limits; export fetch
+uses its effective export byte cap. Explicit cancellation ignores retrieval
+limits as well, so a broken query configuration cannot prevent a cancellation
+request.
+
+`query cancel` permits one credential refresh for JWT or workload identity after
+HTTP 401. Both authenticated exchanges, including transport retries, share a
+ten-second request deadline (or a tighter configured/caller bound); refresh does
+not restart it. PAT/OAuth credentials cannot refresh during this request. A
+terminal authentication rejection returns `FSNOW-2004` (`CredentialExpired`),
+retains the statement handle and cancellation audit, and omits the rejection
+body. A timeout or local cancellation reports that remote termination is
+unconfirmed and preserves the handle for a later status check.
+
 The protocol follows Snowflake's [SQL API reference](https://docs.snowflake.com/en/developer-guide/sql-api/reference).
 
 ### Result cells
