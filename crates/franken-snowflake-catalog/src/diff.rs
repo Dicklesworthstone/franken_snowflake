@@ -457,7 +457,21 @@ fn column_type_change_is_breaking(old: &ColumnCatalogEntry, new: &ColumnCatalogE
                 // An unrelated comment edit does not create new capacity drift.
                 old.length != new.length || old_declared != new_declared
             } else {
-                smaller_or_unknown(old.length.or(old_declared), new.length.or(new_declared))
+                let old_length = old.length.or(old_declared);
+                let new_length = new.length.or(new_declared);
+                if old_length.is_none() && new_length.is_none() {
+                    // Bare type labels do not prove column widths. CHAR and
+                    // VARCHAR even have different declared default lengths.
+                    !old.snowflake_type
+                        .split_whitespace()
+                        .map(str::to_ascii_uppercase)
+                        .eq(new
+                            .snowflake_type
+                            .split_whitespace()
+                            .map(str::to_ascii_uppercase))
+                } else {
+                    smaller_or_unknown(old_length, new_length)
+                }
             }
         }
         ColumnTypeFamily::Time
@@ -1173,6 +1187,44 @@ mod tests {
             assert!(unchanged_capacity.has_changes());
             assert!(!unchanged_capacity.is_breaking());
         }
+    }
+
+    #[test]
+    fn missing_lengths_do_not_prove_compatible_text_or_binary_aliases() {
+        for (old_type, new_type, dtype) in [
+            ("VARCHAR", "CHAR", DtypeClass::String),
+            ("TEXT", "NCHAR", DtypeClass::String),
+            ("BINARY", "VARBINARY", DtypeClass::Binary),
+        ] {
+            let old = dummy_column("orders", "VALUE", old_type, dtype, true);
+            let mut new = old.clone();
+            new.snowflake_type = new_type.to_owned();
+            let unknown = compare_column(old.clone(), new.clone());
+            assert!(unknown.has_changes());
+            assert!(unknown.is_breaking(), "{old_type} -> {new_type}");
+
+            let mut same_spelling = old.clone();
+            same_spelling.comment = Some("updated description".to_owned());
+            assert!(!compare_column(old.clone(), same_spelling.clone()).is_breaking());
+            same_spelling.snowflake_type = format!("  {}  ", old_type.to_ascii_lowercase());
+            assert!(!compare_column(old.clone(), same_spelling).is_breaking());
+
+            let mut known_old = old.clone();
+            known_old.length = Some(64);
+            let mut known_new = new.clone();
+            known_new.length = Some(64);
+            assert!(!compare_column(known_old, known_new).is_breaking());
+
+            let mut declared_old = old;
+            declared_old.snowflake_type = format!("{old_type}(64)");
+            new.snowflake_type = format!("{new_type}(64)");
+            assert!(!compare_column(declared_old, new).is_breaking());
+        }
+
+        let old = dummy_column("orders", "VALUE", "CHAR VARYING", DtypeClass::String, true);
+        let mut normalized = old.clone();
+        normalized.snowflake_type = " char   varying ".to_owned();
+        assert!(!compare_column(old, normalized).is_breaking());
     }
 
     #[test]
