@@ -2149,6 +2149,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     // Consume it once; later accepted-202 polls resume normal expiry refresh.
     let mut poll_auth_ready = false;
     let mut submit_interruption = None;
+    let mut submit_body_bytes = None;
     let mut progress = match start {
         Start::Observe { handle, .. } | Start::CompletedChild { handle, .. } => {
             machine = match StatementMachine::from_handle(poll_plan, handle.clone()) {
@@ -2193,22 +2194,27 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 SnowflakeOutcome::Panicked(payload) => return SnowflakeOutcome::panicked(payload),
             };
             submit_interruption = interrupted;
-            notify(
-                &mut observer,
-                DriverEvent::Submitted {
-                    statement_handle: progress_handle(&progress),
-                    running: matches!(progress, Progress::PollAgain(_)),
-                },
-            );
-            if submit_interruption.is_none() {
-                notify_inline_partition(&mut observer, &progress, &machine, body_bytes);
-            }
+            submit_body_bytes = Some(body_bytes);
             progress
         }
     };
 
-    // From here the statement is accepted and, while it runs, guarded.
+    // Submission recovery has handed us the accepted handle. Take ownership
+    // before invoking user hooks: an unwinding observer must not leave a gap
+    // between the pending-submit guard and this handle's cleanup obligation.
     guard.arm(cx, &auth, &progress);
+    if let Some(body_bytes) = submit_body_bytes {
+        notify(
+            &mut observer,
+            DriverEvent::Submitted {
+                statement_handle: progress_handle(&progress),
+                running: matches!(progress, Progress::PollAgain(_)),
+            },
+        );
+        if submit_interruption.is_none() {
+            notify_inline_partition(&mut observer, &progress, &machine, body_bytes);
+        }
+    }
 
     if let Some(reason) = submit_interruption {
         if let Progress::PollAgain(handle) = &progress {
@@ -8092,6 +8098,106 @@ mod tests {
     /// task cannot hold it across an await).
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
         future.poll(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    fn submit_observer_unwind(
+        status: StatusClass,
+        body: &'static [u8],
+        inline_partition: bool,
+    ) -> (Vec<StatementHandle>, LabRun) {
+        struct PanicOnProgress {
+            inline_partition: bool,
+            events: usize,
+        }
+
+        impl DriverObserver for PanicOnProgress {
+            fn event(&mut self, event: DriverEvent) {
+                self.events += 1;
+                let fail = if self.inline_partition {
+                    matches!(event, DriverEvent::PartitionFetched { index: 0, .. })
+                } else {
+                    matches!(event, DriverEvent::Submitted { .. })
+                };
+                assert!(!fail, "progress hook failed after acceptance");
+            }
+        }
+
+        in_lab_task(move |cx| {
+            let transport = FakeTransport::new(Scripted::Ok(
+                status,
+                response_for_handle(body, &fixture_handle()),
+            ));
+            let mut auth = fake_auth();
+            let mut observer = PanicOnProgress {
+                inline_partition,
+                events: 0,
+            };
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
+                let running = std::pin::pin!(run_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    SubmitStatementRequest::new("select 1"),
+                    idempotent_params(),
+                    PollPlan::default(),
+                    StatementHooks {
+                        sink: None,
+                        observer: Some(&mut observer),
+                    },
+                ));
+                let _ = poll_once(running);
+            }))
+            .expect_err("the accepted response must reach the failing progress hook");
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("progress hook failed after acceptance")
+            );
+            assert_eq!(observer.events, if inline_partition { 2 } else { 1 });
+            assert_eq!(transport.submit_queries.borrow().len(), 1);
+            assert!(transport.dropped_submits.borrow().is_empty());
+            assert!(transport.cancels_after_local.borrow().is_empty());
+            assert!(transport.orphan_cancels.borrow().is_empty());
+            assert!(transport.polled.borrow().is_empty());
+            assert!(transport.partition_events.borrow().is_empty());
+            transport.dropped_cancels.take()
+        })
+    }
+
+    #[test]
+    fn submitted_observer_unwind_cancels_the_accepted_statement() {
+        let (cancelled, run) = submit_observer_unwind(StatusClass::Running, RESP_202, false);
+        assert_eq!(cancelled, [fixture_handle()]);
+        assert_resolved(
+            &run,
+            &[(
+                TraceEventKind::ObligationAbort,
+                Some(ObligationAbortReason::Cancel),
+            )],
+        );
+    }
+
+    #[test]
+    fn inline_partition_observer_unwind_preserves_the_cleanup_obligation() {
+        let (cancelled, run) = submit_observer_unwind(StatusClass::Completed, RESP_200_MULTI, true);
+        assert_eq!(cancelled, [fixture_handle()]);
+        assert_resolved(
+            &run,
+            &[(
+                TraceEventKind::ObligationAbort,
+                Some(ObligationAbortReason::Cancel),
+            )],
+        );
+    }
+
+    #[test]
+    fn terminal_submission_observer_unwinds_do_not_cancel() {
+        for inline_partition in [false, true] {
+            let (cancelled, run) =
+                submit_observer_unwind(StatusClass::Completed, RESP_200_SINGLE, inline_partition);
+            assert!(cancelled.is_empty());
+            assert_resolved(&run, &[]);
+        }
     }
 
     /// Cancels the ambient `Cx` as soon as the statement is accepted.
