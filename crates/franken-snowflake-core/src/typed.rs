@@ -340,8 +340,9 @@ fn canonical_number(number: serde_json::Number) -> Value {
 
 /// Whether every number literal in a JSON text survives a round trip through
 /// an `i64` or `f64` JSON number: integers within `i64`, other numbers with at
-/// most 15 significant digits. A VARIANT holding `99999999999999999999` would
-/// otherwise become `1e20`.
+/// most 15 significant digits whose decimal value is unchanged by the actual
+/// JSON parser and serializer. A VARIANT holding `99999999999999999999` would
+/// otherwise become `1e20`; `1e-400` would silently become zero.
 fn json_numbers_are_exact(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
@@ -392,7 +393,57 @@ fn number_is_exact(token: &str) -> bool {
         .filter(u8::is_ascii_digit)
         .skip_while(|&digit| digit == b'0')
         .count();
-    significant <= 15 && token.parse::<f64>().is_ok_and(f64::is_finite)
+    if significant > 15 {
+        return false;
+    }
+    // Check the parser used by decode, including builds where another crate
+    // enables serde_json's arbitrary_precision feature. Testing Rust's f64
+    // parser alone misses rounding differences in serde_json's own parser.
+    let Ok(parsed) = serde_json::from_str::<serde_json::Number>(token) else {
+        return false;
+    };
+    let Some(round_trip) = parsed.as_f64().and_then(serde_json::Number::from_f64) else {
+        return false;
+    };
+    match (
+        decimal_identity(token),
+        decimal_identity(&round_trip.to_string()),
+    ) {
+        (Some(original), Some(rendered)) => original == rendered,
+        _ => false,
+    }
+}
+
+/// Compare decimal values without passing either operand through a float.
+/// Insignificant zeroes and exponent spelling may change during serialization;
+/// significant digits, underflow and subnormal rounding may not. Signed zeroes
+/// share an identity, matching the existing typed JSON zero contract.
+fn decimal_identity(token: &str) -> Option<(bool, String, i64)> {
+    let negative = token.starts_with('-');
+    let unsigned = token.strip_prefix('-').unwrap_or(token);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, "0".to_owned(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let trailing_zeroes = i64::try_from(digits.len() - significant.len()).ok()?;
+    let fraction_digits = i64::try_from(fraction.len()).ok()?;
+    let exponent = exponent
+        .checked_sub(fraction_digits)?
+        .checked_add(trailing_zeroes)?;
+    Some((negative, significant.to_owned(), exponent))
 }
 
 /// `[-+]digits[.digits]`, as FIXED and DECFLOAT arrive; DECFLOAT may carry an
@@ -779,6 +830,93 @@ mod tests {
             ColumnCodec::new("boolean", None, None)
                 .decode(Some("yes"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn nested_json_numbers_refuse_underflow_and_subnormal_rounding() {
+        // A short mantissa is not enough to prove exactness: all these values
+        // pass the old 15-digit/finite check but lose data as JSON floats.
+        for literal in [
+            "1e-400",
+            "-1e-400",
+            "1e-324",
+            "1.23456789012345e-320",
+            "1.23456789012345e-310",
+        ] {
+            for (kind, wire) in [
+                ("VARIANT", literal.to_owned()),
+                ("OBJECT", format!(r#"{{"nested":{{"value":{literal}}}}}"#)),
+                ("ARRAY", format!("[null,[{literal}],1]")),
+            ] {
+                let error = ColumnCodec::new(kind, None, None)
+                    .decode(Some(&wire))
+                    .expect_err("lossy JSON must keep its wire representation");
+                assert_eq!(
+                    error.reason, "holds a number a JSON number cannot carry exactly",
+                    "{kind}: {literal}"
+                );
+                assert!(!error.to_string().contains(literal));
+            }
+        }
+    }
+
+    #[test]
+    fn serde_json_parser_rounding_never_leaks_into_typed_values() {
+        let wire = "1.25e300";
+        let parsed: Value = serde_json::from_str(wire).expect("valid JSON number");
+        let decoded = ColumnCodec::new("VARIANT", None, None).decode(Some(wire));
+        // Without float_roundtrip, serde_json can parse this as
+        // 1.2499999999999999e+300. Feature unification can enable an exact
+        // parser, so require fidelity under either production configuration.
+        match decoded {
+            Ok(value) => {
+                assert_eq!(value.as_f64(), Some(1.25e300), "{wire}: {value}");
+                assert!(
+                    matches!(value.to_string().as_str(), "1.25e300" | "1.25e+300"),
+                    "{wire}: typed output changed the decimal value to {value}"
+                );
+            }
+            Err(error) => {
+                assert_ne!(
+                    parsed.as_f64(),
+                    Some(1.25e300),
+                    "{wire}: an exact parser result should remain typed: {error}"
+                );
+                assert_eq!(
+                    error.reason, "holds a number a JSON number cannot carry exactly",
+                    "{wire}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_json_decimal_spellings_keep_typed_values() {
+        let codec = ColumnCodec::new("VARIANT", None, None);
+        // This tests decimal output fidelity, not exact binary rational
+        // representation: ordinary values such as 0.1 remain typed numbers.
+        for (wire, expected) in [
+            ("0.1", "0.1"),
+            ("1.500e-3", "0.0015"),
+            ("2500.00e-2", "25"),
+            ("-0.000e-400", "0"),
+            ("1e-300", "1e-300"),
+        ] {
+            let value = codec
+                .decode(Some(wire))
+                .unwrap_or_else(|error| panic!("exact decimal {wire}: {error}"));
+            assert!(value.is_number(), "{wire}: {value}");
+            assert_eq!(
+                decimal_identity(&value.to_string()),
+                decimal_identity(expected),
+                "{wire}"
+            );
+        }
+        // A numeric-looking JSON string never goes through numeric checks.
+        assert_eq!(
+            codec.decode(Some(r#"{"quoted":"1e-400"}"#)).expect("text"),
+            serde_json::json!({"quoted": "1e-400"})
         );
     }
 
