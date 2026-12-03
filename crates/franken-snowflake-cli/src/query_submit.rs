@@ -1,5 +1,6 @@
-//! Read-only asynchronous submission preflight. The shared CLI flag registry
-//! rejects dataset and result-consumption flags before this handler can run.
+//! Read-only asynchronous submission preflight for raw SQL and catalog datasets.
+//! Dataset plans retain the same bindings, authority checks, and server guardrails
+//! as synchronous execution; result-consumption flags remain unsupported.
 
 use crate::{Outcome, OutputFormat, QueryRunOptions};
 use franken_snowflake_core::error::SnowflakeErrorCode;
@@ -14,7 +15,52 @@ pub(super) fn outcome(
     profile: Option<String>,
     sql: Option<String>,
     options: QueryRunOptions,
+    dataset: Option<crate::dataset_mode::DatasetQuerySpec>,
 ) -> Outcome {
+    if options.raw_cells || options.allow_multiple_statements {
+        return crate::usage_error(
+            format,
+            COMMAND_ID,
+            CONTRACT_ID,
+            "query submit accepts one read and returns no rows; use query run for batches or query fetch for row encoding.",
+            vec![EXAMPLE.to_owned()],
+            vec![],
+        );
+    }
+    if let Some(spec) = dataset {
+        if sql.is_some() {
+            return crate::usage_error(
+                format,
+                COMMAND_ID,
+                CONTRACT_ID,
+                "Choose either --dataset or --sql for query submit.",
+                vec![EXAMPLE.to_owned()],
+                vec![],
+            );
+        }
+        let planned = match crate::dataset_mode::plan_dataset(
+            format,
+            COMMAND_ID,
+            CONTRACT_ID,
+            &request_id,
+            &spec,
+            &options,
+        ) {
+            Ok(planned) => planned,
+            Err(outcome) => return outcome,
+        };
+        return dispatch_dataset(format, request_id, planned, &options);
+    }
+    if options.limit.is_some() {
+        return crate::usage_error(
+            format,
+            COMMAND_ID,
+            CONTRACT_ID,
+            "query submit --limit requires --dataset, where it is enforced in SQL; use SQL LIMIT for a raw read or query fetch --limit to cap retrieved rows.",
+            vec![EXAMPLE.to_owned()],
+            vec![],
+        );
+    }
     let Some(profile) = profile else {
         return crate::usage_error(
             format,
@@ -30,7 +76,7 @@ pub(super) fn outcome(
             format,
             COMMAND_ID,
             CONTRACT_ID,
-            "Missing --sql for `query submit`.",
+            "Missing --sql or --dataset for `query submit`.",
             vec![EXAMPLE.to_owned()],
             vec![],
         );
@@ -110,5 +156,42 @@ fn dispatch(
             ("rows_included", crate::Json::Bool(false)),
         ]),
         vec![crate::plan_example(Some(&profile))],
+    )
+}
+
+#[cfg(feature = "live")]
+fn dispatch_dataset(
+    format: OutputFormat,
+    request_id: String,
+    planned: crate::dataset_mode::PlannedDataset,
+    options: &QueryRunOptions,
+) -> Outcome {
+    crate::live::submit_dataset_query_outcome(format, request_id, planned, options)
+}
+
+#[cfg(not(feature = "live"))]
+fn dispatch_dataset(
+    format: OutputFormat,
+    request_id: String,
+    planned: crate::dataset_mode::PlannedDataset,
+    options: &QueryRunOptions,
+) -> Outcome {
+    let mut data = crate::dataset_mode::plan_json(&planned);
+    data.extend([
+        ("accepted_by_snowflake", crate::Json::Bool(false)),
+        ("require_live", crate::Json::Bool(options.require_live)),
+        ("rows_included", crate::Json::Bool(false)),
+    ]);
+    crate::live_transport_required_with_data(
+        format,
+        COMMAND_ID,
+        CONTRACT_ID,
+        request_id,
+        Some(planned.profile.clone()),
+        crate::json_object(data),
+        vec![format!(
+            "franken-snowflake dataset inspect {} --json",
+            crate::shell_argument(&planned.dataset.manifest.id),
+        )],
     )
 }

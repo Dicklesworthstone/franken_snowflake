@@ -111,7 +111,7 @@ mod submit_query;
 
 pub(crate) use export_fetch::export_fetch_outcome;
 pub(crate) use handle_query::run_query_handle_outcome;
-pub(crate) use submit_query::submit_query_outcome;
+pub(crate) use submit_query::{submit_dataset_query_outcome, submit_query_outcome};
 
 /// Poll budget if a profile does not override `<PREFIX>_MAX_POLLS`.
 const DEFAULT_MAX_POLLS: u32 = 120;
@@ -8250,6 +8250,168 @@ mod tests {
                 request["parameters"]["QUERY_TAG"],
                 "fsnow:query.run:preflight-correlation"
             );
+        }
+    }
+
+    #[test]
+    fn dataset_async_submit_preserves_plan_bindings_guardrails_and_receipt_identity() {
+        let profile = "dataset_async_submit";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "dataset-submit-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(scan["ok"], true, "{scan}");
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .expect("scanned dataset")
+            .to_owned();
+        for explicit_tag in [None, Some("dataset background read")] {
+            let spec = crate::dataset_mode::DatasetQuerySpec {
+                dataset_id: dataset_id.clone(),
+                entity: Some("PRIVATE_ENTITY".to_owned()),
+                from: Some("2025-01-01".to_owned()),
+                to: Some("2025-02-01".to_owned()),
+                select: vec!["ENTITY_ID".to_owned(), "VALUE".to_owned()],
+                limit: Some("5".to_owned()),
+                ..Default::default()
+            };
+            let options = QueryRunOptions {
+                warehouse: Some("BACKGROUND_WH".to_owned()),
+                statement_timeout: Some("17".to_owned()),
+                query_tag: explicit_tag.map(str::to_owned),
+                limit: Some("5".to_owned()),
+                require_live: true,
+                ..Default::default()
+            };
+            let planned = envelope(crate::dataset_mode::dataset_plan_outcome(
+                OutputFormat::Json,
+                "dataset-submit-preflight".to_owned(),
+                spec.clone(),
+                &options,
+            ));
+            assert_eq!(planned["ok"], true, "{planned}");
+            let script = install(profile, None, None, Vec::new());
+            script.set_submissions(vec![Ok(
+                franken_snowflake_sqlapi::driver::StatementSubmission::Running(
+                    StatementHandle::new("dataset-submit-handle"),
+                ),
+            )]);
+            // No explicit profile: the dataset's recorded source is authoritative.
+            let submitted = envelope(crate::query_submit::outcome(
+                OutputFormat::Json,
+                "dataset-submit-execution".to_owned(),
+                None,
+                None,
+                options,
+                Some(spec),
+            ));
+            assert_eq!(submitted["ok"], true, "{submitted}");
+            assert_eq!(submitted["command_id"], "query.submit");
+            assert_eq!(submitted["profile_id"], profile);
+            assert_eq!(submitted["data"]["mode"], "dataset");
+            assert_eq!(submitted["data"]["dataset_id"], dataset_id);
+            assert_eq!(submitted["data"]["plan_id"], planned["data"]["plan_id"]);
+            assert_eq!(submitted["data"]["result_row_cap"], 5);
+            assert_eq!(submitted["data"]["statement_status"], "running");
+            assert_eq!(submitted["data"]["execution_handed_off"], true);
+            assert_eq!(submitted["data"]["rows_included"], false);
+            assert_eq!(submitted["budget_consumed"]["polls"], 0);
+            assert_eq!(submitted["budget_consumed"]["partitions_fetched"], 0);
+            assert!(!submitted.to_string().contains("PRIVATE_ENTITY"));
+
+            let requests = script.submitted();
+            assert_eq!(requests.len(), 1);
+            let request = request_json(&requests[0]);
+            assert_eq!(request["statement"], planned["data"]["sql"]);
+            assert_eq!(request["bindings"], planned["data"]["bindings"]);
+            assert!(!request["statement"].as_str().unwrap().contains("PRIVATE_ENTITY"));
+            for key in ["warehouse", "database", "schema"] {
+                assert_eq!(request[key], planned["data"]["session"][key]);
+            }
+            assert_eq!(request["timeout"], 17);
+            assert_eq!(
+                request["parameters"]["QUERY_TAG"],
+                explicit_tag.unwrap_or("fsnow:query.submit:dataset-submit-execution")
+            );
+            assert_eq!(request["parameters"]["MULTI_STATEMENT_COUNT"], "1");
+            let params = script.submission_params();
+            assert_eq!(params.len(), 1);
+            assert!(params[0].asynchronous);
+            assert!(params[0].retry);
+            assert_eq!(
+                params[0].request_id.as_deref(),
+                submitted["data"]["sql_api_request_id"].as_str()
+            );
+            assert!(script.observations().is_empty());
+            assert_eq!(script.remaining(), 0);
+
+            let receipt_hash = submitted["receipt_hash"].as_str().expect("receipt");
+            let store = local_store::open_store().expect("open submission store");
+            let record = store.cache.query_receipt(receipt_hash).unwrap().unwrap();
+            assert_eq!(record.receipt_state, "running");
+            assert_eq!(record.row_count, None);
+            assert!(!record.is_successful_result_scan_candidate());
+            let receipt: serde_json::Value =
+                serde_json::from_str(&record.receipt.canonical).unwrap();
+            assert_eq!(receipt["identity_basis"], "submitted_request.v1");
+            assert_eq!(receipt["extra"]["dataset_id"], dataset_id);
+            assert_eq!(receipt["extra"]["plan_id"], planned["data"]["plan_id"]);
+            assert_eq!(receipt["extra"]["result_row_cap"], 5);
+            assert_eq!(receipt["session"]["warehouse"], "BACKGROUND_WH");
+            assert_eq!(
+                receipt["session"]["query_tag"],
+                request["parameters"]["QUERY_TAG"]
+            );
+            assert!(!record.receipt.canonical.contains("PRIVATE_ENTITY"));
+            assert!(store.cache.partitions_for_receipt(receipt_hash).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn dataset_async_submit_refuses_changed_authority_without_submitting() {
+        let profile = "dataset_async_authority";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "dataset-async-authority-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .expect("scanned dataset")
+            .to_owned();
+        for (account, user, role) in [
+            ("another-account", "SVC_TEST", None),
+            ("xy12345.us-east-1", "OTHER_USER", None),
+            ("xy12345.us-east-1", "SVC_TEST", Some("OTHER_ROLE")),
+        ] {
+            let script = install(profile, None, None, Vec::new());
+            test_support::set_catalog_target(account, user, role);
+            let submitted = envelope(crate::query_submit::outcome(
+                OutputFormat::Json,
+                "dataset-async-refused".to_owned(),
+                None,
+                None,
+                QueryRunOptions::default(),
+                Some(crate::dataset_mode::DatasetQuerySpec {
+                    dataset_id: dataset_id.clone(),
+                    ..Default::default()
+                }),
+            ));
+            assert_eq!(submitted["error"]["code"], "FSNOW-7002", "{submitted}");
+            assert!(submitted["statement_handle"].is_null());
+            assert!(script.submitted().is_empty(), "no query or warehouse probe");
+            assert!(script.observations().is_empty());
         }
     }
 

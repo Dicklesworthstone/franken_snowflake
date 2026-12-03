@@ -320,13 +320,13 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
         command["input_schema"]["properties"]["statement_timeout"]["type"],
         "integer"
     );
-    for key in [
-        "dataset",
-        "limit",
-        "raw_cells",
-        "allow_multiple_statements",
-        "wait_timeout",
-    ] {
+    for key in ["dataset", "entity", "from", "to", "as_of", "select", "filter", "limit"] {
+        assert!(
+            command["input_schema"]["properties"].get(key).is_some(),
+            "{key}"
+        );
+    }
+    for key in ["raw_cells", "allow_multiple_statements", "wait_timeout"] {
         assert!(
             command["input_schema"]["properties"].get(key).is_none(),
             "{key}"
@@ -403,6 +403,31 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
         #[cfg(not(feature = "live"))]
         assert_eq!(run.code(), "FSNOW-3003", "{}", run.stdout);
         assert!(run.json()["statement_handle"].is_null());
+    }
+}
+
+#[test]
+fn dataset_async_submit_validates_source_and_planner_options_before_credentials() {
+    let h = Harness::new("dataset-async-preflight");
+    for (extra, expected) in [
+        (vec!["--bindings-env", "UNSET_DATASET_SUBMIT_BINDINGS"], "require raw --sql mode"),
+        (vec!["--limit", "0"], "--limit must be a positive row count"),
+        (vec!["--filter", "invalid-json"], "--filter must be a predicate JSON object"),
+        (vec!["--select", ", ,"], "--select must name at least one dataset column"),
+    ] {
+        let mut args = vec!["query", "submit", "--dataset", "never-scanned", "--json"];
+        args.extend(extra);
+        let run = h.run(&args);
+        assert_eq!(run.exit, 64, "{args:?}: {}", run.stdout);
+        let value = run.json();
+        assert_eq!(value["command_id"], "query.submit");
+        assert_eq!(value["error"]["code"], "FSNOW-1002");
+        assert!(
+            value["error"]["message"].as_str().unwrap().contains(expected),
+            "{value}"
+        );
+        assert!(!run.stdout.contains("UNSET_DATASET_SUBMIT_BINDINGS"));
+        assert!(value["statement_handle"].is_null());
     }
 }
 

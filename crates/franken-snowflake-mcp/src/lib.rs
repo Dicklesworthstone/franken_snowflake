@@ -667,7 +667,7 @@ mod fastmcp_surface {
                 },
                 Self::QuerySubmit => ToolSpec {
                     name: "query_submit",
-                    description: "Submit one side-effect-free raw read asynchronously and return its validated handle without polling or fetching rows. Success means accepted handoff, not completed execution. The finite statement_timeout continues on Snowflake; use query_status, query_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
+                    description: "Submit one side-effect-free raw read or catalog dataset asynchronously and return its validated handle without polling or fetching rows. Dataset filters and row limits are enforced in the submitted SQL under the catalog's source authority. Success means accepted handoff. The finite statement_timeout continues on Snowflake; use query_status, query_fetch, export_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
                     open_world_hint: true,
                     read_only: true,
                     params: query_submit_params(),
@@ -1174,16 +1174,16 @@ mod fastmcp_surface {
     }
 
     fn query_submit_params() -> Vec<ParamSpec> {
-        vec![
+        let mut params = vec![
             ParamSpec::string(
                 "profile",
-                "Profile id; defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
+                "Profile id; defaults to the dataset's recorded profile in dataset mode, else FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
                 false,
             ),
             ParamSpec::string(
                 "sql",
-                "Exactly one side-effect-free raw read to submit asynchronously.",
-                true,
+                "Exactly one side-effect-free raw read to submit asynchronously; exclusive with dataset_id.",
+                false,
             ),
             ParamSpec::string("role", "Session role override.", false),
             ParamSpec::string("warehouse", "Session warehouse override.", false),
@@ -1206,7 +1206,19 @@ mod fastmcp_surface {
                 "Emit submission progress events on stderr.",
                 false,
             ),
-        ]
+        ];
+        params.extend(query_params(false).into_iter().filter(|param| {
+            matches!(
+                param.name,
+                "dataset_id" | "entity" | "from" | "to" | "as_of" | "select" | "filter"
+            )
+        }));
+        params.push(ParamSpec::string(
+            "limit",
+            "Dataset mode only: row limit enforced in the submitted SQL; raw reads must use SQL LIMIT.",
+            false,
+        ));
+        params
     }
 
     fn query_submit_args(arguments: &Value) -> McpResult<Vec<String>> {
@@ -1215,8 +1227,33 @@ mod fastmcp_surface {
         if let Some(profile) = optional_string(arguments, "profile")? {
             args.extend(["--profile".to_owned(), profile]);
         }
-        args.extend(["--sql".to_owned(), required_string(arguments, "sql")?]);
+        match (
+            optional_string(arguments, "sql")?,
+            optional_string(arguments, "dataset_id")?,
+        ) {
+            (Some(sql), None) => args.extend(["--sql".to_owned(), sql]),
+            (None, Some(dataset)) => args.extend(["--dataset".to_owned(), dataset]),
+            (Some(_), Some(_)) => {
+                return Err(invalid_params(
+                    "pass either sql or dataset_id to query_submit, not both",
+                    None,
+                ));
+            }
+            (None, None) => {
+                return Err(invalid_params(
+                    "one of sql or dataset_id is required for query_submit",
+                    None,
+                ));
+            }
+        }
         for (key, flag) in [
+            ("entity", "--entity"),
+            ("from", "--from"),
+            ("to", "--to"),
+            ("as_of", "--as-of"),
+            ("select", "--select"),
+            ("filter", "--filter"),
+            ("limit", "--limit"),
             ("role", "--role"),
             ("warehouse", "--warehouse"),
             ("bindings_env", "--bindings-env"),
@@ -2563,7 +2600,7 @@ mod fastmcp_surface {
         }
 
         #[test]
-        fn async_submit_tool_preserves_options_and_rejects_result_or_dataset_arguments()
+        fn async_submit_tool_preserves_options_and_rejects_result_arguments()
         -> Result<(), String> {
             let args = ReadVerb::QuerySubmit
                 .cli_args(&json!({
@@ -2633,7 +2670,14 @@ mod fastmcp_surface {
                 .iter()
                 .find(|tool| tool.name == "query_submit")
                 .ok_or("submit tool missing")?;
-            assert_eq!(tool.input_schema["required"], json!(["sql"]));
+            assert!(
+                tool.input_schema["required"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
+                "the handler validates exactly one of sql and dataset_id"
+            );
+            assert_eq!(tool.input_schema["properties"]["dataset_id"]["type"], "string");
+            assert_eq!(tool.input_schema["properties"]["limit"]["type"], "string");
             assert_eq!(tool.input_schema["additionalProperties"], false);
             assert_eq!(
                 tool.input_schema["properties"]["statement_timeout"]["minimum"],
@@ -2649,6 +2693,53 @@ mod fastmcp_surface {
             assert_eq!(annotations["idempotentHint"], false);
             assert_eq!(annotations["destructiveHint"], false);
             assert!(read_only_tool_names().contains(&"query_submit"));
+            Ok(())
+        }
+
+        #[test]
+        fn async_submit_dataset_forwards_axes_and_session_settings() -> Result<(), String> {
+            let args = ReadVerb::QuerySubmit
+                .cli_args(&json!({
+                    "dataset_id": "orders",
+                    "entity": "customer-17",
+                    "from": "2025-01-01",
+                    "to": "2025-02-01",
+                    "as_of": "2025-02-02T00:00:00Z",
+                    "select": "ORDER_ID,TOTAL",
+                    "filter": "{\"column\":\"TOTAL\",\"op\":\"gt\",\"value\":100}",
+                    "limit": "25",
+                    "warehouse": "ASYNC_WH",
+                    "statement_timeout": 120,
+                    "query_tag": "dataset-submit",
+                    "require_live": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(&args[..4], ["query", "submit", "--dataset", "orders"]);
+            for (flag, value) in [
+                ("--entity", "customer-17"),
+                ("--from", "2025-01-01"),
+                ("--to", "2025-02-01"),
+                ("--as-of", "2025-02-02T00:00:00Z"),
+                ("--select", "ORDER_ID,TOTAL"),
+                ("--filter", "{\"column\":\"TOTAL\",\"op\":\"gt\",\"value\":100}"),
+                ("--limit", "25"),
+                ("--warehouse", "ASYNC_WH"),
+                ("--statement-timeout", "120"),
+                ("--query-tag", "dataset-submit"),
+            ] {
+                assert!(args.windows(2).any(|pair| pair[0] == flag && pair[1] == value));
+            }
+            assert!(args.iter().any(|arg| arg == "--require-live"));
+            assert!(!args.iter().any(|arg| arg == "--profile" || arg == "--sql"));
+            for arguments in [
+                json!({}),
+                json!({"sql": "SELECT 1", "dataset_id": "orders"}),
+            ] {
+                let error = ReadVerb::QuerySubmit
+                    .cli_args(&arguments)
+                    .expect_err("submit requires one source");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
             Ok(())
         }
 

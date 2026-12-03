@@ -147,6 +147,7 @@ enum Command {
         profile: Option<String>,
         sql: Option<String>,
         options: QueryRunOptions,
+        dataset: Option<dataset_mode::DatasetQuerySpec>,
     },
     QueryWrite {
         profile: Option<String>,
@@ -571,9 +572,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.submit",
-        invocation: "franken-snowflake query submit --profile <profile> --sql <sql> [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
+        invocation: "franken-snowflake query submit [--profile <profile>] (--sql <sql> | --dataset <id>) [--entity <key>] [--from <date>] [--to <date>] [--select <columns>] [--filter <json>] [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
         output_contract_id: "fsnow.query.submit.v1",
-        description: "Submit one read asynchronously and return its handle without polling or fetching results. Success means accepted handoff, not completed execution; use query status/fetch/cancel afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
+        description: "Submit one raw read or catalog dataset asynchronously and return its handle without polling or fetching results. Dataset mode preserves bound filters, source authority, and SQL row limits. Success means accepted handoff; use query status/fetch/cancel afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
         read_only: true,
         provider_network: true,
         mutates_local_state: true,
@@ -1358,11 +1359,15 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                 dataset,
             })
         }
-        Some("submit") => Ok(Command::QuerySubmit {
-            profile: resolve_profile(value_after(args, "--profile")),
-            sql: raw_value_after(args, "--sql"),
-            options: query_run_options(args),
-        }),
+        Some("submit") => {
+            let dataset = dataset_spec(args, output, "query.submit", "fsnow.query.submit.v1")?;
+            Ok(Command::QuerySubmit {
+                profile: resolve_profile(value_after(args, "--profile")),
+                sql: raw_value_after(args, "--sql"),
+                options: query_run_options(args),
+                dataset,
+            })
+        }
         Some("write") => Ok(Command::QueryWrite {
             profile: resolve_profile(value_after(args, "--profile")),
             sql: raw_value_after(args, "--sql"),
@@ -1981,7 +1986,8 @@ fn dispatch(invocation: Invocation) -> Outcome {
             profile,
             sql,
             options,
-        } => query_submit::outcome(invocation.output, request_id, profile, sql, options),
+            dataset,
+        } => query_submit::outcome(invocation.output, request_id, profile, sql, options, dataset),
         Command::QueryWrite {
             profile,
             sql,
@@ -3261,53 +3267,63 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             inputs.push(OUTPUT_INPUT);
             inputs
         }
-        "query.submit" => vec![
-            PROFILE_INPUT,
-            input(
-                "sql",
-                "string",
-                true,
-                "Exactly one side-effect-free read to submit asynchronously (--sql)",
-            ),
-            input("role", "string", false, "Session role override (--role)"),
-            input(
-                "warehouse",
-                "string",
-                false,
-                "Session warehouse override (--warehouse)",
-            ),
-            input(
-                "statement_timeout",
-                "integer",
-                false,
-                "Finite server execution timeout in seconds, 1..=86400; remains enforced after handoff (--statement-timeout; else profile, else 60)",
-            ),
-            input(
-                "bindings_env",
-                "string",
-                false,
-                "Env var holding typed positional bindings; values are never echoed (--bindings-env)",
-            ),
-            input(
-                "query_tag",
-                "string",
-                false,
-                "QUERY_TAG for the submitted read (--query-tag)",
-            ),
-            input(
-                "require_live",
-                "boolean",
-                false,
-                "Require live SQL API transport (--require-live)",
-            ),
-            input(
-                "progress",
-                "boolean",
-                false,
-                "Emit submission progress events on stderr (--progress)",
-            ),
-            OUTPUT_INPUT,
-        ],
+        "query.submit" => {
+            let mut inputs = vec![
+                PROFILE_INPUT,
+                input(
+                    "sql",
+                    "string",
+                    false,
+                    "Exactly one side-effect-free raw read (--sql); exclusive with dataset",
+                ),
+                input("role", "string", false, "Session role override (--role)"),
+                input(
+                    "warehouse",
+                    "string",
+                    false,
+                    "Session warehouse override (--warehouse)",
+                ),
+                input(
+                    "statement_timeout",
+                    "integer",
+                    false,
+                    "Finite server execution timeout in seconds, 1..=86400; remains enforced after handoff (--statement-timeout; else profile, else 60)",
+                ),
+                input(
+                    "bindings_env",
+                    "string",
+                    false,
+                    "Env var holding typed positional bindings; values are never echoed (--bindings-env)",
+                ),
+                input(
+                    "query_tag",
+                    "string",
+                    false,
+                    "QUERY_TAG for the submitted read (--query-tag)",
+                ),
+                input(
+                    "require_live",
+                    "boolean",
+                    false,
+                    "Require live SQL API transport (--require-live)",
+                ),
+                input(
+                    "progress",
+                    "boolean",
+                    false,
+                    "Emit submission progress events on stderr (--progress)",
+                ),
+            ];
+            inputs.extend(dataset_mode_inputs().into_iter().map(|mut spec| {
+                if spec.name == "limit" {
+                    spec.description = "Dataset mode only: row limit enforced in the submitted SQL (--limit); raw reads must use SQL LIMIT";
+                }
+                spec
+            }));
+            inputs.push(OUTPUT_INPUT);
+            inputs
+        }
+
         "query.write" => vec![
             PROFILE_INPUT,
             input(

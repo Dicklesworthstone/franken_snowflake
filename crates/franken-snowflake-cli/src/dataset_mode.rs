@@ -1,4 +1,4 @@
-//! Dataset-mode queries: `query plan|run --dataset <id> [--entity] [--from]
+//! Dataset-mode queries: `query plan|run|submit --dataset <id> [--entity] [--from]
 //! [--to] [--as-of] [--select a,b] [--filter <predicate-json>] [--limit N]`.
 //!
 //! The catalog crate's planner compiles a named dataset plus axis hints into
@@ -297,6 +297,13 @@ fn plan_dataset_for(
         }
     };
 
+    let execution_command_id = if export_max_rows.is_some() {
+        "export.run"
+    } else if command_id == "query.submit" {
+        "query.submit"
+    } else {
+        "query.run"
+    };
     let request = DatasetQueryRequest {
         dataset_id: dataset.manifest.id.clone(),
         select: spec.select.clone(),
@@ -318,14 +325,7 @@ fn plan_dataset_for(
         },
         profile_fingerprint: dataset.manifest.provenance.profile_fingerprint.clone(),
         command_id: command_id.to_owned(),
-        trace_id: format!(
-            "fsnow:{}:{request_id}",
-            if export_max_rows.is_some() {
-                "export.run"
-            } else {
-                "query.run"
-            },
-        ),
+        trace_id: format!("fsnow:{execution_command_id}:{request_id}"),
     };
     let columns: Vec<_> = dataset
         .snapshot
@@ -365,11 +365,7 @@ fn plan_dataset_for(
         profile,
         export_max_rows,
         settings,
-        execution_command_id: if export_max_rows.is_some() {
-            "export.run"
-        } else {
-            "query.run"
-        },
+        execution_command_id,
     })
 }
 

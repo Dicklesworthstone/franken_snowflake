@@ -593,7 +593,8 @@ fsnow dataset profile events_daily --json
 | `fsnow query plan --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--filter <json>] [--limit <n>] --json` | Dataset mode: compile pushed-down SQL with positional typed bindings, Time Travel `AT(TIMESTAMP => ...)` for `--as-of`, and an enforced limit, offline from the local snapshot |
 | `fsnow query run --profile <profile> --sql <sql> [--limit <rows>] [--role <r>] [--warehouse <w>] [--statement-timeout <s>] [--require-live] [--raw-cells] [--allow-multiple-statements] --json` | Submit a single read statement (SELECT / WITH / SHOW / DESCRIBE / EXPLAIN); every flag is honored or rejected, never silently ignored. `--allow-multiple-statements` runs a batch of reads as one request (`MULTI_STATEMENT_COUNT` = the batch size) and answers each statement in order under `data.statements[]`; a mutation anywhere in the batch, bindings, or an empty statement is refused before any request. Rows are typed (`row_encoding: typed.v1`, see [Result cells](#result-cells)); `--raw-cells` returns the SQL API jsonv2 wire strings instead. Result partitions are fetched in a concurrent window and the fetch stops once `--limit` rows are assembled (`partitions_fetched` and a warning say so). `--require-live` hard-refuses with `FSNOW-3003` unless the envelope is backed by the live transport |
 | `fsnow query run --dataset <id> ... --json` | Dataset mode: plan as above, then execute live with the same bindings |
-| `fsnow query submit --profile <profile> --sql <sql> [--statement-timeout <secs>] [--role <r>] [--warehouse <w>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json` | Submit one read asynchronously and return a handle for later status/fetch/cancel. Accepted handoff is exit 0; the response reports running/completed separately and includes no rows. A finite server timeout remains in force; client credit caps, batches, dataset mode and result-fetch options are refused |
+| `fsnow query submit --profile <profile> --sql <sql> [--statement-timeout <secs>] [--role <r>] [--warehouse <w>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json` | Submit one read asynchronously and return a handle for later status/fetch/cancel. Accepted handoff is exit 0; the response reports running/completed separately and includes no rows. A finite server timeout remains in force; client credit caps, batches and result-fetch options are refused |
+| `fsnow query submit --dataset <id> [--entity <key>] [--from <date>] [--to <date>] [--select <columns>] [--filter <json>] [--limit <rows>] --json` | Submit a catalog dataset asynchronously with the same bound predicates, source authority, session overrides and SQL row limit as `query run --dataset`. The response and receipt identify the dataset and semantic plan |
 | `fsnow query write --profile <profile> --sql <sql> [--dry-run \| --confirm <token>] --json` | Execute a mutation; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
 | `fsnow query --sql <sql> --profile <profile> --json` | Shorthand that maps to `query run` |
 | `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. No SQL submission or implicit remote cancellation |
@@ -627,6 +628,26 @@ fsnow query submit --profile demo-prod \
   --statement-timeout 600 --query-tag nightly-read --json
 ```
 
+Dataset mode also supports asynchronous submission without writing raw SQL:
+
+```bash
+fsnow query submit --dataset <dataset-id> \
+  --entity customer-17 --from 2025-01-01 --to 2025-02-01 \
+  --select ORDER_ID,TOTAL --limit 500 \
+  --warehouse BACKGROUND_WH --statement-timeout 600 --json
+```
+
+Omitting `--profile` uses the profile recorded by the catalog scan. The planner
+compiles the same typed bindings and SQL row limit used by `query plan` and
+`query run`; live submission checks that the account, user and role still match
+the catalog's authority. The accepted response and durable receipt retain the
+dataset ID, semantic plan ID and planned row limit. Generated query tags identify
+`query.submit`; explicit tags and disabled-tag policies are preserved.
+`--limit` is accepted only for datasets because it is pushed into the submitted
+SQL. Raw asynchronous reads can use SQL `LIMIT`, and later `query fetch --limit`
+controls how many result rows to retrieve. The MCP `query_submit` tool accepts
+the same dataset axes as `query_run` through `dataset_id`, exclusive with `sql`.
+
 The command sends `async=true` with a stable request ID for retry recovery. An
 accepted response is `ok:true`, `outcome_kind:success`, exit 0, and carries the
 validated `statement_handle`. `data.statement_status` says `running` or
@@ -652,9 +673,10 @@ execution; no execution-credit estimate is claimed. Profiles with `MAX_CREDITS`
 must use waited `query run`, because a client cannot keep enforcing that cap
 after handing off execution.
 
-This command accepts one side-effect-free raw read, including typed bindings
-through `--bindings-env`. Dataset mode, batches, `--limit`, `--raw-cells`, and
-`--wait-timeout` are refused; apply result limits when calling `query fetch`.
+Raw mode accepts one side-effect-free read, including typed bindings through
+`--bindings-env`. Dataset mode supplies bindings from the planner and refuses
+raw binding options. Batches, `--raw-cells`, and `--wait-timeout` are refused;
+apply result-consumption options when calling `query fetch`.
 The MCP `query_submit` tool uses the same handler, with an integer
 `statement_timeout` parameter. It returns an accepted handle as ordinary
 content, including when cancellation arrives just after ownership transfers.

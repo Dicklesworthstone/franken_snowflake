@@ -44,7 +44,7 @@ pub(crate) fn submit_query_outcome(
     {
         return fail(&SnowflakeError::new(
             SnowflakeErrorCode::UsageError,
-            "query submit accepts a single raw read; use query run for dataset or batch mode, and query fetch for row options",
+            "raw query submit accepts a single read without row options; use --dataset for a planned row limit, query run for batches, or query fetch for result options",
         ));
     }
     if !franken_snowflake_core::sql_lexer::is_side_effect_free_read(sql) {
@@ -107,7 +107,74 @@ pub(crate) fn submit_query_outcome(
     if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
         return fail(&error);
     }
-    submission_success(format, request_id, &conn, sql, submitted)
+    submission_success(format, request_id, &conn, sql, submitted, None)
+}
+
+/// Submit an already validated catalog plan without dropping its source
+/// authority, bound predicates, or finite server-side execution guardrails.
+pub(crate) fn submit_dataset_query_outcome(
+    format: OutputFormat,
+    request_id: String,
+    planned: crate::dataset_mode::PlannedDataset,
+    options: &QueryRunOptions,
+) -> crate::Outcome {
+    let fail = |error: &SnowflakeError| {
+        failure_outcome(
+            format,
+            "query.submit",
+            "fsnow.query.submit.v1",
+            request_id.clone(),
+            planned.profile.clone(),
+            error,
+        )
+    };
+    let mut conn = match LiveConn::resolve(&planned.profile, &planned.settings.session) {
+        Ok(conn) => conn.with_progress(options.progress),
+        Err(error) => return fail(&error),
+    };
+    // The planner resolved fixed/generated/off policy against these settings.
+    // An off policy must also clear any tag inherited from the live profile.
+    conn.query_tag = (!planned.plan.guardrails.query_tag.is_empty())
+        .then(|| planned.plan.guardrails.query_tag.clone());
+    if let Err(error) = conn.require_catalog_target(
+        &planned.dataset.manifest.provenance.profile_fingerprint,
+    ) {
+        return fail(&error);
+    }
+    let mut poll_plan = match submission_plan(&conn) {
+        Ok(plan) => plan,
+        Err(error) => return fail(&error),
+    };
+    poll_plan.result_byte_cap = Some(planned.plan.guardrails.result_byte_cap);
+    let request = build_request(
+        &conn,
+        &planned.plan.sql,
+        QueryRequestOptions::for_dataset(&planned.plan),
+    );
+    let submitted = match submit_request(&conn, request, poll_plan) {
+        Ok(submitted) => submitted,
+        Err(error) => {
+            return with_terminal_receipt(
+                fail(&error),
+                "query.submit",
+                &conn,
+                &request_id,
+                &planned.plan.sql,
+                &error,
+            );
+        }
+    };
+    if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
+        return fail(&error);
+    }
+    submission_success(
+        format,
+        request_id,
+        &conn,
+        &planned.plan.sql,
+        submitted,
+        Some(&planned),
+    )
 }
 
 fn submission_plan(conn: &LiveConn) -> Result<PollPlan, SnowflakeError> {
@@ -214,11 +281,13 @@ fn submission_success(
     conn: &LiveConn,
     sql: &str,
     submitted: SubmittedQuery,
+    planned: Option<&crate::dataset_mode::PlannedDataset>,
 ) -> crate::Outcome {
     let handle = submitted.submission.statement_handle().as_str();
     let running = submitted.submission.is_running();
     let status = if running { "running" } else { "completed" };
-    let (receipt_hash, warnings) = record_submission(conn, &request_id, sql, &submitted);
+    let (receipt_hash, warnings) =
+        record_submission(conn, &request_id, sql, &submitted, planned);
     let metadata = match &submitted.submission {
         StatementSubmission::Running(_) => Json::Null,
         StatementSubmission::Completed(result) => Json::from_value(&result.result_set_meta_data),
@@ -247,6 +316,22 @@ fn submission_success(
             ("result_metadata", metadata),
         ]),
     );
+    if let Some(planned) = planned
+        && let Json::Object(fields) = &mut envelope.data
+    {
+        fields.extend([
+            ("mode".to_owned(), json_string("dataset")),
+            (
+                "dataset_id".to_owned(),
+                json_string(&planned.dataset.manifest.id),
+            ),
+            ("plan_id".to_owned(), json_string(&planned.plan.plan_id)),
+            (
+                "result_row_cap".to_owned(),
+                Json::from_value(&planned.plan.guardrails.result_row_cap),
+            ),
+        ]);
+    }
     envelope.data_source = "live";
     envelope.profile_id = Some(conn.profile.clone());
     envelope.statement_handle = Some(handle.to_owned());
@@ -277,6 +362,7 @@ fn record_submission(
     trace_id: &str,
     sql: &str,
     submitted: &SubmittedQuery,
+    planned: Option<&crate::dataset_mode::PlannedDataset>,
 ) -> (Option<String>, Vec<Json>) {
     let preview = crate::compact_sql(&redact(sql));
     let stats = &submitted.stats;
@@ -304,6 +390,10 @@ fn record_submission(
             "submission_timeout_ms": stats.execution_timeout.map(duration_ms),
             "result_bytes": stats.result_bytes,
             "result_byte_cap": stats.result_byte_cap,
+            "mode": if planned.is_some() { "dataset" } else { "raw" },
+            "dataset_id": planned.map(|value| &value.dataset.manifest.id),
+            "plan_id": planned.map(|value| &value.plan.plan_id),
+            "result_row_cap": planned.map(|value| value.plan.guardrails.result_row_cap),
         }),
         result_completeness: None,
         terminal_failure: None,
