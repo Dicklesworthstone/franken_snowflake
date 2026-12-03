@@ -908,6 +908,280 @@ pub async fn run_read_statement_with_transport_cx<T: StatementTransport, A: Auth
     run_statement_hooked(&masked, client, auth, request, params, poll_plan, hooks).await
 }
 
+/// An explicitly handed-off read statement. Both variants carry a validated
+/// handle that can later be passed to the GET-only status/result APIs. No rows
+/// or result partitions are delivered by submission itself.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatementSubmission {
+    /// Snowflake accepted the statement and returned `202`. The caller now
+    /// owns the decision to observe or explicitly cancel its execution.
+    Running(StatementHandle),
+    /// Snowflake already returned `200`. Inline rows were validated and
+    /// discarded; this retains only the completed result's metadata.
+    Completed(ResultSet),
+}
+
+impl StatementSubmission {
+    /// The accepted statement, whether it is running or already completed.
+    #[must_use]
+    pub fn statement_handle(&self) -> &StatementHandle {
+        match self {
+            Self::Running(handle) => handle,
+            Self::Completed(result) => &result.statement_handle,
+        }
+    }
+
+    /// Whether the accepted response said the statement was still executing.
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        matches!(self, Self::Running(_))
+    }
+}
+
+/// Submit one side-effect-free read with `async=true` and hand its accepted
+/// handle to the caller, without polling or fetching result partitions.
+///
+/// A stable `requestId`, `retry=true`, and a positive server-side `timeout`
+/// are mandatory. The ordinary submission recovery and cancellation rules
+/// remain in force until a valid response is handed off: ambiguous failures,
+/// cancellation, or dropping the future cannot silently orphan a submission.
+/// After an `Ok`, dropping the result or its runtime sends no remote cancel.
+///
+/// `poll_plan.execution_timeout` bounds only acceptance of the submission;
+/// `DriverStats::execution` likewise measures submission time, not subsequent
+/// execution. The server timeout continues to bound the handed-off statement.
+/// A client credit cap is refused because it cannot be enforced after handoff.
+/// Result-byte bounds still validate an immediate `200`, but no rows are
+/// returned and neither the poll quota nor row cap is spent.
+///
+/// Snowflake's async and idempotent-resubmit contract (consulted 2026-12-03):
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests>
+pub async fn submit_read_statement_with_transport_cx<T: StatementTransport, A: AuthProvider>(
+    cx: &franken_snowflake_core::capabilities::TransportCx,
+    client: &T,
+    auth: &mut A,
+    request: SubmitStatementRequest,
+    mut params: SubmitQueryParams,
+    poll_plan: PollPlan,
+    mut observer: Option<&mut dyn DriverObserver>,
+) -> (SnowflakeOutcome<StatementSubmission>, DriverStats) {
+    let mut stats = stats_for_plan(PollPlan {
+        max_polls: 0,
+        ..poll_plan
+    });
+    if let Err(error) = validate_handoff_request(&request, &params, &poll_plan) {
+        return (SnowflakeOutcome::err(error), stats);
+    }
+    let Some(masked) = runtime_masked_cx(cx) else {
+        return (SnowflakeOutcome::cancelled(CancelReason::shutdown()), stats);
+    };
+    params.asynchronous = true;
+    let recorder = CancelRecorder {
+        inner: client,
+        cancels: Mutex::new(Vec::new()),
+        can_submit: true,
+        owns_statement: true,
+    };
+    let mut guard = DropGuard::new(&recorder, true);
+    let outcome = submit_read_handoff(
+        &masked,
+        &recorder,
+        auth,
+        &request,
+        &params,
+        poll_plan,
+        &mut stats,
+        &mut guard,
+        observer
+            .as_mut()
+            .map(|observer| &mut **observer as &mut dyn DriverObserver),
+    )
+    .await;
+    guard.settle(&outcome);
+    drop(guard);
+    for event in recorder
+        .cancels
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        notify(&mut observer, event);
+    }
+    (outcome, stats)
+}
+
+fn validate_handoff_request(
+    request: &SubmitStatementRequest,
+    params: &SubmitQueryParams,
+    poll_plan: &PollPlan,
+) -> Result<(), SnowflakeError> {
+    if !sql_lexer::is_side_effect_free_read(&request.statement) {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::MutationRefused,
+            "asynchronous handoff requires side-effect-free read-only SQL",
+        ));
+    }
+    let lexed = sql_lexer::lex(&request.statement);
+    if lexed.statement_count() != 1
+        || lexed.has_empty_statement()
+        || request.parameters.as_ref().is_some_and(|parameters| {
+            parameters.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("MULTI_STATEMENT_COUNT") && value != "1"
+            })
+        })
+    {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "asynchronous handoff accepts exactly one SQL statement",
+        ));
+    }
+    if !submit_route(params).has_retry_contract() {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "asynchronous handoff requires a nonempty requestId and retry=true",
+        ));
+    }
+    if request.timeout.is_none_or(|seconds| seconds == 0) {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "asynchronous handoff requires a positive server-side statement timeout",
+        ));
+    }
+    if poll_plan.cost_quota.is_some() {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::SafetyLimitExceeded,
+            "a client credit cap cannot be enforced after asynchronous handoff; use a waited execution with this cap",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
+    cx: &Cx,
+    client: &T,
+    provider: &mut A,
+    request: &SubmitStatementRequest,
+    params: &SubmitQueryParams,
+    poll_plan: PollPlan,
+    stats: &mut DriverStats,
+    guard: &mut DropGuard<'_, T>,
+    mut observer: Option<&mut dyn DriverObserver>,
+) -> SnowflakeOutcome<StatementSubmission> {
+    let mut auth = match provider.descriptor() {
+        Ok(auth) => auth,
+        Err(error) => return SnowflakeOutcome::err(error),
+    };
+    let started = asupersync::time::wall_now();
+    let mut bounds = ExecutionBounds::new(started, &poll_plan);
+    let mut machine = StatementMachine::new(poll_plan).with_raw_row_buffers(true);
+    let mut reauth_left = 1;
+    let submitted = submit(
+        cx,
+        client,
+        provider,
+        &mut auth,
+        &mut reauth_left,
+        request,
+        params,
+        &mut machine,
+        &mut bounds,
+    )
+    .await;
+    stats.execution = Some(elapsed_since(started));
+    stats.result_bytes = machine.result_bytes();
+    let (progress, _body_bytes, interrupted) = match submitted {
+        SnowflakeOutcome::Ok(accepted) => accepted,
+        SnowflakeOutcome::Err(error) => return SnowflakeOutcome::err(error),
+        SnowflakeOutcome::Cancelled(reason) => return SnowflakeOutcome::cancelled(reason),
+        SnowflakeOutcome::Panicked(payload) => return SnowflakeOutcome::panicked(payload),
+    };
+    // Guard before calling user-supplied hooks: an unwinding observer has not
+    // completed the handoff and must not leave a running statement behind.
+    guard.arm(cx, &auth, &progress);
+    notify(
+        &mut observer,
+        DriverEvent::Submitted {
+            statement_handle: progress_handle(&progress),
+            running: matches!(progress, Progress::PollAgain(_)),
+        },
+    );
+    if let Some(reason) = interrupted.or_else(|| bounds.interruption(cx)) {
+        if let Progress::PollAgain(handle) = &progress {
+            let _ = client
+                .cancel_after_local_cancel(cx, auth, handle.clone(), reason.clone())
+                .await;
+        } else {
+            guard.finish();
+        }
+        return SnowflakeOutcome::cancelled(reason);
+    }
+    let mut result = match progress {
+        Progress::PollAgain(handle) => StatementSubmission::Running(handle),
+        Progress::Complete(done) => StatementSubmission::Completed(done.result_set),
+        Progress::FetchPartition { .. } => match machine.result_set() {
+            Some(result) => StatementSubmission::Completed(result.clone()),
+            None => {
+                guard.finish();
+                return SnowflakeOutcome::err(SnowflakeError::new(
+                    SnowflakeErrorCode::Internal,
+                    "accepted completed submission has no result metadata",
+                ));
+            }
+        },
+        Progress::TimedOut(failure) => {
+            return SnowflakeOutcome::err(terminal_failure_error(
+                SnowflakeErrorCode::StatementTimeout,
+                failure,
+            ));
+        }
+        Progress::Failed(failure) => {
+            return SnowflakeOutcome::err(terminal_failure_error(
+                SnowflakeErrorCode::StatementFailed,
+                failure,
+            ));
+        }
+    };
+    if let StatementSubmission::Completed(result) = &mut result {
+        if result.is_multi_statement() {
+            guard.finish();
+            return SnowflakeOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "single-statement submission returned multiple statement handles",
+            ));
+        }
+        result.data.clear();
+    }
+    // Materialize ambient deadline/poll/cost exhaustion too: a transport can
+    // answer on the first wake after its parent's budget expired, before any
+    // other runtime checkpoint has marked that context cancelled.
+    let interruption = if cx.checkpoint().is_err() {
+        Some(local_cancel_reason(cx))
+    } else {
+        bounds.interruption(cx)
+    };
+    if let Some(reason) = interruption {
+        if result.is_running() {
+            let _ = client
+                .cancel_after_local_cancel(
+                    cx,
+                    auth,
+                    result.statement_handle().clone(),
+                    reason.clone(),
+                )
+                .await;
+        } else {
+            guard.finish();
+        }
+        return SnowflakeOutcome::cancelled(reason);
+    }
+    // This is the ownership transfer. There are no awaits or user callbacks
+    // after it, and neither the remote execution nor its future observation
+    // belongs to this driver after success.
+    guard.finish();
+    SnowflakeOutcome::ok(result)
+}
+
 /// Execute a mutating statement under a narrowed [`franken_snowflake_core::capabilities::WriteCx`]
 /// and an unforgeable [`franken_snowflake_core::write_intent::WriteAuthorization`] grant.
 ///
@@ -1227,11 +1501,13 @@ fn notify_inline_partition(
 }
 
 fn progress_handle(progress: &Progress) -> Option<String> {
+    progress_statement_handle(progress).map(|handle| handle.as_str().to_owned())
+}
+
+fn progress_statement_handle(progress: &Progress) -> Option<&StatementHandle> {
     match progress {
-        Progress::PollAgain(handle) | Progress::FetchPartition { handle, .. } => {
-            Some(handle.as_str().to_owned())
-        }
-        Progress::Complete(done) => Some(done.statement_handle.as_str().to_owned()),
+        Progress::PollAgain(handle) | Progress::FetchPartition { handle, .. } => Some(handle),
+        Progress::Complete(done) => Some(&done.statement_handle),
         Progress::TimedOut(_) | Progress::Failed(_) => None,
     }
 }
@@ -1670,6 +1946,20 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
         &submit_response.body,
     ) {
         Ok(progress) => {
+            // A nonempty but malformed handle is not a usable handoff or
+            // cleanup target. Retain the pending read's idempotent recovery
+            // obligation until Snowflake supplies a valid running identity.
+            if progress_statement_handle(&progress)
+                .is_some_and(|handle| !valid_statement_handle(handle))
+            {
+                return failed_submit_outcome(
+                    interrupted.as_ref(),
+                    SnowflakeOutcome::err(SnowflakeError::new(
+                        SnowflakeErrorCode::UpstreamError,
+                        "SQL API submission returned an invalid statementHandle",
+                    )),
+                );
+            }
             // The lifecycle now knows the handle (or a terminal outcome), so
             // its normal guard takes over without a duplicate recovery submit.
             pending.armed = false;
@@ -2412,7 +2702,8 @@ impl<'t, T: StatementTransport> DropGuard<'t, T> {
         }
     }
 
-    /// The statement ended server-side: nothing is left to cancel.
+    /// Execution ended or ownership was explicitly handed off: this driver
+    /// has nothing left to cancel.
     fn finish(&mut self) {
         self.armed = None;
         if let Some(lease) = self.lease.take() {
@@ -2422,7 +2713,7 @@ impl<'t, T: StatementTransport> DropGuard<'t, T> {
 
     /// The driver returned `outcome`. A lease still held means it gave up on a
     /// live handle, and its remote cancel was already sent.
-    fn settle(&mut self, outcome: &StatementOutcome) {
+    fn settle<R>(&mut self, outcome: &SnowflakeOutcome<R>) {
         self.armed = None;
         if let Some(lease) = self.lease.take() {
             let _ = match outcome {
@@ -2867,6 +3158,8 @@ mod tests {
         cancel_mid_sync_submit: Cell<bool>,
         /// Request a user cancel as the poll returns its scripted answer.
         cancel_with_poll_response: Cell<bool>,
+        /// Request a user cancel on the same wake as the submit answer.
+        cancel_with_submit_response: Cell<bool>,
         /// Request a user cancel as this partition returns its scripted answer.
         cancel_with_partition_response: Cell<Option<u32>>,
         /// Whether a synchronous submit's answer was waited for.
@@ -2895,6 +3188,7 @@ mod tests {
                 submit_queries: RefCell::new(Vec::new()),
                 cancel_mid_sync_submit: Cell::new(false),
                 cancel_with_poll_response: Cell::new(false),
+                cancel_with_submit_response: Cell::new(false),
                 cancel_with_partition_response: Cell::new(None),
                 sync_submit_answered: Cell::new(false),
             }
@@ -2959,6 +3253,9 @@ mod tests {
                 .borrow_mut()
                 .take()
                 .unwrap_or_else(|| self.submit.clone());
+            if self.cancel_with_submit_response.get() {
+                cx.cancel_with(CancelKind::User, Some("cancelled during submit"));
+            }
             match scripted {
                 Scripted::Ok(status, body) => {
                     TransportOutcome::ok(SubmitHttpResponse { status, body })
@@ -8103,6 +8400,646 @@ mod tests {
             retry: true,
             ..SubmitQueryParams::default()
         }
+    }
+
+    fn handoff_request(sql: &str) -> SubmitStatementRequest {
+        let mut request = SubmitStatementRequest::new(sql);
+        request.timeout = Some(60);
+        request
+    }
+
+    #[test]
+    fn async_handoff_returns_running_handle_without_polling_and_releases_its_lease() {
+        let (stats, run) = in_lab_task(|cx| {
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            let mut auth = fake_auth();
+            let mut observer = CollectingObserver::default();
+            let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
+            let params = SubmitQueryParams {
+                nullable: Some(true),
+                ..idempotent_params()
+            };
+            let (outcome, stats) = {
+                let pending = std::pin::pin!(submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    handoff_request("select 42"),
+                    params.clone(),
+                    PollPlan::default(),
+                    Some(&mut observer),
+                ));
+                let Poll::Ready(result) = poll_once(pending) else {
+                    panic!("an accepted async statement must not begin a poll wait");
+                };
+                result
+            };
+            let SnowflakeOutcome::Ok(accepted) = outcome else {
+                panic!("expected an accepted handle, got {outcome:?}");
+            };
+            assert!(accepted.is_running());
+            assert_eq!(accepted.statement_handle(), &fixture_handle());
+            drop(accepted);
+            assert_eq!(
+                *transport.submit_queries.borrow(),
+                [SubmitQueryParams {
+                    asynchronous: true,
+                    ..params
+                }
+                .to_query_pairs()],
+            );
+            assert_eq!(
+                observer.0,
+                [DriverEvent::Submitted {
+                    statement_handle: Some(fixture_handle().as_str().to_owned()),
+                    running: true,
+                }],
+            );
+            assert!(transport.polled.borrow().is_empty());
+            assert!(transport.partition_events.borrow().is_empty());
+            assert!(transport.cancels_after_local.borrow().is_empty());
+            assert!(transport.orphan_cancels.borrow().is_empty());
+            assert!(transport.dropped_cancels.borrow().is_empty());
+            assert!(transport.dropped_submits.borrow().is_empty());
+            stats
+        });
+        assert_eq!(stats.polls, 0);
+        assert_eq!(stats.poll_quota, 0);
+        assert_eq!(stats.partitions_fetched, 0);
+        assert_eq!(stats.result_bytes, 0);
+        assert_resolved(&run, &[(TraceEventKind::ObligationCommit, None)]);
+    }
+
+    #[test]
+    fn async_handoff_retains_completed_metadata_but_never_returns_or_fetches_rows() {
+        asupersync::test_utils::run_test(|| async {
+            for body in [RESP_200_SINGLE, RESP_200_MULTI] {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Completed, body.to_vec()));
+                let mut auth = fake_auth();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let (outcome, stats) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    handoff_request("select * from example"),
+                    idempotent_params(),
+                    PollPlan {
+                        max_polls: 0,
+                        ..PollPlan::default()
+                    },
+                    None,
+                )
+                .await;
+                let SnowflakeOutcome::Ok(StatementSubmission::Completed(result)) = outcome else {
+                    panic!("expected completed metadata, got {outcome:?}");
+                };
+                assert!(result.data.is_empty());
+                assert!(result.total_rows() > 0);
+                assert!(!result.result_set_meta_data.row_type.is_empty());
+                assert_eq!(stats.result_bytes, body.len() as u64);
+                assert_eq!(stats.polls, 0);
+                assert_eq!(stats.partitions_fetched, 0);
+                assert!(transport.polled.borrow().is_empty());
+                assert!(transport.partition_events.borrow().is_empty());
+                assert!(transport.cancels_after_local.borrow().is_empty());
+                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn async_handoff_still_enforces_result_bytes_and_inline_integrity() {
+        asupersync::test_utils::run_test(|| async {
+            let mut malformed: serde_json::Value =
+                serde_json::from_slice(RESP_200_SINGLE).expect("result fixture");
+            malformed["data"] = serde_json::json!([]);
+            for (body, byte_cap, expected) in [
+                (
+                    RESP_200_SINGLE.to_vec(),
+                    Some(1),
+                    SnowflakeErrorCode::SafetyLimitExceeded,
+                ),
+                (
+                    serde_json::to_vec(&malformed).expect("malformed rows"),
+                    None,
+                    SnowflakeErrorCode::UpstreamError,
+                ),
+            ] {
+                let transport = FakeTransport::new(Scripted::Ok(StatusClass::Completed, body));
+                let mut auth = fake_auth();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let (outcome, _) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    handoff_request("select 1"),
+                    idempotent_params(),
+                    PollPlan::default().with_result_byte_cap(byte_cap),
+                    None,
+                )
+                .await;
+                assert!(matches!(outcome, SnowflakeOutcome::Err(error) if error.code == expected));
+                assert!(transport.polled.borrow().is_empty());
+                assert!(transport.partition_events.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn async_handoff_rejects_unsafe_or_unbounded_requests_before_transport() {
+        asupersync::test_utils::run_test(|| async {
+            let cases = [
+                (
+                    "delete from example",
+                    Some(60),
+                    idempotent_params(),
+                    None,
+                    None,
+                ),
+                (
+                    "select example.nextval",
+                    Some(60),
+                    idempotent_params(),
+                    None,
+                    None,
+                ),
+                (
+                    "select 1; select 2",
+                    Some(60),
+                    idempotent_params(),
+                    None,
+                    None,
+                ),
+                ("select 1;;", Some(60), idempotent_params(), None, None),
+                ("select 1", None, idempotent_params(), None, None),
+                ("select 1", Some(0), idempotent_params(), None, None),
+                (
+                    "select 1",
+                    Some(60),
+                    SubmitQueryParams::default(),
+                    None,
+                    None,
+                ),
+                (
+                    "select 1",
+                    Some(60),
+                    SubmitQueryParams {
+                        retry: false,
+                        ..idempotent_params()
+                    },
+                    None,
+                    None,
+                ),
+                ("select 1", Some(60), idempotent_params(), Some("0"), None),
+                ("select 1", Some(60), idempotent_params(), Some("2"), None),
+                (
+                    "select 1",
+                    Some(60),
+                    idempotent_params(),
+                    None,
+                    Some(CostQuota {
+                        microcredits_per_hour: 3_600_000,
+                        max_microcredits: 60_000,
+                        resumes_warehouse: false,
+                    }),
+                ),
+            ];
+            for (sql, timeout, params, count, cost) in cases {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                let mut request = handoff_request(sql);
+                request.timeout = timeout;
+                request.parameters = count.map(|count| {
+                    BTreeMap::from([("MULTI_STATEMENT_COUNT".to_owned(), count.to_owned())])
+                });
+                let mut auth = fake_auth();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let (outcome, _) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    request,
+                    params,
+                    PollPlan::default().with_cost_quota(cost),
+                    None,
+                )
+                .await;
+                assert!(
+                    matches!(outcome, SnowflakeOutcome::Err(_)),
+                    "{sql}: {outcome:?}"
+                );
+                assert!(transport.submit_queries.borrow().is_empty(), "{sql}");
+                assert!(transport.dropped_submits.borrow().is_empty(), "{sql}");
+            }
+        });
+    }
+
+    #[test]
+    fn async_handoff_reauthenticates_once_and_preserves_idempotent_async_route() {
+        asupersync::test_utils::run_test(|| async {
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            *transport.submit_first.borrow_mut() = Some(unauthorized());
+            let mut auth = FakeAuth::resigning();
+            let cx = Cx::for_testing();
+            let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+            let (outcome, stats) = submit_read_statement_with_transport_cx(
+                &transport_cx,
+                &transport,
+                &mut auth,
+                handoff_request("select 1"),
+                idempotent_params(),
+                PollPlan::default(),
+                None,
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                SnowflakeOutcome::Ok(StatementSubmission::Running(_))
+            ));
+            assert_eq!(auth.resigns, 1);
+            assert_eq!(*transport.auth_seen.borrow(), ["cred_gen0", "cred_gen1"]);
+            let routes = transport.submit_queries.borrow();
+            assert_eq!(routes.len(), 2);
+            assert_eq!(routes[0], routes[1]);
+            assert!(routes[0].contains(&("async", "true".to_owned())));
+            assert_eq!(stats.polls, 0);
+            assert!(transport.cancels_after_local.borrow().is_empty());
+            assert!(transport.dropped_submits.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn async_handoff_cancel_racing_acceptance_never_transfers_ownership() {
+        asupersync::test_utils::run_test(|| async {
+            for (status, body, should_cancel) in [
+                (StatusClass::Running, RESP_202, true),
+                (StatusClass::Completed, RESP_200_SINGLE, false),
+            ] {
+                let transport = FakeTransport::new(Scripted::Ok(status, body.to_vec()));
+                transport.cancel_with_submit_response.set(true);
+                let mut auth = fake_auth();
+                let mut observer = CollectingObserver::default();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let (outcome, _) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    handoff_request("select 1"),
+                    idempotent_params(),
+                    PollPlan::default(),
+                    Some(&mut observer),
+                )
+                .await;
+                assert!(
+                    matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::User)
+                );
+                assert_eq!(transport.submit_queries.borrow().len(), 1);
+                assert_eq!(
+                    transport.cancels_after_local.borrow().len(),
+                    usize::from(should_cancel)
+                );
+                assert_eq!(
+                    observer
+                        .0
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            DriverEvent::RemoteCancel {
+                                acknowledged: true,
+                                ..
+                            }
+                        ))
+                        .count(),
+                    usize::from(should_cancel)
+                );
+                assert!(transport.polled.borrow().is_empty());
+                assert!(transport.partition_events.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn async_handoff_observer_cancellation_aborts_the_lease_before_transfer() {
+        let (cancels, run) = in_lab_task(|cx| {
+            let transport =
+                FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+            let mut auth = fake_auth();
+            let mut observer = CancelOnSubmit(cx.clone());
+            let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(cx);
+            let (outcome, _) = {
+                let pending = std::pin::pin!(submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    handoff_request("select 1"),
+                    idempotent_params(),
+                    PollPlan::default(),
+                    Some(&mut observer),
+                ));
+                let Poll::Ready(result) = poll_once(pending) else {
+                    panic!("the scripted cancel answers immediately");
+                };
+                result
+            };
+            assert!(
+                matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::User)
+            );
+            assert!(transport.polled.borrow().is_empty());
+            assert!(transport.dropped_cancels.borrow().is_empty());
+            transport.cancels_after_local.take()
+        });
+        assert_eq!(cancels, [(fixture_handle(), CancelKind::User)]);
+        assert_resolved(
+            &run,
+            &[(
+                TraceEventKind::ObligationAbort,
+                Some(ObligationAbortReason::Cancel),
+            )],
+        );
+    }
+
+    #[test]
+    fn async_handoff_ambiguous_failures_keep_pending_cleanup_and_original_outcome() {
+        asupersync::test_utils::run_test(|| async {
+            for scripted in [
+                Scripted::Err,
+                Scripted::Cancelled(CancelReason::deadline()),
+                Scripted::Panicked("submission interrupted"),
+                Scripted::Ok(
+                    StatusClass::Running,
+                    br#"{"code":"333334","statementHandle":"../bad"}"#.to_vec(),
+                ),
+                Scripted::Ok(StatusClass::Running, br#"{"code":"333334"}"#.to_vec()),
+            ] {
+                let transport = FakeTransport::new(scripted.clone());
+                let mut auth = fake_auth();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let request = handoff_request("select ?");
+                let body = serde_json::to_vec(&request).expect("request serialization");
+                let (outcome, _) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    request,
+                    idempotent_params(),
+                    PollPlan::default(),
+                    None,
+                )
+                .await;
+                match scripted {
+                    Scripted::Cancelled(_) => assert!(
+                        matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::Deadline)
+                    ),
+                    Scripted::Panicked(_) => {
+                        assert!(matches!(outcome, SnowflakeOutcome::Panicked(_)))
+                    }
+                    _ => assert!(matches!(outcome, SnowflakeOutcome::Err(_)), "{outcome:?}"),
+                }
+                let recovery = transport.dropped_submits.borrow();
+                assert_eq!(recovery.len(), 1);
+                assert_eq!(recovery[0].body, body);
+                assert_eq!(
+                    recovery[0].route,
+                    submit_route(&SubmitQueryParams {
+                        asynchronous: true,
+                        ..idempotent_params()
+                    })
+                );
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.polled.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn async_handoff_terminal_failures_and_malformed_completed_results_are_not_successes() {
+        asupersync::test_utils::run_test(|| async {
+            let failure =
+                br#"{"code":"000630","message":"execution failed","statementHandle":"terminal"}"#;
+            for (status, body, expected) in [
+                (
+                    StatusClass::StatementTimeout,
+                    failure.as_slice(),
+                    SnowflakeErrorCode::StatementTimeout,
+                ),
+                (
+                    StatusClass::QueryFailure,
+                    failure.as_slice(),
+                    SnowflakeErrorCode::StatementFailed,
+                ),
+                (
+                    StatusClass::Completed,
+                    b"{}".as_slice(),
+                    SnowflakeErrorCode::UpstreamError,
+                ),
+            ] {
+                let transport = FakeTransport::new(Scripted::Ok(status, body.to_vec()));
+                let mut auth = fake_auth();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let (outcome, _) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    handoff_request("select 1"),
+                    idempotent_params(),
+                    PollPlan::default(),
+                    None,
+                )
+                .await;
+                assert!(matches!(outcome, SnowflakeOutcome::Err(error) if error.code == expected));
+                assert!(transport.dropped_submits.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.cancels_after_local.borrow().is_empty());
+                assert!(transport.polled.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn async_handoff_drop_before_acceptance_preserves_exact_recovery_request() {
+        let transport = FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+        transport.yield_submit_once.set(true);
+        let mut auth = fake_auth();
+        let cx = Cx::for_testing();
+        let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+        let mut request = handoff_request("select ?");
+        request.bindings = Some(BTreeMap::from([(
+            "1".to_owned(),
+            crate::request::Binding::new("TEXT", "unchanged"),
+        )]));
+        let expected_body = serde_json::to_vec(&request).expect("request serialization");
+        {
+            let pending = std::pin::pin!(submit_read_statement_with_transport_cx(
+                &transport_cx,
+                &transport,
+                &mut auth,
+                request,
+                idempotent_params(),
+                PollPlan::default(),
+                None,
+            ));
+            assert!(poll_once(pending).is_pending());
+        }
+        let recovery = transport.dropped_submits.borrow();
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0].body, expected_body);
+        assert_eq!(recovery[0].auth, fake_auth());
+        assert!(recovery[0].retry_resubmit);
+        assert!(transport.dropped_cancels.borrow().is_empty());
+    }
+
+    #[test]
+    fn async_handoff_acceptance_deadline_recovers_and_cancels_without_polling() {
+        let transport = std::sync::Arc::new(ExecutionBoundTransport::new(
+            None,
+            Scripted::Ok(StatusClass::Running, RESP_202.to_vec()),
+        ));
+        let mut lab = LabRuntime::new(LabConfig::new(0xa5_1c).max_steps(1_000));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let slot = std::sync::Arc::new(Mutex::new(None));
+        let filled = std::sync::Arc::clone(&slot);
+        let runner = std::sync::Arc::clone(&transport);
+        let (task, _handle) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("lab task");
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let mut auth = fake_auth();
+                let result = Box::pin(submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    runner.as_ref(),
+                    &mut auth,
+                    handoff_request("select 1"),
+                    idempotent_params(),
+                    PollPlan::default().with_execution_timeout(Some(Duration::from_secs(2))),
+                    None,
+                ))
+                .await;
+                *filled.lock().expect("outcome slot") = Some((result, cx.now_for_observability()));
+            })
+            .expect("create task");
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_idle();
+        assert!(slot.lock().expect("outcome slot").is_none());
+        lab.advance_time(2_000_000_000);
+        lab.run_until_quiescent();
+        let ((outcome, stats), ended_at) = slot
+            .lock()
+            .expect("outcome slot")
+            .take()
+            .expect("deadline outcome");
+        assert!(
+            matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::Deadline)
+        );
+        assert_eq!(ended_at, Time::from_secs(2));
+        assert_eq!(stats.execution, Some(Duration::from_secs(2)));
+        assert_eq!(stats.polls, 0);
+        let submits = transport.submits.lock().expect("submissions");
+        assert_eq!(submits.len(), 2);
+        assert_eq!(submits[0].body, submits[1].body);
+        assert_eq!(submits[0].route, submits[1].route);
+        assert_eq!(
+            *transport.cancels.lock().expect("cancellations"),
+            [(fixture_handle(), CancelKind::Deadline)]
+        );
+        assert!(transport.polls.lock().expect("polls").is_empty());
+        assert!(transport.recoveries.lock().expect("recoveries").is_empty());
+        assert!(lab.check_invariants().is_empty());
+    }
+
+    #[test]
+    fn async_handoff_checkpoints_an_ambient_deadline_before_transferring_the_handle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut lab = LabRuntime::new(LabConfig::new(0xa5_d1).max_steps(1_000));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let context = std::sync::Arc::new(Mutex::new(None));
+        let saved = std::sync::Arc::clone(&context);
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let finished = std::sync::Arc::clone(&released);
+        // Keep the owning task alive, but manually poll its submission so we
+        // can advance the clock between the POST and its response without
+        // first running the scheduler's cancellation/deadline monitor.
+        let (task, _handle) = lab
+            .state
+            .create_task(
+                root,
+                Budget::INFINITE.with_deadline(Time::from_secs(2)),
+                async move {
+                    *saved.lock().expect("context slot") = Cx::current();
+                    std::future::poll_fn(|_| {
+                        if finished.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                },
+            )
+            .expect("create task");
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_idle();
+        let cx = context
+            .lock()
+            .expect("context slot")
+            .take()
+            .expect("owning task context");
+        let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+        let transport = FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+        transport.yield_submit_once.set(true);
+        let mut auth = fake_auth();
+        let outcome = {
+            let mut pending = std::pin::pin!(submit_read_statement_with_transport_cx(
+                &transport_cx,
+                &transport,
+                &mut auth,
+                handoff_request("select 1"),
+                idempotent_params(),
+                PollPlan::default(),
+                None,
+            ));
+            assert!(poll_once(pending.as_mut()).is_pending());
+            lab.advance_time(2_000_000_000);
+            assert!(
+                !cx.is_cancel_requested(),
+                "no checkpoint has observed expiration yet"
+            );
+            let Poll::Ready((outcome, _)) = poll_once(pending) else {
+                panic!("the accepted response and its cleanup answer immediately");
+            };
+            outcome
+        };
+        assert!(
+            matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::Deadline)
+        );
+        assert_eq!(transport.submit_queries.borrow().len(), 1);
+        assert_eq!(
+            *transport.cancels_after_local.borrow(),
+            [(fixture_handle(), CancelKind::Deadline)]
+        );
+        assert!(transport.polled.borrow().is_empty());
+        assert!(transport.dropped_submits.borrow().is_empty());
+        assert!(transport.dropped_cancels.borrow().is_empty());
+        released.store(true, Ordering::Release);
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_quiescent();
+        assert!(lab.check_invariants().is_empty());
     }
 
     #[test]
