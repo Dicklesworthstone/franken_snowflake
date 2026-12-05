@@ -2552,9 +2552,6 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         }
                     }
                 }
-                let (next, total) = machine
-                    .assembling_window()
-                    .unwrap_or((partition, partition.saturating_add(1)));
                 if let Err(error) = machine.require_result_capacity() {
                     return abandon_with_error(
                         cx,
@@ -2572,12 +2569,13 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     }
                 };
                 guard.track(&auth);
-                let window =
-                    u32::try_from(poll_plan.effective_partition_concurrency()).unwrap_or(u32::MAX);
-                let window_end = next.saturating_add(window).min(total);
+                let window = machine
+                    .next_partition_window()
+                    .unwrap_or(partition..partition.saturating_add(1));
+                let next = window.start;
+                let window_end = window.end;
                 let window_auth = auth.clone();
-                let fetched =
-                    fetch_window(cx, client, &window_auth, &handle, next..window_end).await;
+                let fetched = fetch_window(cx, client, &window_auth, &handle, window).await;
                 stats.partitions_fetched = stats
                     .partitions_fetched
                     .saturating_add(window_end.saturating_sub(next));
@@ -2745,7 +2743,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             &handle,
                             SnowflakeError::new(
                                 SnowflakeErrorCode::Internal,
-                                format!("empty partition window {next}..{window_end} of {total}"),
+                                format!("empty partition window {next}..{window_end}"),
                             ),
                         )
                         .await;
@@ -4573,35 +4571,47 @@ mod tests {
     }
 
     #[test]
-    fn row_cap_with_a_window_stops_after_the_window_that_crossed_it() {
+    fn row_cap_only_fetches_the_concurrent_prefix_needed() {
         asupersync::test_utils::run_test(|| async {
-            let transport = windowed_transport(1, &[1, 1, 1, 1, 1]);
-            let cx = Cx::for_testing();
+            // The cap falls inside partition 3, after an empty partition.
+            // Partition 4 cannot contribute to the prefix and would fail.
+            // The exact byte allowance also rules out processing extra bodies.
+            let counts = [1, 0, 3, 1, 1];
+            let transport = windowed_transport(1, &counts);
+            transport.partitions.borrow_mut().remove(&4);
+            transport.yield_once.set(true);
+            let mut bytes = multi_partition_body(1, &counts).len() as u64;
+            for (index, count) in counts.iter().take(3).enumerate() {
+                let Scripted::Ok(_, body) = partition_body(index as u32 + 1, *count) else {
+                    unreachable!("completed partition fixture")
+                };
+                bytes += body.len() as u64;
+            }
             let (outcome, stats) = run_statement_with_stats(
-                &cx,
+                &Cx::for_testing(),
                 &transport,
                 fake_auth(),
                 SubmitStatementRequest::new("select 1"),
                 SubmitQueryParams::default(),
                 fast_poll_plan(5)
-                    .with_partition_concurrency(3)
+                    .with_partition_concurrency(4)
+                    .with_result_byte_cap(Some(bytes))
                     .with_row_cap(Some(3)),
             )
             .await;
-            let done = match outcome {
-                SnowflakeOutcome::Ok(done) => done,
-                other => {
-                    assert!(
-                        matches!(other, SnowflakeOutcome::Ok(_)),
-                        "expected completion, got {other:?}"
-                    );
-                    return;
-                }
+            let SnowflakeOutcome::Ok(done) = outcome else {
+                panic!("capped prefix should complete: {outcome:?}");
             };
-            assert_eq!(column_values(&done), vec!["p0", "p1", "p2", "p3"]);
+            assert_eq!(column_values(&done), ["p0", "p1", "p3", "p3", "p3"]);
             assert!(done.is_partial());
             assert_eq!(done.fetched_partitions, 4);
             assert_eq!(stats.partitions_fetched, 3);
+            assert_eq!(stats.result_bytes, bytes);
+            assert_eq!(
+                transport.events(),
+                ["start1", "start2", "start3", "done1", "done2", "done3"]
+            );
+            assert!(transport.orphan_cancels.borrow().is_empty());
         });
     }
 

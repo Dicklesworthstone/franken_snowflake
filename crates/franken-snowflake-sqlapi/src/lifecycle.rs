@@ -579,6 +579,36 @@ impl StatementMachine {
         }
     }
 
+    /// Plan one concurrent GET window. Partition row counts were validated
+    /// against numRows before assembly. Use them to avoid scheduling any GET
+    /// beyond the partition that satisfies the requested prefix. Actual bodies
+    /// in the window still have to match their advertised counts.
+    pub(crate) fn next_partition_window(&self) -> Option<std::ops::Range<u32>> {
+        let Phase::Assembling {
+            result_set,
+            next,
+            total,
+            ..
+        } = &self.phase
+        else {
+            return None;
+        };
+        let concurrency = self.poll_plan.effective_partition_concurrency() as u32;
+        let end = next.saturating_add(concurrency).min(*total);
+        if let Some(cap) = self.poll_plan.row_cap {
+            let mut remaining = cap.saturating_sub(self.rows_assembled());
+            for index in *next..end {
+                let count =
+                    result_set.result_set_meta_data.partition_info[index as usize].row_count;
+                remaining = remaining.saturating_sub(usize::try_from(count).unwrap_or(usize::MAX));
+                if remaining == 0 {
+                    return Some(*next..index + 1);
+                }
+            }
+        }
+        Some(*next..end)
+    }
+
     /// Rows assembled so far (the inline partition plus every fetched partition).
     #[must_use]
     pub fn rows_assembled(&self) -> usize {
