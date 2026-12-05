@@ -353,7 +353,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
     /// Build a submit request plan without performing network I/O.
     pub fn submit_plan(&self, request: &SubmitHttpRequest) -> Result<WireRequest, TransportError> {
         self.wire_request(
-            Method::Post,
+            TransportRouteKind::Submit,
             request.route.clone(),
             request.body.clone(),
             &request.auth,
@@ -366,7 +366,13 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         let route = TransportRoute::Poll {
             handle: request.statement_handle.clone(),
         };
-        self.wire_request(Method::Get, route, Vec::new(), &request.auth, false)
+        self.wire_request(
+            TransportRouteKind::Poll,
+            route,
+            Vec::new(),
+            &request.auth,
+            false,
+        )
     }
 
     /// Build a partition request plan without performing network I/O.
@@ -378,7 +384,13 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             handle: request.statement_handle.clone(),
             partition: request.partition,
         };
-        self.wire_request(Method::Get, route, Vec::new(), &request.auth, false)
+        self.wire_request(
+            TransportRouteKind::Partition,
+            route,
+            Vec::new(),
+            &request.auth,
+            false,
+        )
     }
 
     /// Build a cancel request plan without performing network I/O.
@@ -386,7 +398,13 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         let route = TransportRoute::Cancel {
             handle: request.statement_handle.clone(),
         };
-        self.wire_request(Method::Post, route, Vec::new(), &request.auth, false)
+        self.wire_request(
+            TransportRouteKind::Cancel,
+            route,
+            Vec::new(),
+            &request.auth,
+            false,
+        )
     }
 
     /// Submit a SQL API statement over the live Asupersync HTTPS transport.
@@ -797,7 +815,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         let mut retry_spent_ms = 0_u64;
         let planned = request.into();
         let wire = match self.wire_request(
-            route_kind.method(),
+            route_kind,
             planned.route.clone(),
             planned.body.clone(),
             &planned.auth,
@@ -936,13 +954,23 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
 
     fn wire_request(
         &self,
-        method: Method,
+        route_kind: TransportRouteKind,
         route: TransportRoute,
         body: Vec<u8>,
         auth: &AuthorizationDescriptor,
         retry_resubmit: bool,
     ) -> Result<WireRequest, TransportError> {
-        let route_kind = route.kind();
+        if route.kind() != route_kind {
+            return Err(TransportError::new(
+                TransportErrorCode::InvalidRequestRoute,
+                format!(
+                    "{} request cannot use the {} route",
+                    route_kind.as_str(),
+                    route.kind().as_str()
+                ),
+            ));
+        }
+        let method = route_kind.method();
         self.config.limits.enforce(route_kind, body.len())?;
         if matches!(route_kind, TransportRouteKind::Submit)
             && retry_resubmit
@@ -1618,7 +1646,7 @@ impl TransportRoute {
     #[must_use]
     pub fn has_retry_contract(&self) -> bool {
         match self {
-            Self::SubmitRetry { .. } => true,
+            Self::SubmitRetry { request_id } => !request_id.as_str().trim().is_empty(),
             Self::SubmitWithQuery { query } => submit_query_has_retry_contract(query),
             Self::Submit | Self::Poll { .. } | Self::Partition { .. } | Self::Cancel { .. } => {
                 false
@@ -1705,12 +1733,19 @@ const fn hex_digit(nibble: u8) -> char {
 }
 
 fn submit_query_has_retry_contract(query: &[(&'static str, String)]) -> bool {
-    query
+    unique_query_value(query, "requestId").is_some_and(|id| !id.trim().is_empty())
+        && unique_query_value(query, "retry") == Some("true")
+}
+
+/// A replay must have one canonical spelling and value for each control.
+/// Reject aliases as well as duplicates so a server choosing a different
+/// occurrence cannot interpret the replay as a fresh submission.
+fn unique_query_value<'a>(query: &'a [(&str, String)], name: &str) -> Option<&'a str> {
+    let mut matches = query
         .iter()
-        .any(|(key, value)| *key == "requestId" && !value.is_empty())
-        && query
-            .iter()
-            .any(|(key, value)| *key == "retry" && value == "true")
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    let (key, value) = matches.next()?;
+    (*key == name && matches.next().is_none()).then_some(value.as_str())
 }
 
 /// Recovery can run after the query budget ends, so validate that this narrow
@@ -1726,17 +1761,9 @@ fn is_read_recovery_request(request: &SubmitHttpRequest) -> bool {
     let TransportRoute::SubmitWithQuery { query } = &request.route else {
         return false;
     };
-    let one_value = |name: &str| {
-        let mut values = query
-            .iter()
-            .filter_map(|(key, value)| (*key == name).then_some(value.as_str()));
-        let value = values.next();
-        (values.next().is_none()).then_some(value).flatten()
-    };
     request.retry_resubmit
-        && one_value("requestId").is_some_and(|value| !value.is_empty())
-        && one_value("retry") == Some("true")
-        && one_value("async") == Some("true")
+        && submit_query_has_retry_contract(query)
+        && unique_query_value(query, "async") == Some("true")
         && serde_json::from_slice::<ReadSubmission>(&request.body).is_ok_and(|body| {
             franken_snowflake_core::sql_lexer::is_side_effect_free_read(&body.statement)
         })
@@ -2793,6 +2820,8 @@ pub enum TransportErrorCode {
     UnsupportedContentEncoding,
     /// Submit retry lacks the requestId + retry=true contract.
     NonIdempotentSubmitRetryRefused,
+    /// The requested operation and concrete endpoint do not match.
+    InvalidRequestRoute,
     /// Invalid partition streaming plan.
     InvalidPartitionPlan,
     /// Asupersync HTTP/network error.
@@ -2838,6 +2867,7 @@ impl TransportError {
             | TransportErrorCode::GzipDecodeFailed
             | TransportErrorCode::UnsupportedContentEncoding
             | TransportErrorCode::NonIdempotentSubmitRetryRefused
+            | TransportErrorCode::InvalidRequestRoute
             | TransportErrorCode::InvalidPartitionPlan => SnowflakeErrorCode::UsageError,
         };
         SnowflakeError::new(code, self.message)
@@ -3586,7 +3616,7 @@ mod tests {
                 Vec::new()
             };
             let wire = client
-                .wire_request(kind.method(), route, body, &auth(), false)
+                .wire_request(kind, route, body, &auth(), false)
                 .map_err(|error| format!("{kind:?}: {error}"))?;
             let agents: Vec<&str> = wire
                 .headers
@@ -3964,6 +3994,77 @@ mod tests {
                 1,
                 "no second attempt was sent"
             );
+        });
+    }
+
+    #[test]
+    fn ambiguous_submit_contracts_never_authorize_another_post() {
+        asupersync::test_utils::run_test(|| async {
+            let mut routes = vec![TransportRoute::SubmitRetry {
+                request_id: RequestId::new(""),
+            }];
+            for (key, value) in [
+                ("requestId", "another-id"),
+                ("requestId", "req-1"),
+                ("REQUESTID", ""),
+                ("retry", "false"),
+                ("Retry", "false"),
+            ] {
+                routes.push(TransportRoute::SubmitWithQuery {
+                    query: vec![
+                        ("requestId", "req-1".into()),
+                        ("retry", "true".into()),
+                        (key, value.into()),
+                    ],
+                });
+            }
+            for route in routes {
+                for retry_resubmit in [false, true] {
+                    for failure in [ok_json(503, "{}"), network_error()] {
+                        let client = scripted_client(4, vec![failure, ok_json(202, "{}")]);
+                        let request = SubmitHttpRequest {
+                            route: route.clone(),
+                            auth: auth(),
+                            body: br#"{"statement":"insert into t values (1)"}"#.to_vec(),
+                            retry_resubmit,
+                        };
+                        assert_eq!(client.submit_plan(&request).is_err(), retry_resubmit);
+                        let outcome = client.submit_statement(&Cx::for_testing(), request).await;
+                        assert!(matches!(outcome, TransportOutcome::Err(_)), "{outcome:?}");
+                        assert_eq!(client.client.requests().len(), usize::from(!retry_resubmit));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn submit_refuses_every_non_submit_endpoint_before_io() {
+        asupersync::test_utils::run_test(|| async {
+            let handle = StatementHandle::new("stmt-existing");
+            for route in [
+                TransportRoute::Poll {
+                    handle: handle.clone(),
+                },
+                TransportRoute::Partition {
+                    handle: handle.clone(),
+                    partition: 1,
+                },
+                TransportRoute::Cancel { handle },
+            ] {
+                let client = scripted_client(4, vec![ok_json(200, "{}")]);
+                let request = SubmitHttpRequest {
+                    route,
+                    auth: auth(),
+                    body: b"{}".to_vec(),
+                    retry_resubmit: false,
+                };
+                assert!(matches!(client.submit_plan(&request), Err(error)
+                    if error.code == TransportErrorCode::InvalidRequestRoute));
+                let outcome = client.submit_statement(&Cx::for_testing(), request).await;
+                assert!(matches!(outcome, TransportOutcome::Err(_)), "{outcome:?}");
+                assert!(client.client.requests().is_empty());
+            }
         });
     }
 
