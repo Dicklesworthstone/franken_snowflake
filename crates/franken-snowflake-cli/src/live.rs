@@ -24,8 +24,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asupersync::runtime::RuntimeBuilder;
@@ -4339,7 +4341,9 @@ struct SignalFlags {
     interrupt: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
     /// Statements in flight (`mcp serve --http` can run several at once).
-    in_flight: AtomicUsize,
+    // Serialize the count transition with its signal disposition. Signal
+    // handlers only access the atomic flags and never acquire this mutex.
+    in_flight: Mutex<usize>,
 }
 
 static SIGNAL_FLAGS: OnceLock<Option<SignalFlags>> = OnceLock::new();
@@ -4353,7 +4357,7 @@ fn signal_flags() -> Option<&'static SignalFlags> {
                 idle: Arc::new(AtomicBool::new(true)),
                 interrupt: Arc::new(AtomicBool::new(false)),
                 terminate: Arc::new(AtomicBool::new(false)),
-                in_flight: AtomicUsize::new(0),
+                in_flight: Mutex::new(0),
             };
             // Registration order matters: signal-hook runs the actions in order.
             for (signal, pending, status) in [
@@ -4393,24 +4397,33 @@ fn signal_status(interrupt: bool, terminate: bool) -> Option<u8> {
 
 /// Marks a statement in flight for the signal handlers; restores the default
 /// action when dropped (a panic unwinding through the runtime included).
-struct InFlight(&'static SignalFlags);
+struct InFlight<'a>(&'a SignalFlags);
 
-impl InFlight {
+impl InFlight<'static> {
     fn enter() -> Option<Self> {
-        let flags = signal_flags()?;
-        if flags.in_flight.fetch_add(1, Ordering::SeqCst) == 0 {
-            // First statement in flight: forget signals from an idle period.
-            flags.interrupt.store(false, Ordering::SeqCst);
-            flags.terminate.store(false, Ordering::SeqCst);
-        }
-        flags.idle.store(false, Ordering::SeqCst);
-        Some(Self(flags))
+        signal_flags().map(Self::register)
     }
 }
 
-impl Drop for InFlight {
+impl<'a> InFlight<'a> {
+    fn register(flags: &'a SignalFlags) -> Self {
+        let mut count = flags.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            // First statement in flight: forget signals from an idle period.
+            flags.interrupt.store(false, Ordering::SeqCst);
+            flags.terminate.store(false, Ordering::SeqCst);
+            flags.idle.store(false, Ordering::SeqCst);
+        }
+        *count += 1;
+        Self(flags)
+    }
+}
+
+impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let mut count = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
             self.0.idle.store(true, Ordering::SeqCst);
         }
     }
@@ -11215,6 +11228,43 @@ mod tests {
         let mut after = RunObserver::new(false);
         after.event(DriverEvent::Polled { polls: 1 });
         assert_eq!(seen.lock().map(|events| events.len()).unwrap_or(0), 2);
+    }
+
+    #[test]
+    fn overlapping_statements_keep_signals_armed_until_the_last_guard_leaves() {
+        let flags = SignalFlags {
+            idle: Arc::new(AtomicBool::new(true)),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            terminate: Arc::new(AtomicBool::new(false)),
+            in_flight: Mutex::new(0),
+        };
+        let first = InFlight::register(&flags);
+        flags.interrupt.store(true, Ordering::SeqCst);
+        let second = InFlight::register(&flags);
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(first));
+        });
+        assert!(!flags.idle.load(Ordering::SeqCst));
+        assert!(flags.interrupt.load(Ordering::SeqCst));
+        drop(second);
+        assert!(flags.idle.load(Ordering::SeqCst));
+        // The previous signal remains available for the CLI exit status.
+        assert!(flags.interrupt.load(Ordering::SeqCst));
+
+        // Exercise the competing last-drop/first-entry transitions. Every
+        // worker that holds a guard must see the non-idle signal disposition.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..2_000 {
+                        let _guard = InFlight::register(&flags);
+                        assert!(!flags.idle.load(Ordering::SeqCst));
+                        assert!(!flags.interrupt.load(Ordering::SeqCst));
+                    }
+                });
+            }
+        });
+        assert!(flags.idle.load(Ordering::SeqCst));
     }
 
     #[test]
