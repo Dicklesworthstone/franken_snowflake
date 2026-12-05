@@ -1555,7 +1555,7 @@ fn append_base_catalog_gaps(snapshot: &mut CatalogSnapshot, tables: &CatalogDisc
         let detail = if truncated {
             "the base Information Schema source did not deliver every reported partition and row"
         } else {
-            "the base Information Schema source has missing or duplicate required headers, missing identities, invalid column ordinals, or tables without column evidence"
+            "the base Information Schema source has missing or duplicate required headers, missing identities, invalid column ordinals, tables without column evidence, or columns naming an unlisted table"
         };
         snapshot.gaps.push(DiscoveryGap {
             source: source.to_owned(),

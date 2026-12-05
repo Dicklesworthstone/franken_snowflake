@@ -207,6 +207,20 @@ pub fn build_snapshot_from_information_schema(
     table_rows.sort_by_key(table_sort_key);
     column_rows.sort_by_key(column_sort_key);
 
+    // TABLES and COLUMNS run separately. A concurrent create can appear only
+    // in COLUMNS, and a concurrent drop only in TABLES. Match exact quoted
+    // identities in both directions before using either listing as proof.
+    let table_objects: BTreeSet<_> = table_rows
+        .iter()
+        .filter_map(|row| scoped_table_identity(input, row))
+        .collect();
+    let mut columns_by_object = BTreeMap::<_, Vec<_>>::new();
+    for row in &column_rows {
+        if let Some(object) = scoped_table_identity(input, row) {
+            columns_by_object.entry(object).or_default().push(row);
+        }
+    }
+
     let provenance = input.provenance();
     let mut snapshot = CatalogSnapshot::empty(provenance.clone());
     snapshot.discovery_scope = Some(CatalogDiscoveryScope {
@@ -217,7 +231,10 @@ pub fn build_snapshot_from_information_schema(
             &tables.tables,
             &table_rows,
             &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
-        ) && complete_table_identities(input, &table_rows),
+        ) && table_objects.len() == table_rows.len()
+            && columns_by_object
+                .keys()
+                .all(|object| table_objects.contains(object)),
         columns_complete: Some(
             complete_information_schema_listing(
                 &tables.columns,
@@ -231,39 +248,27 @@ pub fn build_snapshot_from_information_schema(
                     "ORDINAL_POSITION",
                 ],
             ) && complete_column_identities(input, &column_rows)
-                && complete_table_column_coverage(input, &table_rows, &column_rows),
+                && table_objects
+                    .iter()
+                    .all(|object| columns_by_object.contains_key(object)),
         ),
     });
     snapshot.operators = built_in_operator_catalog();
 
-    for table in table_rows {
-        let Some(database) = table.get("TABLE_CATALOG") else {
+    for table in &table_rows {
+        let Some((database, schema, object)) = scoped_table_identity(input, table) else {
             continue;
         };
-        let Some(schema) = table.get("TABLE_SCHEMA") else {
-            continue;
-        };
-        let Some(object) = table.get("TABLE_NAME") else {
-            continue;
-        };
-        if !in_scope(input, database, schema, object) {
-            continue;
-        }
-
         let dataset_id = dataset_id(&input.profile_id, database, schema, object);
         let kind = dataset_kind(table.get("TABLE_TYPE"));
         let description = table
             .get("COMMENT")
             .filter(|comment| !comment.is_empty())
             .map(ToOwned::to_owned);
-        let object_columns = column_rows
-            .iter()
-            .filter(|column| {
-                column.get("TABLE_CATALOG") == Some(database)
-                    && column.get("TABLE_SCHEMA") == Some(schema)
-                    && column.get("TABLE_NAME") == Some(object)
-            })
-            .collect::<Vec<_>>();
+        let object_columns = columns_by_object
+            .get(&(database, schema, object))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
         let fields = object_columns
             .iter()
@@ -414,13 +419,6 @@ fn scoped_table_identity<'a>(
     in_scope(input, database, schema, object).then_some((database, schema, object))
 }
 
-fn complete_table_identities(input: &CatalogDiscoveryInput, rows: &[InformationSchemaRow]) -> bool {
-    let mut identities = BTreeSet::new();
-    rows.iter().all(|row| {
-        scoped_table_identity(input, row).is_some_and(|identity| identities.insert(identity))
-    })
-}
-
 fn complete_column_identities(
     input: &CatalogDiscoveryInput,
     rows: &[InformationSchemaRow],
@@ -440,25 +438,6 @@ fn complete_column_identities(
         // columns and one exact column cannot occupy two slots.
         names.insert((object, column)) && ordinals.insert((object, ordinal))
     })
-}
-
-/// TABLES and COLUMNS are read separately. A drop or visibility change between
-/// them can leave a known table without any column evidence even though each
-/// SQL result is complete. Keep that inventory, but do not authorize a query
-/// against its empty schema. Two empty listings still describe a complete scope.
-fn complete_table_column_coverage(
-    input: &CatalogDiscoveryInput,
-    table_rows: &[InformationSchemaRow],
-    column_rows: &[InformationSchemaRow],
-) -> bool {
-    let column_objects = column_rows
-        .iter()
-        .filter_map(|row| scoped_table_identity(input, row))
-        .collect::<BTreeSet<_>>();
-    table_rows
-        .iter()
-        .filter_map(|row| scoped_table_identity(input, row))
-        .all(|identity| column_objects.contains(&identity))
 }
 
 pub(crate) fn rows_from_completed(completed: &CompletedStatement) -> Vec<InformationSchemaRow> {
@@ -1252,16 +1231,28 @@ mod tests {
     }
 
     #[test]
-    fn empty_complete_tables_can_prove_dataset_absence() {
-        let mut tables = fixture_tables();
-        tables.tables = completed_statement(
-            "empty-tables",
-            &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
-            Vec::new(),
-        );
-        let snapshot = build_snapshot_from_information_schema(&fixture_input(), &tables);
-        assert!(snapshot.datasets.is_empty());
-        assert!(matches!(snapshot.discovery_scope, Some(scope) if scope.tables_complete));
+    fn columns_observed_after_table_listing_prevent_false_dataset_retirement() {
+        let input = fixture_input();
+        let base = build_snapshot_from_information_schema(&input, &fixture_tables());
+        for retained_tables in [
+            vec![],
+            vec![vec![Some("DB"), Some("PUBLIC"), Some("EVENTS")]],
+        ] {
+            let mut tables = fixture_tables();
+            tables.tables = completed_statement(
+                "racing-tables",
+                &["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"],
+                retained_tables,
+            );
+            let target = build_snapshot_from_information_schema(&input, &tables);
+            let missing = base.datasets.len() - target.datasets.len();
+            assert!(missing > 0);
+            assert!(matches!(target.discovery_scope.as_ref(), Some(scope)
+                if !scope.tables_complete && scope.columns_complete == Some(true)));
+            let diff = target.diff_from(&base);
+            assert!(diff.datasets_removed.is_empty());
+            assert_eq!(diff.summary.unverified_differences, missing);
+        }
     }
 
     #[test]
