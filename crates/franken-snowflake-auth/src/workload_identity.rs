@@ -955,7 +955,7 @@ pub struct DocumentedWifAuth {
     cached_expires_at_unix_seconds: Option<i64>,
     /// Use a successful 401 re-acquisition for the next request header without
     /// immediately repeating the pre-expiry source read.
-    retry_credential_ready: bool,
+    reacquired_for_retry: bool,
 }
 
 impl DocumentedWifAuth {
@@ -975,7 +975,7 @@ impl DocumentedWifAuth {
             cached_credential: None,
             cached_issued_at_unix_seconds: None,
             cached_expires_at_unix_seconds: None,
-            retry_credential_ready: false,
+            reacquired_for_retry: false,
         }
     }
 
@@ -1001,8 +1001,8 @@ impl DocumentedWifAuth {
         resolver: &R,
         now_unix_seconds: i64,
     ) -> Result<AuthHeaders, AuthError> {
-        let retry_credential_ready = std::mem::take(&mut self.retry_credential_ready);
-        if retry_credential_ready
+        let reacquired_for_retry = std::mem::take(&mut self.reacquired_for_retry);
+        if reacquired_for_retry
             && let Some(exp) = self.cached_expires_at_unix_seconds
             && exp <= now_unix_seconds
         {
@@ -1018,7 +1018,7 @@ impl DocumentedWifAuth {
         let should_refresh = match (&self.cached_credential, self.cached_expires_at_unix_seconds) {
             (None, _) | (Some(_), None) => true,
             (Some(_), Some(exp)) => {
-                !retry_credential_ready
+                !reacquired_for_retry
                     && exp.saturating_sub(now_unix_seconds)
                         <= i64::try_from(self.refresh_before_expiry_seconds).unwrap_or(i64::MAX)
             }
@@ -1041,7 +1041,7 @@ impl DocumentedWifAuth {
         now_unix_seconds: i64,
     ) -> Result<(), AuthError> {
         // An invalid replacement must never leave an old credential usable.
-        self.retry_credential_ready = false;
+        self.reacquired_for_retry = false;
         self.cached_credential = None;
         self.cached_issued_at_unix_seconds = None;
         self.cached_expires_at_unix_seconds = None;
@@ -1064,7 +1064,7 @@ impl DocumentedWifAuth {
     ) -> crate::ReauthDecision {
         match self.force_reacquire_with_resolver_at(resolver, now_unix_seconds) {
             Ok(()) => {
-                self.retry_credential_ready = true;
+                self.reacquired_for_retry = true;
                 crate::ReauthDecision::ResignJwt {
                     reason: format!(
                         "workload identity ({}) returned 401 mid-poll; re-acquired provider token before retrying",
@@ -1179,7 +1179,7 @@ impl fmt::Debug for DocumentedWifAuth {
             )
             .field("credential_handle", &self.credential_handle)
             .field("cached_credential", &REDACTED)
-            .field("retry_credential_ready", &self.retry_credential_ready)
+            .field("reacquired_for_retry", &self.reacquired_for_retry)
             .field(
                 "cached_issued_at_unix_seconds",
                 &self.cached_issued_at_unix_seconds,
