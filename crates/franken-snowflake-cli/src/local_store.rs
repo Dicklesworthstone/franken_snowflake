@@ -1014,6 +1014,8 @@ const CONFIRM_KEY_FILE: &str = "write_confirm.key";
 /// Confirmation records using this format bind exact SQL bytes and the
 /// resolved destination/session. Earlier formats did not bind the target.
 pub const EXACT_WRITE_DIGEST_PREFIX: &str = "exact-write-v2:";
+/// Bound writes additionally bind each exact positional type and value.
+pub const BOUND_WRITE_DIGEST_PREFIX: &str = "exact-write-v3:";
 
 /// A fresh random UUID-shaped id from the OS random source.
 ///
@@ -1081,11 +1083,39 @@ pub fn keyed_write_digest(
     sql: &str,
     target: &WriteConfirmationTarget,
 ) -> Result<String, String> {
+    keyed_write_digest_with_bindings(store, profile, sql, target, std::iter::empty())
+}
+
+/// Versioned, keyed confirmation identity including typed positional values.
+/// Ordering of JSON object fields is immaterial; the exact position, type and
+/// value strings are significant. Unbound writes retain their v2 identity.
+/// Values never leave this keyed digest or appear in audit records.
+/// Callers supply validated wire bindings with unique positional keys.
+///
+/// # Errors
+/// The key could not be created or read.
+pub fn keyed_write_digest_with_bindings<'a>(
+    store: &Store,
+    profile: &str,
+    sql: &str,
+    target: &WriteConfirmationTarget,
+    bindings: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Result<String, String> {
     use hmac::{Hmac, KeyInit, Mac};
+    let bindings: std::collections::BTreeMap<_, _> = bindings
+        .into_iter()
+        .map(|(position, kind, value)| (position, (kind, value)))
+        .collect();
     let key = confirm_key(store)?;
     let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key)
         .map_err(|error| format!("bad confirmation key: {error}"))?;
-    mac.update(b"franken-snowflake/write-confirmation/exact-write-v2\0");
+    let prefix = if bindings.is_empty() {
+        mac.update(b"franken-snowflake/write-confirmation/exact-write-v2\0");
+        EXACT_WRITE_DIGEST_PREFIX
+    } else {
+        mac.update(b"franken-snowflake/write-confirmation/exact-write-v3\0");
+        BOUND_WRITE_DIGEST_PREFIX
+    };
     for part in [
         Some(profile),
         Some(sql),
@@ -1105,13 +1135,22 @@ pub fn keyed_write_digest(
             None => mac.update(&[0]),
         }
     }
+    if !bindings.is_empty() {
+        mac.update(&(bindings.len() as u64).to_be_bytes());
+        for (position, (kind, value)) in bindings {
+            for part in [position, kind, value] {
+                mac.update(&(part.len() as u64).to_be_bytes());
+                mac.update(part.as_bytes());
+            }
+        }
+    }
     let digest: String = mac
         .finalize()
         .into_bytes()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok(format!("{EXACT_WRITE_DIGEST_PREFIX}{digest}"))
+    Ok(format!("{prefix}{digest}"))
 }
 
 /// Record a dry run's confirmation on the audit log.
@@ -1969,6 +2008,190 @@ mod tests {
             .to_string();
         assert!(!recorded.contains("ACCOUNT_SENTINEL"), "{recorded}");
         assert!(!recorded.contains("USER_SENTINEL"), "{recorded}");
+        Ok(())
+    }
+
+    fn bound_confirmation_fixture(name: &str) -> Result<(Store, WriteConfirmationTarget), String> {
+        let dir = std::env::temp_dir().join(format!("fsnow-bound-confirm-{name}-{}", random_id()?));
+        let store = open_store_at(&dir, StoreBackend::File).map_err(|error| error.message())?;
+        // A deterministic test-only key pins the pre-existing v2 wire identity.
+        std::fs::write(dir.join(CONFIRM_KEY_FILE), [0x42; 32])
+            .map_err(|error| error.to_string())?;
+        let target = WriteConfirmationTarget {
+            account: Some("ACCOUNT".to_owned()),
+            user: Some("USER".to_owned()),
+            warehouse: Some("WH".to_owned()),
+            database: Some("DB".to_owned()),
+            schema: Some("PUBLIC".to_owned()),
+            role: Some("WRITER".to_owned()),
+        };
+        Ok((store, target))
+    }
+
+    #[test]
+    fn bound_confirmation_digest_canonicalizes_order_and_binds_request_meaning()
+    -> Result<(), String> {
+        let (store, target) = bound_confirmation_fixture("identity")?;
+        let sql = "UPDATE \"CaseSensitive\" SET value = ? WHERE id = ?";
+        let bindings = [("1", "TEXT", "customer-code-6e91f4"), ("2", "FIXED", "41")];
+        let digest = keyed_write_digest_with_bindings(&store, "demo", sql, &target, bindings)?;
+        assert!(digest.starts_with(BOUND_WRITE_DIGEST_PREFIX));
+        assert_eq!(digest.len(), BOUND_WRITE_DIGEST_PREFIX.len() + 64);
+        assert_eq!(
+            digest,
+            keyed_write_digest_with_bindings(
+                &store,
+                "demo",
+                sql,
+                &target,
+                bindings.into_iter().rev()
+            )?,
+            "JSON object iteration order must not invalidate an unchanged confirmation"
+        );
+        for (changed_part, changed) in [
+            (
+                "positions",
+                vec![("2", "TEXT", "customer-code-6e91f4"), ("1", "FIXED", "41")],
+            ),
+            (
+                "type",
+                vec![("1", "TEXT", "customer-code-6e91f4"), ("2", "REAL", "41")],
+            ),
+            (
+                "value",
+                vec![("1", "TEXT", "customer-code-changed"), ("2", "FIXED", "41")],
+            ),
+            ("arity", vec![("1", "TEXT", "customer-code-6e91f4")]),
+        ] {
+            assert_ne!(
+                digest,
+                keyed_write_digest_with_bindings(&store, "demo", sql, &target, changed)?,
+                "changed binding {changed_part} must invalidate the confirmation"
+            );
+        }
+        assert_ne!(
+            digest,
+            keyed_write_digest_with_bindings(&store, "other-profile", sql, &target, bindings)?
+        );
+        assert_ne!(
+            digest,
+            keyed_write_digest_with_bindings(
+                &store,
+                "demo",
+                "UPDATE \"CaseSensitive\" SET value=? WHERE id=?",
+                &target,
+                bindings
+            )?,
+            "confirmation retains exact SQL bytes"
+        );
+        for field in 0..6 {
+            let mut changed = target.clone();
+            let setting = match field {
+                0 => &mut changed.account,
+                1 => &mut changed.user,
+                2 => &mut changed.warehouse,
+                3 => &mut changed.database,
+                4 => &mut changed.schema,
+                _ => &mut changed.role,
+            };
+            *setting = Some("OTHER".to_owned());
+            assert_ne!(
+                digest,
+                keyed_write_digest_with_bindings(&store, "demo", sql, &changed, bindings)?,
+                "bound writes must still bind target field {field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_confirmation_digest_frames_values_and_preserves_empty_v2_identity()
+    -> Result<(), String> {
+        let (store, target) = bound_confirmation_fixture("framing")?;
+        let unbound_sql = "UPDATE \"CaseSensitive\" SET value = 1 WHERE id = 2";
+        let empty = keyed_write_digest_with_bindings(
+            &store,
+            "demo",
+            unbound_sql,
+            &target,
+            std::iter::empty(),
+        )?;
+        assert_eq!(
+            empty,
+            "exact-write-v2:fa30459a8f90165cc56a7bb6b72600d3fe9e970764623898e34326c0230d4ac5",
+            "existing unbound confirmations retain their exact pre-v3 HMAC"
+        );
+        assert_eq!(
+            empty,
+            keyed_write_digest(&store, "demo", unbound_sql, &target)?
+        );
+
+        let sql = "UPDATE t SET value = ? WHERE id = ?";
+        let digest = |bindings: Vec<(&str, &str, &str)>| {
+            keyed_write_digest_with_bindings(&store, "demo", sql, &target, bindings)
+        };
+        assert_ne!(
+            digest(vec![("1", "TEXT", "alpha\x1f2\x1fTEXT\x1fbeta")])?,
+            digest(vec![("1", "TEXT", "alpha"), ("2", "TEXT", "beta")])?,
+            "a separator inside a value is not another binding"
+        );
+        assert_ne!(
+            digest(vec![("1", "TEXT", "a\0b"), ("2", "TEXT", "c")])?,
+            digest(vec![("1", "TEXT", "a"), ("2", "TEXT", "b\0c")])?,
+            "value boundaries must remain distinct even with embedded NULs"
+        );
+        let bindings = [("1", "TEXT", "same-bound-value")];
+        assert_ne!(
+            keyed_write_digest_with_bindings(&store, "p\x1fq", "s", &target, bindings)?,
+            keyed_write_digest_with_bindings(&store, "p", "q\x1fs", &target, bindings)?,
+            "bound writes retain the profile/SQL field boundary"
+        );
+        let mut missing = target.clone();
+        missing.role = None;
+        let mut present_empty = missing.clone();
+        present_empty.role = Some(String::new());
+        assert_ne!(
+            keyed_write_digest_with_bindings(&store, "demo", sql, &missing, bindings)?,
+            keyed_write_digest_with_bindings(&store, "demo", sql, &present_empty, bindings)?,
+            "missing target settings are not empty settings"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bound_confirmation_audit_retains_only_the_keyed_digest() -> Result<(), String> {
+        let (store, target) = bound_confirmation_fixture("audit")?;
+        let values = ["private-customer-canary-074a", "private-event-canary-9fa3"];
+        let digest = keyed_write_digest_with_bindings(
+            &store,
+            "demo",
+            "UPDATE t SET customer = ? WHERE event = ?",
+            &target,
+            [("1", "TEXT", values[0]), ("2", "TEXT", values[1])],
+        )?;
+        let issued = IssuedConfirmation {
+            confirm_id: random_id()?,
+            profile: "demo".to_owned(),
+            sql_digest: digest.clone(),
+            statement_kind: "update".to_owned(),
+            issued_at_ms: now_unix_ms(),
+        };
+        record_dry_run(&store, "bound-digest-audit", &issued).map_err(|error| error.to_string())?;
+        assert_eq!(find_dry_run(&store, &issued.confirm_id), Some(issued));
+        let audit = std::fs::read_to_string(store.dir.join("query_audit_log.jsonl"))
+            .map_err(|error| error.to_string())?;
+        assert!(audit.contains(&digest));
+        for value in values {
+            assert!(!digest.contains(value));
+            assert!(
+                !audit.contains(value),
+                "binding values must not reach durable audit bytes"
+            );
+        }
+        let events = audit_events_of(&store, DRY_RUN_EVENT);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].get("bindings").is_none());
+        assert_eq!(events[0]["sql_digest"], digest);
         Ok(())
     }
 

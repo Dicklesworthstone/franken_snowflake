@@ -1040,6 +1040,8 @@ pub struct AuthorizedWrite<'a> {
     pub grant: &'a franken_snowflake_core::write_intent::WriteAuthorization,
     /// The exact mutating statement the ladder authorized.
     pub sql: &'a str,
+    /// Exact typed values authorized with the statement; never receipt payloads.
+    pub bindings: Option<BTreeMap<String, Binding>>,
     /// Stable statement-kind token (e.g. `insert`, `copy_into_table`).
     pub statement_kind: &'a str,
     /// Coarse safety class token (e.g. `dml`, `external_file`).
@@ -1067,7 +1069,21 @@ pub fn run_write_outcome(
     profile: String,
     write: &AuthorizedWrite<'_>,
 ) -> crate::Outcome {
-    if !write.grant.covers(write.sql) {
+    let input = crate::WriteInput::with_bindings(
+        write.sql,
+        write
+            .bindings
+            .iter()
+            .flat_map(|bindings| bindings.iter())
+            .map(|(position, binding)| {
+                (
+                    position.as_str(),
+                    binding.value_type.as_str(),
+                    binding.value.as_str(),
+                )
+            }),
+    );
+    if !write.grant.covers_bindings(write.sql, input.bindings()) {
         return failure_outcome(
             format,
             "query.write",
@@ -1076,7 +1092,7 @@ pub fn run_write_outcome(
             profile,
             &SnowflakeError::new(
                 SnowflakeErrorCode::MutationRefused,
-                "the write authorization does not cover this statement",
+                "the write authorization does not cover this statement and its bindings",
             ),
         );
     }
@@ -1126,7 +1142,7 @@ pub fn run_write_outcome(
             crate::verify_confirmation(
                 store.as_ref(),
                 &profile,
-                write.sql,
+                &input,
                 kind,
                 &token,
                 &conn.confirmation_target(),
@@ -1179,6 +1195,7 @@ pub fn run_write_outcome(
     }
     let options = QueryRequestOptions {
         sql_api_request_id: Some(write.idempotency_request_id.clone()),
+        bindings: write.bindings.clone(),
         ..QueryRequestOptions::default()
     };
     match execute_authorized_write(&conn, write.grant, write.sql, options) {
@@ -10089,6 +10106,7 @@ mod tests {
             let write = AuthorizedWrite {
                 grant: &grant,
                 sql,
+                bindings: None,
                 statement_kind: "insert",
                 safety_class: "dml",
                 idempotency_request_id: confirm_id.clone(),
@@ -10156,6 +10174,7 @@ mod tests {
         let write = |id: &str, confirmed: bool| AuthorizedWrite {
             grant: &grant,
             sql: "insert into t values (1)",
+            bindings: None,
             statement_kind: "insert",
             safety_class: "dml",
             idempotency_request_id: id.to_owned(),
@@ -10197,6 +10216,342 @@ mod tests {
             local_store::confirmation_consumed_by(&store, &bare_id),
             None
         );
+    }
+
+    fn authorized_bound_insert(
+        sql: &str,
+        bindings: Option<&BTreeMap<String, Binding>>,
+        request_id: &str,
+    ) -> Result<franken_snowflake_core::write_intent::WriteAuthorization, String> {
+        use franken_snowflake_core::ids::RequestId;
+        use franken_snowflake_core::write_intent::{
+            StatementAllowlistEntry, WriteIntentDecision, WriteIntentMode, WriteIntentPolicy,
+            WriteIntentRequest, WriteStatementKind, evaluate_write_intent,
+        };
+
+        let mut intent = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, sql)
+            .with_bindings(bindings.into_iter().flat_map(|bindings| {
+                bindings.iter().map(|(position, binding)| {
+                    (
+                        position.as_str(),
+                        binding.value_type.as_str(),
+                        binding.value.as_str(),
+                    )
+                })
+            }));
+        intent.allowlist_id = Some("bound_insert".to_owned());
+        intent.request_id = Some(RequestId::new(request_id));
+        let policy = WriteIntentPolicy {
+            enabled: true,
+            require_dry_run: false,
+            require_exact_confirmation: false,
+            require_append_only_audit: false,
+            statement_allowlist: vec![StatementAllowlistEntry::new(
+                "bound_insert",
+                WriteStatementKind::Insert,
+            )],
+            ..WriteIntentPolicy::default()
+        };
+        match evaluate_write_intent(&intent, &policy) {
+            WriteIntentDecision::ExecutionAuthorized { grant } => Ok(grant),
+            other => Err(format!("expected bound write authorization, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn bound_write_submits_exact_types_and_values_without_persisting_them() -> Result<(), String> {
+        let profile = "bound_write_receipts";
+        let sql = "INSERT INTO bind_events (tenant, amount, occurred_at) VALUES (?, ?, ?)";
+        let private_values = [
+            "private bound write tenant alpha",
+            "private bound write tenant beta",
+        ];
+        let script = install(
+            profile,
+            Some("DB"),
+            Some("PUBLIC"),
+            (0..private_values.len())
+                .map(|index| {
+                    Ok(completed(
+                        &format!("bound-write-{index}"),
+                        &[("number of rows inserted", "FIXED")],
+                        &[vec![Some("1")]],
+                    ))
+                })
+                .collect(),
+        );
+        let mut identities = Vec::new();
+        for (index, value) in private_values.into_iter().enumerate() {
+            let bindings = BTreeMap::from([
+                ("1".to_owned(), Binding::new("TEXT", value)),
+                ("2".to_owned(), Binding::new("FIXED", "9007199254740993")),
+                (
+                    "3".to_owned(),
+                    Binding::new("TIMESTAMP_NTZ", "1712345678123456789"),
+                ),
+            ]);
+            let request_id = local_store::random_id()?;
+            let grant = authorized_bound_insert(sql, Some(&bindings), &request_id)?;
+            let outcome = envelope(run_write_outcome(
+                OutputFormat::Json,
+                format!("bound-write-request-{index}"),
+                profile.to_owned(),
+                &AuthorizedWrite {
+                    grant: &grant,
+                    sql,
+                    bindings: Some(bindings.clone()),
+                    statement_kind: "insert",
+                    safety_class: "dml",
+                    idempotency_request_id: request_id.clone(),
+                    confirmed_request_id: None,
+                    database: None,
+                    schema: None,
+                },
+            ));
+            assert_eq!(outcome["ok"], true, "{outcome}");
+            assert_eq!(script.request_ids()[index], request_id);
+            let submitted = script.submitted();
+            assert_eq!(submitted[index].statement, sql);
+            assert_eq!(submitted[index].bindings.as_ref(), Some(&bindings));
+            let wire = request_json(&submitted[index]);
+            assert_eq!(wire["parameters"]["MULTI_STATEMENT_COUNT"], "1");
+            assert_eq!(wire["bindings"]["2"]["type"], "FIXED");
+            assert_eq!(wire["bindings"]["2"]["value"], "9007199254740993");
+            assert_eq!(wire["bindings"]["3"]["value"], "1712345678123456789");
+
+            let hash = outcome["receipt_hash"]
+                .as_str()
+                .ok_or("bound write receipt missing")?;
+            let store = local_store::open_store().map_err(|error| error.message())?;
+            let receipt = store
+                .cache
+                .query_receipt(hash)
+                .map_err(|error| error.to_string())?
+                .ok_or("bound write stored receipt missing")?;
+            let plan = store
+                .cache
+                .query_plan(&receipt.plan_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("bound write stored plan missing")?;
+            let shapes: serde_json::Value = serde_json::from_str(&plan.bindings_shape_json)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                shapes,
+                serde_json::json!({
+                    "1": {"type": "TEXT", "value_redacted": true},
+                    "2": {"type": "FIXED", "value_redacted": true},
+                    "3": {"type": "TIMESTAMP_NTZ", "value_redacted": true}
+                })
+            );
+            let events = store
+                .cache
+                .audit_events()
+                .map_err(|error| error.to_string())?;
+            let events: Vec<_> = events
+                .iter()
+                .filter(|event| event.event_json.contains(profile))
+                .collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.event_kind == "write_submitted")
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.event_kind == "write_executed")
+            );
+            for private in private_values
+                .into_iter()
+                .chain(["9007199254740993", "1712345678123456789"])
+            {
+                assert!(!outcome.to_string().contains(private));
+                assert!(!receipt.receipt.canonical.contains(private));
+                assert!(!format!("{plan:?}").contains(private));
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| !event.event_json.contains(private))
+                );
+            }
+            identities.push(receipt.plan_id);
+        }
+        assert_ne!(
+            identities[0], identities[1],
+            "bound values distinguish write identities"
+        );
+        assert_eq!(script.submitted().len(), 2);
+        assert_eq!(script.remaining(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_bound_write_rechecks_bindings_and_consumes_only_the_original() -> Result<(), String>
+    {
+        let profile = "confirmed_bound_write";
+        let sql = "INSERT INTO bind_events (tenant, amount) VALUES (?, ?)";
+        let original = BTreeMap::from([
+            (
+                "1".to_owned(),
+                Binding::new("TEXT", "confirmed private tenant"),
+            ),
+            ("2".to_owned(), Binding::new("FIXED", "42")),
+        ]);
+        let script = install(
+            profile,
+            Some("DB"),
+            Some("PUBLIC"),
+            vec![Ok(completed(
+                "confirmed-bound-write",
+                &[("number of rows inserted", "FIXED")],
+                &[vec![Some("1")]],
+            ))],
+        );
+        let confirm_id = local_store::random_id()?;
+        let grant = authorized_bound_insert(sql, Some(&original), &confirm_id)?;
+        let target = LiveConn::resolve(profile, &SessionOverrides::default())
+            .map_err(|error| error.message)?
+            .confirmation_target();
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let input = crate::WriteInput::with_bindings(
+            sql,
+            original.iter().map(|(position, binding)| {
+                (
+                    position.as_str(),
+                    binding.value_type.as_str(),
+                    binding.value.as_str(),
+                )
+            }),
+        );
+        crate::record_issued_confirmation(
+            &store,
+            "bound-write-plan",
+            profile,
+            &input,
+            grant.plan().statement_kind,
+            &confirm_id,
+            &target,
+        )?;
+        let token = format!("confirm:insert:{confirm_id}");
+        assert_eq!(
+            crate::verify_confirmation(
+                Some(&store),
+                profile,
+                &input,
+                grant.plan().statement_kind,
+                &token,
+                &target,
+            ),
+            Ok(confirm_id.clone())
+        );
+
+        let mut changed_value = original.clone();
+        changed_value.insert(
+            "1".to_owned(),
+            Binding::new("TEXT", "different private tenant"),
+        );
+        let mut changed_type = original.clone();
+        changed_type.insert("2".to_owned(), Binding::new("TEXT", "42"));
+        for (case, bindings) in [
+            ("changed-value", Some(changed_value)),
+            ("changed-type", Some(changed_type)),
+            ("removed-bindings", None),
+        ] {
+            // Re-admitting the modified statement makes its in-memory grant
+            // valid. The durable confirmation must still bind the old values.
+            let changed_grant = authorized_bound_insert(sql, bindings.as_ref(), &confirm_id)?;
+            let outcome = envelope(run_write_outcome(
+                OutputFormat::Json,
+                format!("bound-write-refused-{case}"),
+                profile.to_owned(),
+                &AuthorizedWrite {
+                    grant: &changed_grant,
+                    sql,
+                    bindings,
+                    statement_kind: "insert",
+                    safety_class: "dml",
+                    idempotency_request_id: confirm_id.clone(),
+                    confirmed_request_id: Some(confirm_id.clone()),
+                    database: None,
+                    schema: None,
+                },
+            ));
+            assert_eq!(outcome["ok"], false, "{case}: {outcome}");
+            assert_eq!(outcome["error"]["code"], "FSNOW-3008", "{case}: {outcome}");
+            assert!(
+                script.submitted().is_empty(),
+                "{case} must refuse before I/O"
+            );
+            assert_eq!(script.remaining(), 1);
+            let store = local_store::open_store().map_err(|error| error.message())?;
+            assert_eq!(
+                local_store::confirmation_consumed_by(&store, &confirm_id),
+                None
+            );
+            assert!(
+                !store
+                    .cache
+                    .audit_events()
+                    .map_err(|error| error.to_string())?
+                    .iter()
+                    .any(|event| event.event_kind == "write_submitted"
+                        && event.event_json.contains(&confirm_id))
+            );
+        }
+
+        let write = AuthorizedWrite {
+            grant: &grant,
+            sql,
+            bindings: Some(original.clone()),
+            statement_kind: "insert",
+            safety_class: "dml",
+            idempotency_request_id: confirm_id.clone(),
+            confirmed_request_id: Some(confirm_id.clone()),
+            database: None,
+            schema: None,
+        };
+        let accepted = envelope(run_write_outcome(
+            OutputFormat::Json,
+            "bound-write-confirmed".to_owned(),
+            profile.to_owned(),
+            &write,
+        ));
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        assert_eq!(script.request_ids(), vec![confirm_id.clone()]);
+        assert_eq!(script.submitted()[0].bindings.as_ref(), Some(&original));
+        let hash = accepted["receipt_hash"]
+            .as_str()
+            .ok_or("confirmed bound receipt missing")?;
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        assert_eq!(
+            local_store::confirmation_consumed_by(&store, &confirm_id).as_deref(),
+            Some(hash)
+        );
+
+        let replay = envelope(run_write_outcome(
+            OutputFormat::Json,
+            "bound-write-replayed".to_owned(),
+            profile.to_owned(),
+            &write,
+        ));
+        assert_eq!(replay["error"]["code"], "FSNOW-3008", "{replay}");
+        assert_eq!(script.submitted().len(), 1);
+        assert_eq!(script.remaining(), 0);
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let events = store
+            .cache
+            .audit_events()
+            .map_err(|error| error.to_string())?;
+        for private in ["confirmed private tenant", "different private tenant"] {
+            assert!(!accepted.to_string().contains(private));
+            assert!(!replay.to_string().contains(private));
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !event.event_json.contains(private))
+            );
+        }
+        Ok(())
     }
 
     mod cancellation {

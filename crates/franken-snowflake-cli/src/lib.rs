@@ -36,6 +36,7 @@ use franken_snowflake_core::write_intent::{
     classify_write_statement, evaluate_write_intent,
 };
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -163,6 +164,7 @@ enum Command {
     QueryWrite {
         profile: Option<String>,
         sql: Option<String>,
+        bindings_env: Option<String>,
         dry_run: bool,
         confirm: Option<String>,
     },
@@ -613,9 +615,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.write",
-        invocation: "franken-snowflake query write --profile <profile> --sql <sql> [--dry-run | --confirm <token>] --json",
+        invocation: "franken-snowflake query write --profile <profile> --sql <sql> [--bindings-env <env-var>] [--dry-run | --confirm <token>] --json",
         output_contract_id: "fsnow.query.write.v1",
-        description: "Execute a mutation. Once the profile sets WRITE_ENABLED, a bare `query write` runs DML/COPY INTO/PUT directly and returns the live receipt; --dry-run previews and emits a confirmation token; --confirm <token> executes a previewed write. Set WRITE_REQUIRE_CONFIRM=true to require the dry-run/confirm ceremony; DDL needs WRITE_ALLOW_DDL.",
+        description: "Execute a mutation with optional typed parameters from --bindings-env. Once the profile sets WRITE_ENABLED, a bare `query write` runs DML/COPY INTO directly and returns the live receipt; --dry-run previews and emits a token bound to exact SQL, parameter values and target settings; --confirm <token> executes that previewed write. Set WRITE_REQUIRE_CONFIRM=true to require dry-run/confirm; DDL needs WRITE_ALLOW_DDL.",
         read_only: false,
         provider_network: true,
         mutates_local_state: false,
@@ -843,6 +845,7 @@ fn parse_invocation(raw_args: Vec<String>) -> Result<Invocation, Outcome> {
         "write" => Command::QueryWrite {
             profile: resolve_profile(value_after(&args, "--profile")),
             sql: raw_value_after(&args, "--sql"),
+            bindings_env: value_after(&args, "--bindings-env"),
             dry_run: has_flag(&args, "--dry-run"),
             confirm: value_after(&args, "--confirm"),
         },
@@ -1445,6 +1448,7 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
         Some("write") => Ok(Command::QueryWrite {
             profile: resolve_profile(value_after(args, "--profile")),
             sql: raw_value_after(args, "--sql"),
+            bindings_env: value_after(args, "--bindings-env"),
             dry_run: has_flag(args, "--dry-run"),
             confirm: value_after(args, "--confirm"),
         }),
@@ -2096,6 +2100,7 @@ fn dispatch(invocation: Invocation) -> Outcome {
         Command::QueryWrite {
             profile,
             sql,
+            bindings_env,
             dry_run,
             confirm,
         } => query_write_outcome(
@@ -2103,6 +2108,7 @@ fn dispatch(invocation: Invocation) -> Outcome {
             request_id,
             profile,
             sql,
+            bindings_env,
             dry_run,
             confirm,
         ),
@@ -3463,6 +3469,12 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "string",
                 true,
                 "Exactly one mutating statement (--sql)",
+            ),
+            input(
+                "bindings_env",
+                "string",
+                false,
+                "Env var holding typed positional bindings; exact values are authorized and confirmed without being printed (--bindings-env)",
             ),
             input(
                 "dry_run",
@@ -5158,6 +5170,7 @@ fn query_write_outcome(
     request_id: String,
     profile: Option<String>,
     sql: Option<String>,
+    bindings_env: Option<String>,
     dry_run: bool,
     confirm: Option<String>,
 ) -> Outcome {
@@ -5284,6 +5297,42 @@ fn query_write_outcome(
     if confirm.is_some() {
         policy.require_exact_confirmation = true;
     }
+    // Resolve parameter values once. A disabled profile retains its policy
+    // refusal without reading a potentially sensitive environment payload.
+    let bindings = if policy.enabled {
+        match query_options::resolve_bindings(bindings_env.as_deref(), None, &|name| {
+            env::var(name).ok()
+        }) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                return refusal(
+                    format,
+                    "query.write",
+                    "fsnow.query.write.v1",
+                    request_id,
+                    Some(profile),
+                    error.code,
+                    error.message,
+                    vec![],
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let input = WriteInput::with_bindings(
+        &sql_text,
+        bindings
+            .iter()
+            .flat_map(|bindings| bindings.iter())
+            .map(|(position, binding)| {
+                (
+                    position.as_str(),
+                    binding.value_type.as_str(),
+                    binding.value.as_str(),
+                )
+            }),
+    );
     let allowlist_id = cli_allowlist_id(statement_kind);
     let store = local_store::open_store().ok();
     let target = write_confirmation_target(&profile);
@@ -5298,7 +5347,7 @@ fn query_write_outcome(
             match verify_confirmation(
                 store.as_ref(),
                 &profile,
-                &sql_text,
+                &input,
                 statement_kind,
                 token,
                 &target,
@@ -5312,7 +5361,7 @@ fn query_write_outcome(
         None => local_store::random_id().unwrap_or_else(|_| local_store::invocation_id(&sql_text)),
     };
 
-    let mut intent = WriteIntentRequest::new(mode, &sql_text);
+    let mut intent = WriteIntentRequest::new(mode, &sql_text).with_bindings(input.bindings());
     intent.dry_run = true;
     intent.allowlist_id = Some(allowlist_id);
     intent.request_id = Some(RequestId::new(ladder_request_id.clone()));
@@ -5346,15 +5395,22 @@ fn query_write_outcome(
                     store,
                     &request_id,
                     &profile,
-                    &sql_text,
+                    &input,
                     statement_kind,
                     &ladder_request_id,
                     &target,
                 ),
                 None => Err("the local store is unavailable".to_owned()),
             };
-            let mut outcome =
-                write_plan_outcome(format, request_id, profile, &sql_text, &plan, &target);
+            let mut outcome = write_plan_outcome(
+                format,
+                request_id,
+                profile,
+                &sql_text,
+                &plan,
+                &target,
+                bindings_env.as_deref().zip(bindings.as_ref()),
+            );
             if let (Err(reason), Body::Envelope { envelope, .. }) = (recorded, &mut outcome.body) {
                 envelope.warnings.push(json_string(format!(
                     "the confirmation token was not recorded, so --confirm cannot use it: {reason}"
@@ -5369,6 +5425,7 @@ fn query_write_outcome(
             &sql_text,
             &grant,
             confirm.is_some(),
+            bindings.as_ref(),
         ),
     };
     // Bead B4: keys written into a COPY statement pass through this process
@@ -5414,19 +5471,86 @@ fn write_confirmation_target_with(
 /// Default lifetime of a confirmation token (`<PREFIX>_WRITE_TOKEN_TTL_SECONDS`).
 const DEFAULT_WRITE_TOKEN_TTL_SECONDS: u64 = 900;
 
-fn record_issued_confirmation(
+/// Borrow the exact submitted statement and parameter values. This type has
+/// no Debug/Serialize implementation: only its keyed identity is persisted.
+#[derive(Clone)]
+struct WriteInput<'a> {
+    sql: &'a str,
+    parameters: BTreeMap<&'a str, (&'a str, &'a str)>,
+}
+
+impl<'a> WriteInput<'a> {
+    fn with_bindings(
+        sql: &'a str,
+        bindings: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Self {
+        Self {
+            sql,
+            parameters: bindings
+                .into_iter()
+                .map(|(position, kind, value)| (position, (kind, value)))
+                .collect(),
+        }
+    }
+
+    fn bindings(&self) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> + '_ {
+        self.parameters
+            .iter()
+            .map(|(position, (kind, value))| (*position, *kind, *value))
+    }
+
+    fn digest(
+        &self,
+        store: &local_store::Store,
+        profile: &str,
+        target: &local_store::WriteConfirmationTarget,
+    ) -> Result<String, String> {
+        if self.parameters.is_empty() {
+            local_store::keyed_write_digest(store, profile, self.sql, target)
+        } else {
+            local_store::keyed_write_digest_with_bindings(
+                store,
+                profile,
+                self.sql,
+                target,
+                self.bindings(),
+            )
+        }
+    }
+}
+
+impl<'a> From<&'a str> for WriteInput<'a> {
+    fn from(sql: &'a str) -> Self {
+        Self::with_bindings(sql, std::iter::empty())
+    }
+}
+
+impl<'a> From<&'a String> for WriteInput<'a> {
+    fn from(sql: &'a String) -> Self {
+        Self::from(sql.as_str())
+    }
+}
+
+impl<'a> From<&WriteInput<'a>> for WriteInput<'a> {
+    fn from(input: &WriteInput<'a>) -> Self {
+        input.clone()
+    }
+}
+
+fn record_issued_confirmation<'a>(
     store: &local_store::Store,
     trace_id: &str,
     profile: &str,
-    sql: &str,
+    input: impl Into<WriteInput<'a>>,
     statement_kind: WriteStatementKind,
     confirm_id: &str,
     target: &local_store::WriteConfirmationTarget,
 ) -> Result<(), String> {
+    let input = input.into();
     let issued = local_store::IssuedConfirmation {
         confirm_id: confirm_id.to_owned(),
         profile: profile.to_owned(),
-        sql_digest: local_store::keyed_write_digest(store, profile, sql, target)?,
+        sql_digest: input.digest(store, profile, target)?,
         statement_kind: statement_kind.as_token().to_owned(),
         issued_at_ms: local_store::now_unix_ms(),
     };
@@ -5436,18 +5560,19 @@ fn record_issued_confirmation(
 }
 
 /// Check a supplied `--confirm` against the dry run it names (reality-check
-/// bead B4): issued by this data directory, for this profile, exact SQL and
-/// destination/session, within its lifetime, and not already used by a
+/// bead B4): issued by this data directory, for this profile, exact SQL, typed
+/// bindings and destination/session, within its lifetime, and not already used by a
 /// completed write. The live boundary supplies the actual submitting
 /// connection's target, so a settings change after the early check is refused.
-fn verify_confirmation(
+fn verify_confirmation<'a>(
     store: Option<&local_store::Store>,
     profile: &str,
-    sql: &str,
+    input: impl Into<WriteInput<'a>>,
     statement_kind: WriteStatementKind,
     token: &str,
     target: &local_store::WriteConfirmationTarget,
 ) -> Result<String, String> {
+    let input = input.into();
     let Some(store) = store else {
         return Err("the local store is unavailable, so the token cannot be verified".to_owned());
     };
@@ -5466,12 +5591,15 @@ fn verify_confirmation(
     if !issued
         .sql_digest
         .starts_with(local_store::EXACT_WRITE_DIGEST_PREFIX)
+        && !issued
+            .sql_digest
+            .starts_with(local_store::BOUND_WRITE_DIGEST_PREFIX)
     {
         return Err("the token uses an older confirmation format that did not bind the execution target; run `query write --dry-run` again".to_owned());
     }
-    let digest = local_store::keyed_write_digest(store, profile, sql, target)?;
+    let digest = input.digest(store, profile, target)?;
     if issued.profile != profile || issued.sql_digest != digest || issued.statement_kind != kind {
-        return Err("the token was issued for a different statement, profile, or execution target/session; run `query write --dry-run` again with the intended target settings".to_owned());
+        return Err("the token was issued for a different statement, bindings, profile, or execution target/session; run `query write --dry-run` again with the intended values and target settings".to_owned());
     }
     let ttl_seconds = profile_env_u64(profile, "WRITE_TOKEN_TTL_SECONDS")
         .unwrap_or(DEFAULT_WRITE_TOKEN_TTL_SECONDS);
@@ -5656,6 +5784,7 @@ fn write_plan_outcome(
     sql: &str,
     plan: &WriteIntentPlan,
     target: &local_store::WriteConfirmationTarget,
+    parameters: Option<(&str, &BTreeMap<String, query_options::QueryBinding>)>,
 ) -> Outcome {
     let target_configured =
         target.account.is_some() && target.user.is_some() && target.warehouse.is_some();
@@ -5667,8 +5796,21 @@ fn write_plan_outcome(
         )]
     };
     let token = plan.required_confirmation_token.as_str().to_string();
+    let binding_option = parameters
+        .map(|(name, _)| format!(" --bindings-env {}", shell_argument(name)))
+        .unwrap_or_default();
+    let binding_shapes: BTreeMap<_, _> = parameters
+        .into_iter()
+        .flat_map(|(_, bindings)| bindings.iter())
+        .map(|(position, binding)| {
+            (
+                position,
+                serde_json::json!({"type": binding.value_type, "value_redacted": true}),
+            )
+        })
+        .collect();
     let confirm_command = format!(
-        "franken-snowflake query write --profile {} --sql {} --confirm {} --json",
+        "franken-snowflake query write --profile {} --sql {}{binding_option} --confirm {} --json",
         shell_argument(&profile),
         sql_for_command(sql),
         shell_argument(&token)
@@ -5708,8 +5850,21 @@ fn write_plan_outcome(
             ("required_confirmation_token", json_string(token)),
             (
                 "confirmation_scope",
-                json_string("exact_sql_profile_and_target"),
+                json_string(if parameters.is_some() {
+                    "exact_sql_bindings_profile_and_target"
+                } else {
+                    "exact_sql_profile_and_target"
+                }),
             ),
+            (
+                "binding_count",
+                Json::from_serde(serde_json::json!(binding_shapes.len())),
+            ),
+            (
+                "bindings",
+                Json::from_serde(serde_json::json!(binding_shapes)),
+            ),
+            ("binding_values_included", Json::Bool(false)),
             ("target_configured", Json::Bool(target_configured)),
             ("next_required_stages", next_stages),
             ("confirm_command", json_string(confirm_command.clone())),
@@ -5904,12 +6059,27 @@ fn query_write_execute_dispatch(
     sql: &str,
     grant: &WriteAuthorization,
     confirmed: bool,
+    bindings: Option<&BTreeMap<String, query_options::QueryBinding>>,
 ) -> Outcome {
     let plan = grant.plan();
     let idempotency_request_id = plan.receipt.request_id.as_str().to_string();
     let write = live::AuthorizedWrite {
         grant,
         sql,
+        bindings: bindings.map(|bindings| {
+            bindings
+                .iter()
+                .map(|(position, binding)| {
+                    (
+                        position.clone(),
+                        franken_snowflake_sqlapi::request::Binding {
+                            value_type: binding.value_type.clone(),
+                            value: binding.value.clone(),
+                        },
+                    )
+                })
+                .collect()
+        }),
         statement_kind: plan.statement_kind.as_token(),
         safety_class: safety_class_token(plan.safety_class),
         // A confirmed write submits its dry run's id as the SQL API requestId
@@ -5933,6 +6103,7 @@ fn query_write_execute_dispatch(
     _sql: &str,
     grant: &WriteAuthorization,
     _confirmed: bool,
+    _bindings: Option<&BTreeMap<String, query_options::QueryBinding>>,
 ) -> Outcome {
     let plan = grant.plan();
     live_transport_required_with_data(
@@ -10323,6 +10494,43 @@ mod tests {
     }
 
     #[test]
+    fn query_write_and_alias_preserve_bindings_handle_and_exact_sql() -> Result<(), String> {
+        for prefix in [vec!["query", "write"], vec!["write"]] {
+            let mut args = prefix;
+            args.extend([
+                "--profile",
+                "bound-writes",
+                "--sql",
+                "insert into t values (?, ?)",
+                "--bindings-env",
+                "FSNOW_TEST_WRITE_BINDINGS",
+                "--dry-run",
+                "--json",
+            ]);
+            let invocation = parse_invocation(args.into_iter().map(str::to_owned).collect())
+                .map_err(render_outcome)?;
+            let Command::QueryWrite {
+                sql,
+                bindings_env,
+                dry_run,
+                ..
+            } = invocation.command
+            else {
+                return Err("write command was not parsed as a write".to_owned());
+            };
+            assert_eq!(sql.as_deref(), Some("insert into t values (?, ?)"));
+            assert_eq!(bindings_env.as_deref(), Some("FSNOW_TEST_WRITE_BINDINGS"));
+            assert!(dry_run);
+        }
+        assert!(
+            command_inputs("query.write")
+                .iter()
+                .any(|input| input.name == "bindings_env")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn query_write_requires_profile_and_sql() {
         let missing_profile = execute(vec![
             "query".to_string(),
@@ -10548,6 +10756,83 @@ mod tests {
 
     /// Reality-check bead B4: a token whose write already completed is refused,
     /// as are a token for other SQL and a forged id; a fresh one is accepted.
+    #[test]
+    fn bound_write_confirmation_pins_values_types_and_positions() -> Result<(), String> {
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let profile = "bound-confirmation-profile";
+        let sql = "insert into parameterized_t values (?, ?)";
+        let kind = WriteStatementKind::Insert;
+        let target = write_confirmation_target(profile);
+        let secret = "private parameter value with two  spaces";
+        let original = [("1", "TEXT", secret), ("2", "FIXED", "042")];
+        let input = WriteInput::with_bindings(sql, original);
+        let id = local_store::random_id()?;
+        record_issued_confirmation(&store, "bound-plan", profile, &input, kind, &id, &target)?;
+        let token = format!("confirm:insert:{id}");
+        let reordered = WriteInput::with_bindings(sql, [original[1], original[0]]);
+        assert_eq!(
+            verify_confirmation(Some(&store), profile, &reordered, kind, &token, &target),
+            Ok(id.clone())
+        );
+        for changed in [
+            vec![
+                ("1", "TEXT", "private parameter value with two spaces"),
+                original[1],
+            ],
+            vec![original[0], ("2", "FIXED", "42")],
+            vec![original[0], ("2", "TEXT", "042")],
+            vec![original[0], ("3", "FIXED", "042")],
+            vec![original[0]],
+            vec![original[0], original[1], ("3", "TEXT", "added")],
+            vec![],
+        ] {
+            let changed = WriteInput::with_bindings(sql, changed);
+            let result =
+                verify_confirmation(Some(&store), profile, &changed, kind, &token, &target);
+            assert!(
+                result.is_err(),
+                "changed bindings must invalidate confirmation"
+            );
+            assert!(!format!("{result:?}").contains(secret));
+        }
+        let issued = local_store::find_dry_run(&store, &id)
+            .ok_or_else(|| "bound dry run was not recorded".to_owned())?;
+        assert!(
+            issued
+                .sql_digest
+                .starts_with(local_store::BOUND_WRITE_DIGEST_PREFIX)
+        );
+        assert!(!issued.sql_digest.contains(secret));
+        for event in store
+            .cache
+            .audit_events()
+            .map_err(|error| error.to_string())?
+        {
+            assert!(!event.event_json.contains(secret));
+        }
+        // An earlier unbound confirmation cannot authorize adding parameters.
+        let unbound_id = local_store::random_id()?;
+        record_issued_confirmation(
+            &store,
+            "unbound-plan",
+            profile,
+            sql,
+            kind,
+            &unbound_id,
+            &target,
+        )?;
+        let unbound_token = format!("confirm:insert:{unbound_id}");
+        assert!(
+            verify_confirmation(Some(&store), profile, &input, kind, &unbound_token, &target)
+                .is_err()
+        );
+        assert_eq!(
+            verify_confirmation(Some(&store), profile, sql, kind, &unbound_token, &target),
+            Ok(unbound_id)
+        );
+        Ok(())
+    }
+
     #[test]
     fn verify_confirmation_refuses_spent_foreign_and_unknown_tokens() -> Result<(), String> {
         let store = local_store::open_store().map_err(|error| error.message())?;
@@ -10845,6 +11130,91 @@ mod tests {
     }
 
     #[test]
+    fn bound_write_plan_reports_shapes_and_reuses_env_handle_without_values() -> Result<(), String>
+    {
+        let sql = "insert into staging.events values (?, ?)";
+        let secret = "bound-write-private-value";
+        let bindings =
+            query_options::resolve_bindings(Some("FSNOW_WRITE_BINDINGS"), None, &|name| {
+                assert_eq!(name, "FSNOW_WRITE_BINDINGS");
+                Some(
+                    serde_json::json!({
+                        "2": {"type": "FIXED", "value": "042"},
+                        "1": {"type": "TEXT", "value": secret},
+                    })
+                    .to_string(),
+                )
+            })
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "no bindings".to_owned())?;
+        let input = WriteInput::with_bindings(
+            sql,
+            bindings.iter().map(|(position, binding)| {
+                (
+                    position.as_str(),
+                    binding.value_type.as_str(),
+                    binding.value.as_str(),
+                )
+            }),
+        );
+        let mut intent = WriteIntentRequest::new(WriteIntentMode::PlanDryRun, sql)
+            .with_bindings(input.bindings());
+        intent.dry_run = true;
+        intent.allowlist_id = Some(cli_allowlist_id(WriteStatementKind::Insert));
+        intent.request_id = Some(RequestId::new("bound-plan-id"));
+        let decision = evaluate_write_intent(
+            &intent,
+            &enabled_write_policy(WriteStatementKind::Insert, true),
+        );
+        let WriteIntentDecision::DryRunPlanned { plan } = decision else {
+            return Err(format!("expected bound write plan: {decision:?}"));
+        };
+        let outcome = write_plan_outcome(
+            OutputFormat::Json,
+            "bound-plan".to_owned(),
+            "demo".to_owned(),
+            sql,
+            &plan,
+            &local_store::WriteConfirmationTarget::default(),
+            Some(("FSNOW_WRITE_BINDINGS", &bindings)),
+        );
+        assert_eq!(outcome.status.code(), 0);
+        let rendered = render_outcome(outcome);
+        assert!(
+            !rendered.contains(secret),
+            "parameter values must never enter a plan"
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
+        assert_eq!(envelope["data"]["binding_count"], 2);
+        assert_eq!(
+            envelope["data"]["bindings"],
+            serde_json::json!({
+                "1": {"type": "TEXT", "value_redacted": true},
+                "2": {"type": "FIXED", "value_redacted": true},
+            })
+        );
+        assert_eq!(envelope["data"]["binding_values_included"], false);
+        assert_eq!(
+            envelope["data"]["confirmation_scope"],
+            "exact_sql_bindings_profile_and_target"
+        );
+        assert_eq!(envelope["data"]["will_submit"], false);
+        let command = envelope["data"]["confirm_command"]
+            .as_str()
+            .ok_or_else(|| "bound plan omitted confirmation command".to_owned())?;
+        assert!(
+            command.contains("--bindings-env FSNOW_WRITE_BINDINGS"),
+            "{command}"
+        );
+        assert!(
+            command.contains("--sql 'insert into staging.events values (?, ?)'"),
+            "{command}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn write_plan_outcome_emits_confirmation_token_and_executes_nothing() -> Result<(), String> {
         let plan = dry_run_insert_plan()?;
         let token = plan.required_confirmation_token.as_str().to_string();
@@ -10855,6 +11225,7 @@ mod tests {
             "insert into staging.events values (1)",
             &plan,
             &local_store::WriteConfirmationTarget::default(),
+            None,
         );
         assert_eq!(outcome.status.code(), 0);
         let rendered = render_outcome(outcome);
@@ -10890,6 +11261,7 @@ mod tests {
             "insert into t values (1)",
             &grant,
             false,
+            None,
         );
         assert_ne!(outcome.status.code(), 0, "no-transport build must refuse");
         let rendered = render_outcome(outcome);
@@ -10914,6 +11286,7 @@ mod tests {
             "delete from t",
             &grant,
             false,
+            None,
         );
         let rendered = render_outcome(outcome);
         assert!(rendered.contains("FSNOW-3001"), "{rendered}");
@@ -10935,6 +11308,7 @@ mod tests {
             "insert into t values (1)",
             &grant,
             false,
+            None,
         );
         assert_ne!(
             outcome.status.code(),

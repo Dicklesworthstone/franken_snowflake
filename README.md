@@ -73,7 +73,7 @@ warehouse before any live credential exists.
 | Callable as a tool | Optional `mcp serve` exposing the same handlers and envelope contract over stdio or HTTP <!-- claim:mcp-same-contract --> |
 | Deterministic tests | A mock SQL API server and a codec lane under a lab runtime exercise the contracts with no warehouse |
 | Never a fixture posing as live data | `data_source` provenance on every envelope; the live path refuses cleanly when credentials are absent <!-- claim:provenance-and-refusal --> |
-| Safe writes | `query write` runs DML and COPY INTO directly once a profile sets `WRITE_ENABLED`; `--dry-run` previews and binds a (profile, SQL) confirmation token <!-- claim:safe-writes -->, `WRITE_REQUIRE_CONFIRM` re-arms that ceremony, and DDL needs a separate opt-in |
+| Safe writes | `query write` runs DML and COPY INTO with optional typed parameters once a profile sets `WRITE_ENABLED`; `--dry-run` previews and binds exact SQL, parameter values, profile and target settings to a confirmation token <!-- claim:safe-writes -->, `WRITE_REQUIRE_CONFIRM` re-arms that ceremony, and DDL needs a separate opt-in |
 | Secrets stay secret | No secret in config, `Debug`, JSON, or panic text; a compile-time leak gate enforces it <!-- claim:secrets-leak-gate --> |
 | Auditable after the fact | Every live execution writes a BLAKE3 content-addressed receipt plus partition evidence and an append-only audit event to a local store; `receipt show <hash>` reads them back <!-- claim:receipts --> |
 
@@ -630,7 +630,7 @@ fsnow dataset profile events_daily --json
 | `fsnow query run --dataset <id> ... --json` | Dataset mode: plan as above, then execute live with the same bindings |
 | `fsnow query submit --profile <profile> --sql <sql> [--statement-timeout <secs>] [--role <r>] [--warehouse <w>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json` | Submit one read asynchronously and return a handle for later status/fetch/cancel. Accepted handoff is exit 0; the response reports running/completed separately and includes no rows. A finite server timeout remains in force; client credit caps, batches and result-fetch options are refused |
 | `fsnow query submit --dataset <id> [--entity <key>] [--from <date>] [--to <date>] [--select <columns>] [--filter <json>] [--limit <rows>] --json` | Submit a catalog dataset asynchronously with the same bound predicates, source authority, session overrides and SQL row limit as `query run --dataset`. The response and receipt identify the dataset and semantic plan |
-| `fsnow query write --profile <profile> --sql <sql> [--dry-run \| --confirm <token>] --json` | Execute a mutation; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
+| `fsnow query write --profile <profile> --sql <sql> [--bindings-env <env-var>] [--dry-run \| --confirm <token>] --json` | Execute a mutation with optional typed positional parameters; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
 | `fsnow query --sql <sql> --profile <profile> --json` | Shorthand that maps to `query run` |
 | `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. No SQL submission or implicit remote cancellation |
 | `fsnow query status <statement-handle> --profile <profile> [--wait-timeout <secs>] --json` | Make one status observation (plus at most one credential refresh/retry). Running is `ok:true`, `outcome_kind:partial_success`, `data.status:running`, exit 6; completed returns metadata without downloading further partitions |
@@ -851,6 +851,26 @@ local files reach a stage through another client). Data writes are frictionless 
 `WRITE_ENABLED`, a bare `query write` executes the statement and returns the live
 execution receipt. `write` is a top-level alias for `query write`.
 
+`--bindings-env <name>` reads the same typed positional JSON used by read
+queries. Values stay separate from SQL and are submitted through the SQL API
+`bindings` object. For example:
+
+```bash
+export EVENT_WRITE_BINDINGS='{"1":{"type":"FIXED","value":"42"},"2":{"type":"TEXT","value":"ready"}}'
+fsnow query write --profile demo-prod \
+  --sql 'insert into events (id, status) values (?, ?)' \
+  --bindings-env EVENT_WRITE_BINDINGS --json
+```
+
+Positions must be contiguous from `1`, and each entry must contain string
+`type` and `value` fields. The command validates the existing SQL API type and
+value rules before submission. Dry-run output reports only positions and types;
+its confirmation command reuses the environment variable name. Changing any
+position, type or exact value after a dry run invalidates its token, even when
+the SQL is unchanged. Parameter values are never interpolated into SQL or
+stored in plans, confirmation records, or audit events. A statement can still
+return its own values as result rows.
+
 1. **Enable writes for the profile.** Data writes are off until you opt in per
    profile:
 
@@ -872,7 +892,8 @@ execution receipt. `write` is a top-level alias for `query write`.
    nothing (exit 0). The envelope reports `statement_kind`, `safety_class`, and a
    `required_confirmation_token` such as `confirm:insert:<id>`. The id is random
    (it reveals nothing about the SQL) and the dry run is recorded in the local
-   store, so `--confirm <token>` executes only that statement on that profile,
+   store, so `--confirm <token>` executes only the exact statement and typed
+   parameters on that profile and resolved account/user/warehouse/database/schema/role,
    within 15 minutes (`<PREFIX>_WRITE_TOKEN_TTL_SECONDS`), and only once: after
    the write completes the token is spent. A confirmed write submits the id as
    the SQL API `requestId` with `retry=true`, so replaying the same `--confirm`
@@ -922,7 +943,7 @@ Typed refusals keep the write path honest:
 | Code | Meaning |
 |---|---|
 | `FSNOW-3007` | Writes are not enabled for the profile; set `<PREFIX>_WRITE_ENABLED=true` |
-| `FSNOW-3008` | A confirmation token is missing (with `WRITE_REQUIRE_CONFIRM=true`) or does not match: no recorded dry run, another statement or profile, expired, or already used; run `--dry-run` again |
+| `FSNOW-3008` | A confirmation token is missing (with `WRITE_REQUIRE_CONFIRM=true`) or does not match: no recorded dry run, changed SQL/parameters/profile/target settings, expired, or already used; run `--dry-run` again |
 | `FSNOW-3009` | The statement is DDL and DDL is not opted in; set `<PREFIX>_WRITE_ALLOW_DDL=true` |
 | `FSNOW-3010` | The SQL API cannot run this statement as a single statement (`PUT`/`GET`, `USE`, `ALTER SESSION`, transactions, `SET`) |
 | `FSNOW-3011` | A procedure or external unload without its opt-in; set `<PREFIX>_WRITE_ALLOW_PROCEDURES` or `<PREFIX>_WRITE_ALLOW_EXTERNAL` |

@@ -1265,8 +1265,8 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
 /// Execute a mutating statement under a narrowed [`franken_snowflake_core::capabilities::WriteCx`]
 /// and an unforgeable [`franken_snowflake_core::write_intent::WriteAuthorization`] grant.
 ///
-/// Refuses the statement before touching the transport if `grant.covers(&request.statement)`
-/// does not hold.
+/// Refuses the statement before touching the transport unless the grant covers
+/// the exact SQL and every positional binding's type and value.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_write_statement_with_write_cx<T: StatementTransport, A: AuthProvider>(
     cx: &franken_snowflake_core::capabilities::WriteCx,
@@ -1278,11 +1278,20 @@ pub async fn run_write_statement_with_write_cx<T: StatementTransport, A: AuthPro
     poll_plan: PollPlan,
     hooks: StatementHooks<'_>,
 ) -> (StatementOutcome, DriverStats) {
-    if !grant.covers(&request.statement) {
+    let bindings = request.bindings.iter().flat_map(|bindings| {
+        bindings.iter().map(|(position, binding)| {
+            (
+                position.as_str(),
+                binding.value_type.as_str(),
+                binding.value.as_str(),
+            )
+        })
+    });
+    if !grant.covers_bindings(&request.statement, bindings) {
         return (
             SnowflakeOutcome::err(SnowflakeError::new(
                 SnowflakeErrorCode::MutationRefused,
-                "write authorization grant does not cover the submitted SQL statement",
+                "write authorization grant does not cover the submitted SQL and typed bindings",
             )),
             DriverStats::default(),
         );
@@ -11598,10 +11607,155 @@ mod tests {
                     other => panic!("expected MutationRefused, got {other:?}"),
                 }
             }
+            let mut added_bindings = SubmitStatementRequest::new(sql);
+            added_bindings.bindings = Some(BTreeMap::from([(
+                "1".to_owned(),
+                crate::request::Binding::new("TEXT", "unapproved value"),
+            )]));
+            let (uncovered, _) = run_write_statement_with_write_cx(
+                &write_cx,
+                &grant,
+                &client,
+                &mut auth,
+                added_bindings,
+                SubmitQueryParams::default(),
+                PollPlan::default(),
+                StatementHooks::default(),
+            )
+            .await;
+            assert!(matches!(
+                uncovered,
+                SnowflakeOutcome::Err(SnowflakeError {
+                    code: SnowflakeErrorCode::MutationRefused,
+                    ..
+                })
+            ));
             // Only the exact statement authorized above reached the transport;
-            // changing a secret literal cannot reuse its redacted preview.
+            // changing a secret literal or adding bindings cannot reuse it.
             assert_eq!(client.submit_queries.borrow().len(), 1);
             assert_eq!(client.auth_seen.borrow().len(), 1);
+        });
+    }
+
+    #[test]
+    fn write_statement_with_write_cx_enforces_exact_typed_bindings_before_io() {
+        use crate::request::Binding;
+        use franken_snowflake_core::ids::RequestId;
+        use franken_snowflake_core::write_intent::{
+            StatementAllowlistEntry, WriteIntentDecision, WriteIntentMode, WriteIntentPolicy,
+            WriteIntentRequest, WriteStatementKind, evaluate_write_intent,
+        };
+
+        asupersync::test_utils::run_test(|| async {
+            let sql = "INSERT INTO analytics.public.events VALUES (?, ?)";
+            let original = BTreeMap::from([
+                (
+                    "1".to_owned(),
+                    Binding::new("TEXT", "private customer value"),
+                ),
+                ("2".to_owned(), Binding::new("FIXED", "42")),
+            ]);
+            let mut intent = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, sql)
+                .with_bindings(original.iter().rev().map(|(position, binding)| {
+                    (
+                        position.as_str(),
+                        binding.value_type.as_str(),
+                        binding.value.as_str(),
+                    )
+                }));
+            intent.allowlist_id = Some("events_insert".to_owned());
+            intent.request_id = Some(RequestId::new("01960f9c-7f7c-7d22-8f62-75d6d6e61002"));
+            let decision = evaluate_write_intent(
+                &intent,
+                &WriteIntentPolicy {
+                    enabled: true,
+                    require_dry_run: false,
+                    require_exact_confirmation: false,
+                    require_append_only_audit: false,
+                    statement_allowlist: vec![StatementAllowlistEntry::new(
+                        "events_insert",
+                        WriteStatementKind::Insert,
+                    )],
+                    ..WriteIntentPolicy::default()
+                },
+            );
+            let WriteIntentDecision::ExecutionAuthorized { grant } = decision else {
+                panic!("expected ExecutionAuthorized, got {decision:?}");
+            };
+
+            let mut changed_value = original.clone();
+            changed_value.insert("1".to_owned(), Binding::new("TEXT", "another customer"));
+            let mut changed_type = original.clone();
+            changed_type.insert("2".to_owned(), Binding::new("TEXT", "42"));
+            let mut changed_position = original.clone();
+            changed_position.remove("2");
+            changed_position.insert("3".to_owned(), Binding::new("FIXED", "42"));
+            let mut missing = original.clone();
+            missing.remove("2");
+            let mut added = original.clone();
+            added.insert("3".to_owned(), Binding::new("BOOLEAN", "true"));
+
+            let cx = Cx::for_testing();
+            let write_cx = grant.enter_write_cx(&cx);
+            let refused_client = FakeTransport::new(Scripted::Panicked(
+                "an unapproved binding set reached the transport",
+            ));
+            let mut auth = RotatingAuth::default();
+            for bindings in [
+                None,
+                Some(BTreeMap::new()),
+                Some(changed_value),
+                Some(changed_type),
+                Some(changed_position),
+                Some(missing),
+                Some(added),
+            ] {
+                let mut request = SubmitStatementRequest::new(sql);
+                request.bindings = bindings;
+                let (outcome, _) = run_write_statement_with_write_cx(
+                    &write_cx,
+                    &grant,
+                    &refused_client,
+                    &mut auth,
+                    request,
+                    SubmitQueryParams::default(),
+                    PollPlan::default(),
+                    StatementHooks::default(),
+                )
+                .await;
+                assert!(matches!(
+                    outcome,
+                    SnowflakeOutcome::Err(SnowflakeError {
+                        code: SnowflakeErrorCode::MutationRefused,
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(auth.descriptors, 0);
+            assert_eq!(auth.resigns, 0);
+            assert_no_statement_mutation(&refused_client);
+            assert!(refused_client.auth_seen.borrow().is_empty());
+
+            let accepted_client = FakeTransport::new(Scripted::Ok(
+                StatusClass::Completed,
+                RESP_200_SINGLE.to_vec(),
+            ));
+            let mut request = SubmitStatementRequest::new(sql);
+            request.bindings = Some(original);
+            let (outcome, _) = run_write_statement_with_write_cx(
+                &write_cx,
+                &grant,
+                &accepted_client,
+                &mut auth,
+                request,
+                SubmitQueryParams::default(),
+                PollPlan::default(),
+                StatementHooks::default(),
+            )
+            .await;
+            assert!(matches!(outcome, SnowflakeOutcome::Ok(_)));
+            assert_eq!(accepted_client.submit_queries.borrow().len(), 1);
+            assert_eq!(auth.descriptors, 1);
         });
     }
 

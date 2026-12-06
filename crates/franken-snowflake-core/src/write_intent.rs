@@ -9,6 +9,7 @@
 //! plans and typed refusals for every path that is not fully satisfied.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ids::RequestId;
@@ -344,6 +345,33 @@ impl std::fmt::Debug for StatementBinding {
     }
 }
 
+/// Exact positional types and values kept only in memory with the statement.
+/// Ordering the keys makes identity independent of a caller's iteration order.
+#[derive(Clone, Default, Eq, PartialEq)]
+struct TypedBindings(Arc<BTreeMap<String, (String, String)>>);
+
+impl TypedBindings {
+    fn from_entries<'a>(bindings: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
+        Self(Arc::new(
+            bindings
+                .into_iter()
+                .map(|(position, value_type, value)| {
+                    (
+                        position.to_owned(),
+                        (value_type.to_owned(), value.to_owned()),
+                    )
+                })
+                .collect(),
+        ))
+    }
+}
+
+impl std::fmt::Debug for TypedBindings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TypedBindings([REDACTED])")
+    }
+}
+
 /// Caller facts presented to the write-intent ladder.
 ///
 /// Use [`Self::new`] to bind an execution request to its exact SQL. Serialization
@@ -367,6 +395,8 @@ pub struct WriteIntentRequest {
     pub audit_intent: Option<AppendOnlyAuditIntent>,
     #[serde(skip)]
     statement: Option<StatementBinding>,
+    #[serde(skip)]
+    bindings: TypedBindings,
 }
 
 impl WriteIntentRequest {
@@ -383,7 +413,24 @@ impl WriteIntentRequest {
             confirmation_token: None,
             audit_intent: None,
             statement: Some(StatementBinding(Arc::from(sql))),
+            bindings: TypedBindings::default(),
         }
+    }
+
+    /// Bind the write to exact positional parameter types and values.
+    ///
+    /// Each entry is `(position, Snowflake type name, string value)`. Entries
+    /// are ordered by position without changing any string bytes; the caller
+    /// remains responsible for validating the SQL API binding shape. An empty
+    /// iterator is equivalent to an unbound statement. Values never appear in
+    /// this request's debug output or serialized planning facts.
+    #[must_use]
+    pub fn with_bindings<'a>(
+        mut self,
+        bindings: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Self {
+        self.bindings = TypedBindings::from_entries(bindings);
+        self
     }
 }
 
@@ -531,6 +578,8 @@ pub struct WriteAuthorization {
     plan: WriteIntentPlan,
     #[serde(skip)]
     statement: StatementBinding,
+    #[serde(skip)]
+    bindings: TypedBindings,
 }
 
 impl WriteAuthorization {
@@ -540,11 +589,25 @@ impl WriteAuthorization {
         &self.plan
     }
 
-    /// Whether this authorization covers these exact SQL bytes. A redacted
-    /// preview is not an identity: different secret values can share one.
+    /// Whether this authorization covers these exact SQL bytes without any
+    /// bound parameters. A redacted preview is not an identity: different
+    /// secret values can share one. A parameterized grant must instead be
+    /// checked with [`Self::covers_bindings`].
     #[must_use]
     pub fn covers(&self, sql: &str) -> bool {
-        self.statement.0.as_ref() == sql
+        self.bindings.0.is_empty() && self.statement.0.as_ref() == sql
+    }
+
+    /// Whether the exact SQL and every positional parameter type and value
+    /// match this authorization. Entry order does not affect the comparison;
+    /// adding, removing, or changing any bound field invalidates the grant.
+    #[must_use]
+    pub fn covers_bindings<'a>(
+        &self,
+        sql: &str,
+        bindings: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> bool {
+        self.statement.0.as_ref() == sql && self.bindings == TypedBindings::from_entries(bindings)
     }
 
     /// Narrow an execution context into the write-intent capability row
@@ -736,6 +799,7 @@ pub fn evaluate_write_intent(
         grant: WriteAuthorization {
             plan: authorized,
             statement: statement.clone(),
+            bindings: request.bindings.clone(),
         },
     }
 }
@@ -985,6 +1049,78 @@ mod tests {
         for output in [request_json, decision_json, grant_json.to_string(), debug] {
             assert!(!output.contains("EXACT_BINDING_SECRET_A"));
             assert!(!output.contains("EXACT_BINDING_SECRET_B"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authorization_covers_exact_typed_bindings_without_exposing_values() -> Result<(), String> {
+        let sql = "INSERT INTO exact_binding VALUES (?, ?)";
+        let secret = "sensitive customer value without a recognized secret prefix";
+        let entries = [("1", "TEXT", secret), ("2", "FIXED", "42")];
+        let (request, policy) = exact_write_request(sql);
+        let request = request.with_bindings(entries.into_iter().rev());
+        let decision = evaluate_write_intent(&request, &policy);
+        let WriteIntentDecision::ExecutionAuthorized { grant } = &decision else {
+            return Err(format!("expected a typed binding grant, got {decision:?}"));
+        };
+        assert!(grant.covers_bindings(sql, entries));
+        assert!(grant.covers_bindings(sql, entries.into_iter().rev()));
+        assert!(
+            !grant.covers(sql),
+            "the SQL-only API must not ignore bindings"
+        );
+        assert!(!grant.covers_bindings(sql, []));
+        assert!(!grant.covers_bindings(sql, [("1", "TEXT", secret)]));
+        assert!(!grant.covers_bindings(sql, [("1", "TEXT", "changed"), entries[1]]));
+        assert!(!grant.covers_bindings(sql, [entries[0], ("2", "TEXT", "42")]));
+        assert!(!grant.covers_bindings(sql, [entries[0], ("3", "FIXED", "42")]));
+        assert!(!grant.covers_bindings(sql, [entries[0], entries[1], ("3", "BOOLEAN", "true")]));
+        assert!(!grant.covers_bindings(&format!("{sql} "), entries));
+
+        let request_json = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        let decision_json = serde_json::to_string(&decision).map_err(|error| error.to_string())?;
+        let grant_json = serde_json::to_value(grant).map_err(|error| error.to_string())?;
+        assert!(request_json.get("bindings").is_none());
+        assert_eq!(
+            grant_json,
+            serde_json::to_value(grant.plan()).map_err(|error| error.to_string())?
+        );
+        for output in [
+            request_json.to_string(),
+            decision_json,
+            grant_json.to_string(),
+            format!("{request:?} {decision:?} {grant:?}"),
+        ] {
+            assert!(!output.contains(secret));
+        }
+
+        let restored: WriteIntentRequest =
+            serde_json::from_value(request_json).map_err(|error| error.to_string())?;
+        assert!(matches!(
+            evaluate_write_intent(&restored.with_bindings(entries), &policy),
+            WriteIntentDecision::Refused {
+                refusal: WriteIntentRefusal {
+                    code: WriteIntentRefusalCode::StatementBindingRequired,
+                    ..
+                }
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_authorization_cannot_acquire_bindings_after_admission() -> Result<(), String> {
+        let sql = "INSERT INTO exact_binding VALUES (?)";
+        let (request, policy) = exact_write_request(sql);
+        for request in [request.clone(), request.with_bindings([])] {
+            let decision = evaluate_write_intent(&request, &policy);
+            let WriteIntentDecision::ExecutionAuthorized { grant } = decision else {
+                return Err(format!("expected an unbound SQL grant, got {decision:?}"));
+            };
+            assert!(grant.covers(sql));
+            assert!(grant.covers_bindings(sql, []));
+            assert!(!grant.covers_bindings(sql, [("1", "FIXED", "42")]));
         }
         Ok(())
     }
