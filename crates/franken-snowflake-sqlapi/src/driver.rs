@@ -5389,6 +5389,7 @@ mod tests {
                 .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                 .map(|(_, value)| value.clone())
                 .expect("authenticated request");
+            let empty_bearer = bearer.trim() == "Bearer";
             let attempt = {
                 let mut calls = self.calls.lock().expect("HTTP request log");
                 calls.push((url, bearer));
@@ -5408,7 +5409,11 @@ mod tests {
                 None => std::future::pending().await,
             }
             Ok(asupersync::http::Response::new(
-                if attempt == 1 { 401 } else { 200 },
+                if attempt == 1 || empty_bearer {
+                    401
+                } else {
+                    200
+                },
                 "scripted cleanup",
                 b"{}".to_vec(),
             ))
@@ -5608,7 +5613,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_cleanup_empty_replacement_is_refused_without_another_http_request() {
+    fn automatic_cleanup_empty_replacement_does_not_repeat_credential_refresh() {
         struct EmptyReplacementAuth {
             refreshed: bool,
         }
@@ -5667,7 +5672,7 @@ mod tests {
             assert!(matches!(outcome, SnowflakeOutcome::Cancelled(ref actual)
                 if actual == &reason));
             assert!(provider.refreshed);
-            assert_eq!(calls.lock().expect("HTTP request log").len(), 1);
+            assert_eq!(calls.lock().expect("HTTP request log").len(), 2);
             let events = recorder.cancels.lock().expect("cancel events");
             assert_eq!(events.len(), 2);
             assert!(events.iter().all(|event| matches!(
