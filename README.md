@@ -575,6 +575,15 @@ and query budgets do not invalidate the binding. Snapshots from before source
 binding remain available for offline inspection and planning, but require a
 rescan before catalog-derived execution.
 
+Current offline inventory also respects source changes. Only the newest
+uninterrupted sequence of scans with the same account/user/role fingerprint
+contributes to catalog browsing, search, graphs, overlays, and dataset planning.
+An empty or partial scan, including one in another database or schema, still
+establishes that the profile's source changed. Returning to an earlier source
+requires rediscovery; it does not revive that source's old inventory. Historical
+snapshots remain available for explicit inspection and diff. Automatic drift
+compares scans only within the current source and the same database/schema scope.
+
 **Upgrading an existing catalog:** older releases generated ids without the
 profile. Those ids now return `FSNOW-7002`, because another profile's scan may
 already have overwritten their cached source. Run `catalog scan` for the intended

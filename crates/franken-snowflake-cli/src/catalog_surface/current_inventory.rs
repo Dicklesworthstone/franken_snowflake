@@ -11,7 +11,7 @@ use franken_snowflake_catalog::model::{
 
 use super::{
     CachedCatalogSnapshot, CatalogRelation, CatalogSnapshot, CatalogSnapshotRecord,
-    DatasetLookupError, DatasetManifest, ObjectRef, Store,
+    DatasetLookupError, DatasetManifest, ObjectRef, Store, current_authority_epoch_len,
 };
 
 #[derive(Clone, Copy)]
@@ -320,6 +320,9 @@ fn relation_target(relation: &CatalogRelation) -> (&ObjectRef, InventoryKind) {
 /// The returned record is a deterministic, composed cache view, not a newly
 /// executed scan and not a persisted historical snapshot. Each dataset retains
 /// its original provenance; `source_snapshot_ids` identifies its source scans.
+/// Only the latest consecutive scans with the same source authority participate.
+/// A profile's account/user/role change starts a new inventory, even for an empty
+/// or partial scan and even when a caller requests a different database/schema.
 /// `None` means that no stored scan applies to the requested database/schema.
 pub fn current_catalog_snapshot(
     store: &Store,
@@ -338,27 +341,19 @@ pub fn current_catalog_snapshot(
             .cmp(&left.captured_at_ms)
             .then_with(|| right.snapshot_id.cmp(&left.snapshot_id))
     });
-    let mut sources = Vec::with_capacity(records.len());
-    for record in records {
-        let source = CachedCatalogSnapshot {
+    let mut sources: Vec<_> = records
+        .into_iter()
+        .map(|record| CachedCatalogSnapshot {
             record,
             parsed: std::cell::OnceCell::new(),
             dataset_indices: std::cell::OnceCell::new(),
-        };
-        // Valid disjoint scans still contribute negative evidence for targets
-        // of cross-scope relations. Corruption in a known-disjoint scope must
-        // not make an otherwise valid scoped catalog unavailable.
-        if let Err(error) = source
-            .snapshot()
-            .and_then(|snapshot| validate_source(&source, snapshot, profile))
-        {
-            if record_is_disjoint(&source.record, database, schema) {
-                continue;
-            }
-            return Err(error);
-        }
-        sources.push(source);
-    }
+        })
+        .collect();
+    // Resolve authority before any scope filter. An unreadable disjoint scan
+    // can conceal a source change; a later A -> B -> A change must not revive
+    // the first A inventory. Dataset lookup uses this same boundary.
+    let epoch_len = current_authority_epoch_len(&sources, profile)?;
+    sources.truncate(epoch_len);
     if sources.is_empty() {
         return Ok(None);
     }
@@ -737,6 +732,23 @@ mod tests {
         persist_snapshot(&*store.cache, &scan.0, &scan.1, time).map_err(|error| error.to_string())
     }
 
+    fn with_authority(
+        mut scan: (CatalogDiscoveryInput, CatalogSnapshot),
+        fingerprint: &str,
+    ) -> (CatalogDiscoveryInput, CatalogSnapshot) {
+        scan.0.profile_fingerprint = fingerprint.to_owned();
+        scan.1.provenance.profile_fingerprint = fingerprint.to_owned();
+        for dataset in &mut scan.1.datasets {
+            dataset.provenance.profile_fingerprint = fingerprint.to_owned();
+        }
+        for column in &mut scan.1.columns {
+            if let Some(provenance) = &mut column.provenance {
+                provenance.profile_fingerprint = fingerprint.to_owned();
+            }
+        }
+        scan
+    }
+
     fn view(
         store: &Store,
         profile: &str,
@@ -801,6 +813,189 @@ mod tests {
                 .dataset(&hits[0].dataset_id)
                 .map(|dataset| dataset.provenance.snapshot_id.as_str()),
             Some("a")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_authority_change_excludes_old_objects_and_relation_evidence() -> Result<(), String> {
+        let store = memory_store();
+        let mut old = with_authority(
+            scan(
+                "demo",
+                "old-source",
+                "OLD_DB",
+                Some("PUBLIC"),
+                &[("PUBLIC", "EVENTS")],
+            ),
+            "catalog-target-v1:old",
+        );
+        let object = ObjectRef::new("OLD_DB", "PUBLIC", "EVENTS");
+        let stage = ObjectRef::new("OLD_DB", "PUBLIC", "RAW");
+        let file_format = ObjectRef::new("OLD_DB", "PUBLIC", "CSV");
+        old.1.stages.push(StageEntry {
+            stage: stage.clone(),
+            stage_type: Some("External Named".to_owned()),
+            url: Some("s3://old-source/".to_owned()),
+            region: None,
+            comment: None,
+        });
+        old.1.file_formats.push(FileFormatEntry {
+            file_format: file_format.clone(),
+            format_type: Some("CSV".to_owned()),
+            comment: None,
+        });
+        old.1.stage_formats_checked.push(stage.clone());
+        old.1
+            .relations
+            .push(CatalogRelation::StageUsesFileFormat { stage, file_format });
+        old.1.primary_keys.push(PrimaryKey {
+            object: object.clone(),
+            columns: vec!["ID".to_owned()],
+            constraint: None,
+        });
+        old.1.tags.push(TagAssignment {
+            tag: ObjectRef::new("OLD_DB", "PUBLIC", "CLASSIFICATION"),
+            value: Some("old-source".to_owned()),
+            object,
+            column: None,
+        });
+        persist(&store, &old, 1)?;
+        persist(
+            &store,
+            &with_authority(
+                scan(
+                    "demo",
+                    "new-source",
+                    "NEW_DB",
+                    Some("PUBLIC"),
+                    &[("PUBLIC", "SALES")],
+                ),
+                "catalog-target-v1:new",
+            ),
+            2,
+        )?;
+
+        let (current, _) = view(&store, "demo", None, None)?;
+        assert_eq!(
+            objects(&current),
+            BTreeSet::from(["NEW_DB.PUBLIC.SALES".to_owned()])
+        );
+        assert_eq!(current.source_snapshot_ids, vec!["new-source"]);
+        assert_eq!(
+            current.provenance.profile_fingerprint,
+            "catalog-target-v1:new"
+        );
+        assert_eq!(current.columns.len(), 1);
+        assert_eq!(current.columns[0].database, "NEW_DB");
+        assert!(current.stages.is_empty());
+        assert!(current.file_formats.is_empty());
+        assert!(current.stage_formats_checked.is_empty());
+        assert!(current.relations.is_empty());
+        assert!(current.primary_keys.is_empty());
+        assert!(current.tags.is_empty());
+        assert!(search_snapshot(&current, "events", 10).is_empty());
+        assert!(
+            !graph_from_snapshot(&current)
+                .nodes
+                .contains_key(&object_key("demo", "OLD_DB", "PUBLIC", "EVENTS"))
+        );
+        assert!(
+            matches!(
+                current_catalog_snapshot(&store, "demo", Some("OLD_DB"), Some("PUBLIC")),
+                Ok(None)
+            ),
+            "scoping to an old database must not select an earlier authority"
+        );
+        let historical = store
+            .cache
+            .catalog_snapshots("demo", Some("OLD_DB"), None)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            historical
+                .iter()
+                .any(|record| record.snapshot_id == "old-source")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_partial_scans_still_start_a_new_authority_epoch() -> Result<(), String> {
+        for complete in [true, false] {
+            let store = memory_store();
+            persist(
+                &store,
+                &with_authority(
+                    scan(
+                        "demo",
+                        "old-source",
+                        "DB",
+                        Some("PUBLIC"),
+                        &[("PUBLIC", "EVENTS")],
+                    ),
+                    "catalog-target-v1:old",
+                ),
+                1,
+            )?;
+            let mut new = with_authority(
+                scan("demo", "new-source", "DB", Some("PUBLIC"), &[]),
+                "catalog-target-v1:new",
+            );
+            if let Some(scope) = &mut new.1.discovery_scope {
+                scope.tables_complete = complete;
+                scope.columns_complete = Some(complete);
+            }
+            persist(&store, &new, 2)?;
+            let (current, _) = view(&store, "demo", Some("DB"), Some("PUBLIC"))?;
+            assert!(current.datasets.is_empty());
+            assert!(current.columns.is_empty());
+            assert_eq!(current.source_snapshot_ids, vec!["new-source"]);
+            assert_eq!(
+                current.provenance.profile_fingerprint,
+                "catalog-target-v1:new"
+            );
+            assert_eq!(current.gaps.is_empty(), complete);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn returning_to_an_authority_does_not_revive_its_previous_inventory() -> Result<(), String> {
+        let store = memory_store();
+        for (time, id, authority, schema, object) in [
+            (1, "first-a", "catalog-target-v1:a", "ORIGINAL", "EVENTS"),
+            (2, "middle-b", "catalog-target-v1:b", "OTHER", "SALES"),
+            (3, "return-a", "catalog-target-v1:a", "CURRENT", "DEVICES"),
+            (4, "latest-a", "catalog-target-v1:a", "ADDITIONAL", "USERS"),
+        ] {
+            persist(
+                &store,
+                &with_authority(
+                    scan("demo", id, "DB", Some(schema), &[(schema, object)]),
+                    authority,
+                ),
+                time,
+            )?;
+        }
+        let (current, _) = view(&store, "demo", None, None)?;
+        assert_eq!(
+            objects(&current),
+            BTreeSet::from([
+                "DB.CURRENT.DEVICES".to_owned(),
+                "DB.ADDITIONAL.USERS".to_owned(),
+            ])
+        );
+        assert_eq!(current.source_snapshot_ids, vec!["latest-a", "return-a"]);
+        for retired_schema in ["ORIGINAL", "OTHER"] {
+            assert!(matches!(
+                current_catalog_snapshot(&store, "demo", Some("DB"), Some(retired_schema)),
+                Ok(None)
+            ));
+        }
+        let (current_schema, _) = view(&store, "demo", Some("DB"), Some("CURRENT"))?;
+        assert_eq!(
+            current_schema.datasets[0].provenance.snapshot_id,
+            "return-a"
         );
         Ok(())
     }
@@ -1293,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_disjoint_history_does_not_block_a_scoped_inventory() -> Result<(), String> {
+    fn corrupt_disjoint_history_cannot_hide_an_authority_transition() -> Result<(), String> {
         let store = memory_store();
         persist(
             &store,
@@ -1322,10 +1517,12 @@ mod tests {
                 },
             })
             .map_err(|error| error.to_string())?;
-        let (current, _) = view(&store, "demo", Some("DB"), Some("PUBLIC"))?;
-        assert_eq!(
-            objects(&current),
-            BTreeSet::from(["DB.PUBLIC.EVENTS".to_owned()])
+        assert!(
+            matches!(
+                current_catalog_snapshot(&store, "demo", Some("DB"), Some("PUBLIC")),
+                Err(DatasetLookupError::Corrupt(_))
+            ),
+            "the newer scan's authority is unknown even when its scope is disjoint"
         );
         assert!(
             matches!(
@@ -1334,6 +1531,62 @@ mod tests {
             ),
             "a profile-wide inventory must report corruption in any included scope"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn corruption_before_a_known_authority_boundary_does_not_poison_current_metadata()
+    -> Result<(), String> {
+        let store = memory_store();
+        let canonical = "{malformed old snapshot".to_owned();
+        store
+            .cache
+            .insert_catalog_snapshot(CatalogSnapshotRecord {
+                snapshot_id: "corrupt-old-source".to_owned(),
+                profile_id: "demo".to_owned(),
+                source_kind: "information_schema".to_owned(),
+                database_name: Some("OLD_DB".to_owned()),
+                schema_name: Some("PUBLIC".to_owned()),
+                captured_at_ms: 1,
+                payload: VerifiedPayload {
+                    address: ContentAddress::blake3(canonical.as_bytes()),
+                    canonical,
+                },
+            })
+            .map_err(|error| error.to_string())?;
+        persist(
+            &store,
+            &with_authority(
+                scan("demo", "known-old-source", "OLD_DB", Some("PUBLIC"), &[]),
+                "catalog-target-v1:old",
+            ),
+            2,
+        )?;
+        persist(
+            &store,
+            &with_authority(
+                scan(
+                    "demo",
+                    "current",
+                    "NEW_DB",
+                    Some("PUBLIC"),
+                    &[("PUBLIC", "EVENTS")],
+                ),
+                "catalog-target-v1:current",
+            ),
+            3,
+        )?;
+        let (current, _) = view(&store, "demo", None, None)?;
+        assert_eq!(
+            objects(&current),
+            BTreeSet::from(["NEW_DB.PUBLIC.EVENTS".to_owned()])
+        );
+        assert_eq!(current.source_snapshot_ids, vec!["current"]);
+        assert!(super::super::load_dataset(&store, "demo:NEW_DB:PUBLIC:EVENTS").is_ok());
+        assert!(matches!(
+            current_catalog_snapshot(&store, "demo", Some("OLD_DB"), None),
+            Ok(None)
+        ));
         Ok(())
     }
 

@@ -1486,19 +1486,25 @@ fn scan_catalog(
     let mut warnings = Vec::new();
     let (drift, store_dir) = match local_store::open_store() {
         Ok(store) => {
-            let previous_snapshot =
-                match store
-                    .cache
-                    .latest_catalog_snapshot(profile, Some(database), schema)
-                {
-                    Ok(Some(record)) => {
-                        serde_json::from_str::<CatalogSnapshot>(&record.payload.canonical).ok()
-                    }
-                    _ => None,
-                };
-            let drift = match previous_snapshot.as_ref() {
-                Some(prev) => franken_snowflake_catalog::diff::diff_snapshots(prev, &snapshot),
-                None => franken_snowflake_catalog::diff::CatalogDiff::initial_scan(&snapshot),
+            let drift = match catalog_surface::current_scan_for_drift(
+                &store,
+                profile,
+                database,
+                schema,
+                &input.profile_fingerprint,
+            ) {
+                Ok(Some(previous)) => Some(franken_snowflake_catalog::diff::diff_snapshots(
+                    &previous, &snapshot,
+                )),
+                Ok(None) => Some(franken_snowflake_catalog::diff::CatalogDiff::initial_scan(
+                    &snapshot,
+                )),
+                Err(_) => {
+                    warnings.push(json_string(
+                        "automatic drift is unavailable because the previous catalog authority could not be verified",
+                    ));
+                    None
+                }
             };
             let dir = match persist_snapshot(&*store.cache, &input, &snapshot, now_ms) {
                 Ok(()) => Some(store.dir.display().to_string()),
@@ -1509,7 +1515,7 @@ fn scan_catalog(
                     None
                 }
             };
-            (Some(drift), dir)
+            (drift, dir)
         }
         Err(error) => {
             warnings.push(json_string(format!(

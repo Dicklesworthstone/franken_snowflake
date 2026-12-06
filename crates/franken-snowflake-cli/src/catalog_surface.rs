@@ -1349,6 +1349,110 @@ impl CachedCatalogSnapshot {
         });
         Ok(indices.get(id).map(|index| &snapshot.datasets[*index]))
     }
+
+    /// Establish source authority before applying any database/schema filter.
+    /// An empty scan in another scope can still mark an account/user/role change.
+    fn authority_fingerprint(&self, profile: &str) -> Result<&str, DatasetLookupError> {
+        let snapshot = self.snapshot()?;
+        if self.record.profile_id != profile
+            || snapshot.provenance.snapshot_id != self.record.snapshot_id
+            || snapshot.provenance.profile_fingerprint.is_empty()
+            || snapshot.discovery_scope.as_ref().is_some_and(|scope| {
+                scope.database != self.record.database_name
+                    || scope.schema != self.record.schema_name
+            })
+        {
+            return Err(DatasetLookupError::Corrupt(format!(
+                "snapshot `{}` has inconsistent profile, authority or discovery scope; rescan the intended profile",
+                self.record.snapshot_id
+            )));
+        }
+        Ok(&snapshot.provenance.profile_fingerprint)
+    }
+}
+
+/// Only the newest contiguous scans under one authority contribute current
+/// facts. Globally order the profile's history before calling this helper.
+/// Stopping at the first transition prevents A -> B -> A from reviving the
+/// first A period. Historical snapshots remain available for explicit review.
+fn current_authority_epoch_len(
+    history: &[CachedCatalogSnapshot],
+    profile: &str,
+) -> Result<usize, DatasetLookupError> {
+    let Some(newest) = history.first() else {
+        return Ok(0);
+    };
+    let authority = newest.authority_fingerprint(profile)?;
+    for (index, entry) in history.iter().enumerate().skip(1) {
+        if entry.authority_fingerprint(profile)? != authority {
+            return Ok(index);
+        }
+    }
+    Ok(history.len())
+}
+
+struct CachedCatalogHistory {
+    snapshots: Vec<CachedCatalogSnapshot>,
+    authority_epoch_len: usize,
+}
+
+impl CachedCatalogHistory {
+    fn load(store: &Store, profile: &str) -> Result<Self, DatasetLookupError> {
+        let mut records = store
+            .cache
+            .catalog_snapshots(profile, None, None)
+            .map_err(DatasetLookupError::Cache)?;
+        records.retain(|record| record.source_kind != "catalog_inventory");
+        records.sort_by(|left, right| {
+            right
+                .captured_at_ms
+                .cmp(&left.captured_at_ms)
+                .then_with(|| right.snapshot_id.cmp(&left.snapshot_id))
+        });
+        let snapshots: Vec<_> = records
+            .into_iter()
+            .map(|record| CachedCatalogSnapshot {
+                record,
+                parsed: std::cell::OnceCell::new(),
+                dataset_indices: std::cell::OnceCell::new(),
+            })
+            .collect();
+        let authority_epoch_len = current_authority_epoch_len(&snapshots, profile)?;
+        Ok(Self {
+            snapshots,
+            authority_epoch_len,
+        })
+    }
+}
+
+/// Automatic drift compares one source; explicit catalog diff keeps its
+/// historical comparison contract. Use a raw scan so the baseline snapshot id
+/// still names a persisted artifact rather than an unpersisted composed view.
+#[cfg(any(feature = "live", test))]
+pub(crate) fn current_scan_for_drift(
+    store: &Store,
+    profile: &str,
+    database: &str,
+    schema: Option<&str>,
+    authority: &str,
+) -> Result<Option<CatalogSnapshot>, DatasetLookupError> {
+    let history = CachedCatalogHistory::load(store, profile)?;
+    let Some(newest) = history.snapshots.first() else {
+        return Ok(None);
+    };
+    if newest.authority_fingerprint(profile)? != authority {
+        return Ok(None);
+    }
+    history
+        .snapshots
+        .iter()
+        .take(history.authority_epoch_len)
+        .find(|entry| {
+            entry.record.database_name.as_deref() == Some(database)
+                && entry.record.schema_name.as_deref() == schema
+        })
+        .map(|entry| entry.snapshot().cloned())
+        .transpose()
 }
 
 /// Borrow metadata while checking a batch of ids; only a caller that needs a
@@ -1364,7 +1468,7 @@ struct ResolvedDataset<'a> {
 /// catalog payload for every id would amplify their memory and CPU cost.
 struct DatasetResolver<'a> {
     store: &'a Store,
-    histories: std::collections::BTreeMap<String, Vec<CachedCatalogSnapshot>>,
+    histories: std::collections::BTreeMap<String, CachedCatalogHistory>,
 }
 
 impl<'a> DatasetResolver<'a> {
@@ -1420,31 +1524,20 @@ impl<'a> DatasetResolver<'a> {
         let history = match self.histories.entry(manifest.profile.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let records = self
-                    .store
-                    .cache
-                    .catalog_snapshots(&manifest.profile, None, None)
-                    .map_err(DatasetLookupError::Cache)?;
-                entry.insert(
-                    records
-                        .into_iter()
-                        .map(|record| CachedCatalogSnapshot {
-                            record,
-                            parsed: std::cell::OnceCell::new(),
-                            dataset_indices: std::cell::OnceCell::new(),
-                        })
-                        .collect(),
-                )
+                entry.insert(CachedCatalogHistory::load(self.store, &manifest.profile)?)
             }
         };
-        let original = history
+        let epoch_len = history.authority_epoch_len;
+        let history = &history.snapshots;
+        let original_index = history
             .iter()
-            .find(|entry| entry.record.snapshot_id == snapshot_id)
+            .position(|entry| entry.record.snapshot_id == snapshot_id)
             .ok_or_else(|| {
                 DatasetLookupError::Corrupt(format!(
                     "catalog snapshot {snapshot_id} is missing from the recorded profile"
                 ))
             })?;
+        let original = &history[original_index];
         let snapshot_record = &original.record;
         let snapshot = original.snapshot()?;
         let snapshot_manifest = original.dataset(dataset_id)?.ok_or_else(|| {
@@ -1462,12 +1555,19 @@ impl<'a> DatasetResolver<'a> {
                 "dataset `{dataset_id}` does not match its recorded profile and catalog snapshot; rescan the intended profile before querying"
             )));
         }
+        let previous_authority = original_index >= epoch_len;
+        let stale_authority = || {
+            DatasetLookupError::Corrupt(format!(
+                "dataset `{dataset_id}` belongs to a previous catalog authority for profile `{}`; its account, user or role changed between scans. Rescan the intended database/schema before planning or executing this dataset",
+                manifest.profile
+            ))
+        };
         // The manifest table is an upsert index, not a current-inventory proof:
         // persist_snapshot preserves manifests absent from a rescan.
         // Consult snapshots in their cache ordering, including database-wide
         // and schema scans. Other schemas/objects cannot retire this id, and
         // partial or legacy inventories cannot prove an object's absence.
-        for entry in history.iter() {
+        for entry in history.iter().take(epoch_len) {
             let newer_record = &entry.record;
             if (newer_record.captured_at_ms, &newer_record.snapshot_id)
                 <= (snapshot_record.captured_at_ms, &snapshot_record.snapshot_id)
@@ -1512,6 +1612,9 @@ impl<'a> DatasetResolver<'a> {
             });
             let Some(current) = entry.dataset(dataset_id)? else {
                 if complete_covering_scan {
+                    if previous_authority {
+                        return Err(stale_authority());
+                    }
                     return Err(DatasetLookupError::NotFound {
                         dataset_id: dataset_id.to_owned(),
                         known: Vec::new(),
@@ -1539,6 +1642,9 @@ impl<'a> DatasetResolver<'a> {
                 snapshot: newer,
                 snapshot_record: newer_record,
             });
+        }
+        if previous_authority {
+            return Err(stale_authority());
         }
         ensure_complete_dataset_columns(snapshot, snapshot_manifest)?;
         Ok(ResolvedDataset {
@@ -3306,6 +3412,254 @@ mod dataset_identity_tests {
         let (input, snapshot) = inventory(profile, snapshot_id, scope, present);
         persist_snapshot(&*store.cache, &input, &snapshot, captured_at_ms)
             .map_err(|error| error.to_string())
+    }
+
+    fn persist_authority_inventory(
+        store: &Store,
+        snapshot_id: &str,
+        captured_at_ms: u64,
+        authority: &str,
+        scope: CatalogDiscoveryScope,
+        present: bool,
+    ) -> Result<(), String> {
+        let (mut input, mut snapshot) = inventory("demo", snapshot_id, Some(scope), present);
+        input.profile_fingerprint = authority.to_owned();
+        snapshot.provenance = input.provenance();
+        for manifest in &mut snapshot.datasets {
+            manifest.provenance = snapshot.provenance.clone();
+        }
+        persist_snapshot(&*store.cache, &input, &snapshot, captured_at_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn authority_changes_retire_datasets_even_after_empty_partial_or_disjoint_scans()
+    -> Result<(), String> {
+        let mut partial = scan_scope(Some("PUBLIC"), None);
+        partial.tables_complete = false;
+        partial.columns_complete = Some(false);
+        let mut other_database = scan_scope(Some("PUBLIC"), None);
+        other_database.database = Some("OTHER_DB".to_owned());
+        for new_scope in [
+            scan_scope(Some("PUBLIC"), None),
+            partial,
+            scan_scope(Some("OTHER_SCHEMA"), None),
+            other_database,
+        ] {
+            let store = memory_store();
+            persist_authority_inventory(
+                &store,
+                "original",
+                1,
+                "account-a-role-reader",
+                scan_scope(Some("PUBLIC"), None),
+                true,
+            )?;
+            persist_authority_inventory(
+                &store,
+                "reconfigured",
+                2,
+                "account-b-role-reader",
+                new_scope,
+                false,
+            )?;
+            let error = match load_dataset(&store, CURRENT_DATASET) {
+                Ok(_) => return Err("a previous authority's dataset remained current".to_owned()),
+                Err(error) => error,
+            };
+            assert!(matches!(&error, DatasetLookupError::Corrupt(detail)
+                if detail.contains("previous catalog authority") && detail.contains("Rescan")));
+            assert!(known_dataset_ids(&store).is_empty());
+            let outcome = dataset_lookup_error_outcome(
+                OutputFormat::Json,
+                "dataset.inspect",
+                "fsnow.dataset.inspect.v1",
+                "authority-change".to_owned(),
+                error,
+            );
+            assert_eq!(outcome.status.code(), 7);
+            assert!(
+                store
+                    .cache
+                    .catalog_snapshot("original")
+                    .map_err(|error| error.to_string())?
+                    .is_some(),
+                "historical scans must remain available"
+            );
+            assert!(
+                store
+                    .cache
+                    .dataset_manifest(CURRENT_DATASET)
+                    .map_err(|error| error.to_string())?
+                    .is_some(),
+                "the historical manifest is preserved without authorizing a current query"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn returning_to_an_earlier_authority_requires_rediscovering_the_dataset() -> Result<(), String>
+    {
+        let store = memory_store();
+        persist_authority_inventory(
+            &store,
+            "first-a",
+            1,
+            "authority-a",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        persist_authority_inventory(
+            &store,
+            "middle-b",
+            2,
+            "authority-b",
+            scan_scope(Some("OTHER"), None),
+            false,
+        )?;
+        persist_authority_inventory(
+            &store,
+            "current-a",
+            3,
+            "authority-a",
+            scan_scope(Some("OTHER"), None),
+            false,
+        )?;
+        assert!(matches!(load_dataset(&store, CURRENT_DATASET),
+            Err(DatasetLookupError::Corrupt(detail)) if detail.contains("previous catalog authority")));
+        assert!(known_dataset_ids(&store).is_empty());
+
+        persist_authority_inventory(
+            &store,
+            "rediscovered-a",
+            4,
+            "authority-a",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        let current = load_dataset(&store, CURRENT_DATASET)
+            .map_err(|_| "a fresh scan did not restore current dataset access".to_owned())?;
+        assert_eq!(current.snapshot_record.snapshot_id, "rediscovered-a");
+        assert_eq!(known_dataset_ids(&store), vec![CURRENT_DATASET]);
+        Ok(())
+    }
+
+    #[test]
+    fn current_authority_rediscovery_wins_over_a_late_previous_authority_upsert()
+    -> Result<(), String> {
+        let store = memory_store();
+        persist_authority_inventory(
+            &store,
+            "old",
+            1,
+            "authority-a",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        persist_authority_inventory(
+            &store,
+            "current",
+            2,
+            "authority-b",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        // Simulate an older scan's manifest upsert completing after the newer
+        // scan. Captured order, not the manifest index's last write, is truth.
+        persist_authority_inventory(
+            &store,
+            "old",
+            1,
+            "authority-a",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        let current = load_dataset(&store, CURRENT_DATASET)
+            .map_err(|_| "current authority's rediscovery was lost to an old upsert".to_owned())?;
+        assert_eq!(current.snapshot_record.snapshot_id, "current");
+        assert_eq!(
+            current.manifest.provenance.profile_fingerprint,
+            "authority-b"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_drift_uses_only_the_current_authority_and_exact_scan_scope() -> Result<(), String>
+    {
+        let store = memory_store();
+        let baseline = |database: &str, schema: Option<&str>, authority: &str| {
+            current_scan_for_drift(&store, "demo", database, schema, authority)
+                .map(|snapshot| snapshot.map(|snapshot| snapshot.provenance.snapshot_id))
+                .map_err(|_| "drift baseline lookup failed".to_owned())
+        };
+        persist_authority_inventory(
+            &store,
+            "first-a",
+            1,
+            "authority-a",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        assert_eq!(
+            baseline("DB", Some("PUBLIC"), "authority-a")?,
+            Some("first-a".to_owned())
+        );
+        assert_eq!(baseline("DB", Some("PUBLIC"), "authority-b")?, None);
+        assert_eq!(baseline("DB", None, "authority-a")?, None);
+        assert_eq!(baseline("OTHER_DB", Some("PUBLIC"), "authority-a")?, None);
+
+        persist_authority_inventory(
+            &store,
+            "middle-b",
+            2,
+            "authority-b",
+            scan_scope(Some("OTHER"), None),
+            false,
+        )?;
+        assert_eq!(baseline("DB", Some("PUBLIC"), "authority-a")?, None);
+        assert_eq!(baseline("DB", Some("PUBLIC"), "authority-b")?, None);
+        persist_authority_inventory(
+            &store,
+            "current-a",
+            3,
+            "authority-a",
+            scan_scope(Some("OTHER"), None),
+            false,
+        )?;
+        assert_eq!(baseline("DB", Some("PUBLIC"), "authority-a")?, None);
+        assert_eq!(
+            baseline("DB", Some("OTHER"), "authority-a")?,
+            Some("current-a".to_owned())
+        );
+
+        persist_authority_inventory(
+            &store,
+            "rediscovered-a",
+            4,
+            "authority-a",
+            scan_scope(Some("PUBLIC"), None),
+            true,
+        )?;
+        persist_authority_inventory(
+            &store,
+            "database-a",
+            5,
+            "authority-a",
+            scan_scope(None, None),
+            false,
+        )?;
+        assert_eq!(
+            baseline("DB", Some("PUBLIC"), "authority-a")?,
+            Some("rediscovered-a".to_owned())
+        );
+        assert_eq!(
+            baseline("DB", None, "authority-a")?,
+            Some("database-a".to_owned())
+        );
+        assert_eq!(baseline("DB", Some("OTHER"), "authority-b")?, None);
+        Ok(())
     }
 
     fn overlay_case_store() -> Result<Store, String> {
