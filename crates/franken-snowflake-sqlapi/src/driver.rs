@@ -97,6 +97,12 @@ pub trait StatementTransport {
         auth: AuthorizationDescriptor,
         statement_handle: StatementHandle,
     ) -> impl Future<Output = TransportOutcome<CancelHttpResponse>>;
+    /// Total time available for awaited remote cleanup, including its one
+    /// authentication refresh and every transport retry. The driver never
+    /// extends this beyond the standard short cleanup reserve.
+    fn cleanup_timeout(&self) -> Duration {
+        franken_snowflake_http::DEFAULT_CANCEL_ATTEMPT_TIMEOUT
+    }
     /// Remote cancel for a running statement whose driver future was dropped
     /// before it ended (reality-check bead E1): `Drop` has no `Cx` and cannot
     /// await, so this must not block on, or depend on, the caller's runtime.
@@ -166,6 +172,13 @@ impl<H: RawHttp> StatementTransport for SnowflakeHttpClient<H> {
         statement_handle: StatementHandle,
     ) -> TransportOutcome<CancelHttpResponse> {
         Self::cancel_orphaned_statement(self, cx, auth, statement_handle).await
+    }
+
+    fn cleanup_timeout(&self) -> Duration {
+        self.config()
+            .attempt_timeout_for(franken_snowflake_http::TransportRouteKind::Cancel)
+            .unwrap_or(franken_snowflake_http::DEFAULT_CANCEL_ATTEMPT_TIMEOUT)
+            .min(franken_snowflake_http::DEFAULT_CANCEL_ATTEMPT_TIMEOUT)
     }
 
     /// A fresh client (connections belong to the runtime that opened them) on
@@ -1174,8 +1187,8 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
     );
     if let Some(reason) = interrupted.or_else(|| bounds.interruption(cx)) {
         if let Progress::PollAgain(handle) = &progress {
-            let _ = client
-                .cancel_after_local_cancel(cx, auth, handle.clone(), reason.clone())
+            guard
+                .cleanup(cx, provider, &auth, handle, Some(&reason))
                 .await;
         } else {
             guard.finish();
@@ -1228,12 +1241,13 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
     };
     if let Some(reason) = interruption {
         if result.is_running() {
-            let _ = client
-                .cancel_after_local_cancel(
+            guard
+                .cleanup(
                     cx,
-                    auth,
-                    result.statement_handle().clone(),
-                    reason.clone(),
+                    provider,
+                    &auth,
+                    result.statement_handle(),
+                    Some(&reason),
                 )
                 .await;
         } else {
@@ -1619,6 +1633,30 @@ struct CancelRecorder<'t, T> {
     owns_statement: bool,
 }
 
+/// A shared cleanup deadline may drop an unanswered exchange before its
+/// transport returns a timeout outcome. Retain truthful attempted-but-not-
+/// acknowledged evidence instead of losing that cancel from the receipt.
+struct PendingCancelEvidence<'a> {
+    events: &'a Mutex<Vec<DriverEvent>>,
+    handle: &'a StatementHandle,
+    finished: bool,
+}
+
+impl Drop for PendingCancelEvidence<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(DriverEvent::RemoteCancel {
+                    statement_handle: self.handle.as_str().to_owned(),
+                    acknowledged: false,
+                    detail: "the cancel request ended before acknowledgement".to_owned(),
+                });
+        }
+    }
+}
+
 impl<'t, T> CancelRecorder<'t, T> {
     fn passive(inner: &'t T) -> Self {
         Self {
@@ -1668,6 +1706,10 @@ const fn status_class_label(status: StatusClass) -> &'static str {
 }
 
 impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
+    fn cleanup_timeout(&self) -> Duration {
+        self.inner.cleanup_timeout()
+    }
+
     async fn submit_statement(
         &self,
         cx: &Cx,
@@ -1736,11 +1778,17 @@ impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
         if !self.owns_statement {
             return TransportOutcome::cancelled(reason);
         }
+        let mut pending = PendingCancelEvidence {
+            events: &self.cancels,
+            handle: &statement_handle,
+            finished: false,
+        };
         let outcome = self
             .inner
             .cancel_after_local_cancel(cx, auth, statement_handle.clone(), reason)
             .await;
         self.record(&statement_handle, &outcome);
+        pending.finished = true;
         outcome
     }
 
@@ -1758,11 +1806,17 @@ impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
                 "passive observation cannot cancel an existing statement",
             ));
         }
+        let mut pending = PendingCancelEvidence {
+            events: &self.cancels,
+            handle: &statement_handle,
+            finished: false,
+        };
         let outcome = self
             .inner
             .cancel_orphaned_statement(cx, auth, statement_handle.clone())
             .await;
         self.record(&statement_handle, &outcome);
+        pending.finished = true;
         outcome
     }
 
@@ -2264,7 +2318,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
 
     if let Some(reason) = submit_interruption {
         if let Progress::PollAgain(handle) = &progress {
-            return cancel_locally(cx, client, &auth, handle, reason).await;
+            return guard
+                .cancel_locally(cx, provider, &auth, handle, reason)
+                .await;
         }
         // Recovery (or a non-replayable submit) learned that execution already
         // ended. No remote cancel is needed, but rows that arrived after the
@@ -2344,21 +2400,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
             }
             Progress::PollAgain(handle) => {
                 if cx.checkpoint().is_err() {
-                    return cancel_locally(cx, client, &auth, &handle, local_cancel_reason(cx))
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, local_cancel_reason(cx))
                         .await;
                 }
                 if let Some(reason) = bounds.passed() {
-                    return cancel_locally(cx, client, &auth, &handle, reason).await;
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, reason)
+                        .await;
                 }
                 if let Err(error) = machine.require_result_capacity() {
-                    return abandon_with_error(
-                        cx,
-                        client,
-                        &auth,
-                        &handle,
-                        error.into_snowflake_error(),
-                    )
-                    .await;
+                    return guard
+                        .abandon_with_error(
+                            cx,
+                            provider,
+                            &auth,
+                            &handle,
+                            error.into_snowflake_error(),
+                        )
+                        .await;
                 }
                 // Spend the quota before issuing another GET, not after a
                 // still-running response. `stats` belongs to the whole logical
@@ -2366,7 +2426,8 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 // cannot reset the allowance. A terminal answer from the last
                 // permitted GET still completes normally.
                 if stats.polls >= poll_plan.max_polls {
-                    return cancel_locally(cx, client, &auth, &handle, CancelReason::poll_quota())
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, CancelReason::poll_quota())
                         .await;
                 }
                 // Pace the 202 poll loop: a still-running statement returns 202
@@ -2377,12 +2438,16 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 if !std::mem::take(&mut poll_now)
                     && let Err(reason) = wait_poll_interval(cx, bounds.cap(poll_interval)).await
                 {
-                    return cancel_locally(cx, client, &auth, &handle, reason).await;
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, reason)
+                        .await;
                 }
                 // Still executing after the wait (a bound may end it here).
                 stats.execution = Some(elapsed_since(started));
                 if let Some(reason) = bounds.passed() {
-                    return cancel_locally(cx, client, &auth, &handle, reason).await;
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, reason)
+                        .await;
                 }
                 stats.polls = stats.polls.saturating_add(1);
                 // Normal polls refresh before expiry. The immediate 401 retry
@@ -2392,7 +2457,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     auth = match provider.descriptor() {
                         Ok(fresh) => fresh,
                         Err(error) => {
-                            return abandon_with_error(cx, client, &auth, &handle, error).await;
+                            return guard
+                                .abandon_with_error(cx, provider, &auth, &handle, error)
+                                .await;
                         }
                     };
                 }
@@ -2413,26 +2480,33 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 let poll = match poll {
                     Ok(poll) => poll,
                     Err(reason) => {
-                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                        return guard
+                            .cancel_locally(cx, provider, &auth, &handle, reason)
+                            .await;
                     }
                 };
                 let response = match poll {
                     SnowflakeOutcome::Ok(response) => response,
                     SnowflakeOutcome::Err(error) => {
-                        return abandon_with_error(cx, client, &auth, &handle, error).await;
+                        return guard
+                            .abandon_with_error(cx, provider, &auth, &handle, error)
+                            .await;
                     }
                     SnowflakeOutcome::Cancelled(reason) => {
-                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                        return guard
+                            .cancel_locally(cx, provider, &auth, &handle, reason)
+                            .await;
                     }
                     SnowflakeOutcome::Panicked(payload) => {
-                        return abandon_with_outcome(
-                            cx,
-                            client,
-                            &auth,
-                            &handle,
-                            SnowflakeOutcome::panicked(payload),
-                        )
-                        .await;
+                        return guard
+                            .abandon_with_outcome(
+                                cx,
+                                provider,
+                                &auth,
+                                &handle,
+                                SnowflakeOutcome::panicked(payload),
+                            )
+                            .await;
                     }
                 };
                 // Asupersync's timeout prefers ready work at the exact timer
@@ -2442,7 +2516,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 let response_bound = bounds.interruption(cx);
                 if response.status == StatusClass::Unauthorized {
                     if let Some(reason) = response_bound {
-                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                        return guard
+                            .cancel_locally(cx, provider, &auth, &handle, reason)
+                            .await;
                     }
                     match refresh_after_unauthorized(provider, &mut reauth_left, "poll") {
                         Ok(fresh) => {
@@ -2454,7 +2530,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             continue;
                         }
                         Err(error) => {
-                            return abandon_with_error(cx, client, &auth, &handle, error).await;
+                            return guard
+                                .abandon_with_error(cx, provider, &auth, &handle, error)
+                                .await;
                         }
                     }
                 }
@@ -2465,22 +2543,27 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     Ok(progress) => progress,
                     Err(error) => {
                         if let Some(reason) = response_bound {
-                            return cancel_locally(cx, client, &auth, &handle, reason).await;
+                            return guard
+                                .cancel_locally(cx, provider, &auth, &handle, reason)
+                                .await;
                         }
-                        return abandon_with_error(
-                            cx,
-                            client,
-                            &auth,
-                            &handle,
-                            error.into_snowflake_error(),
-                        )
-                        .await;
+                        return guard
+                            .abandon_with_error(
+                                cx,
+                                provider,
+                                &auth,
+                                &handle,
+                                error.into_snowflake_error(),
+                            )
+                            .await;
                     }
                 };
                 notify(&mut observer, DriverEvent::Polled { polls: stats.polls });
                 if let Some(reason) = response_bound {
                     if matches!(progress, Progress::PollAgain(_)) {
-                        return cancel_locally(cx, client, &auth, &handle, reason).await;
+                        return guard
+                            .cancel_locally(cx, provider, &auth, &handle, reason)
+                            .await;
                     }
                     guard.finish();
                     return SnowflakeOutcome::cancelled(reason);
@@ -2489,7 +2572,8 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
             }
             Progress::FetchPartition { handle, partition } => {
                 if cx.checkpoint().is_err() {
-                    return cancel_locally(cx, client, &auth, &handle, local_cancel_reason(cx))
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, local_cancel_reason(cx))
                         .await;
                 }
                 // A capped result shares the final delivery boundary with a
@@ -2501,14 +2585,15 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     progress = match machine.complete_early() {
                         Ok(done) => Progress::Complete(done),
                         Err(error) => {
-                            return abandon_with_error(
-                                cx,
-                                client,
-                                &auth,
-                                &handle,
-                                error.into_snowflake_error(),
-                            )
-                            .await;
+                            return guard
+                                .abandon_with_error(
+                                    cx,
+                                    provider,
+                                    &auth,
+                                    &handle,
+                                    error.into_snowflake_error(),
+                                )
+                                .await;
                         }
                     };
                     continue;
@@ -2534,38 +2619,46 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         ) {
                             SnowflakeOutcome::Ok(()) => {}
                             SnowflakeOutcome::Err(error) => {
-                                return abandon_with_error(cx, client, &auth, &handle, error).await;
+                                return guard
+                                    .abandon_with_error(cx, provider, &auth, &handle, error)
+                                    .await;
                             }
                             SnowflakeOutcome::Cancelled(reason) => {
-                                return cancel_locally(cx, client, &auth, &handle, reason).await;
+                                return guard
+                                    .cancel_locally(cx, provider, &auth, &handle, reason)
+                                    .await;
                             }
                             SnowflakeOutcome::Panicked(payload) => {
-                                return abandon_with_outcome(
-                                    cx,
-                                    client,
-                                    &auth,
-                                    &handle,
-                                    SnowflakeOutcome::panicked(payload),
-                                )
-                                .await;
+                                return guard
+                                    .abandon_with_outcome(
+                                        cx,
+                                        provider,
+                                        &auth,
+                                        &handle,
+                                        SnowflakeOutcome::panicked(payload),
+                                    )
+                                    .await;
                             }
                         }
                     }
                 }
                 if let Err(error) = machine.require_result_capacity() {
-                    return abandon_with_error(
-                        cx,
-                        client,
-                        &auth,
-                        &handle,
-                        error.into_snowflake_error(),
-                    )
-                    .await;
+                    return guard
+                        .abandon_with_error(
+                            cx,
+                            provider,
+                            &auth,
+                            &handle,
+                            error.into_snowflake_error(),
+                        )
+                        .await;
                 }
                 auth = match provider.descriptor() {
                     Ok(fresh) => fresh,
                     Err(error) => {
-                        return abandon_with_error(cx, client, &auth, &handle, error).await;
+                        return guard
+                            .abandon_with_error(cx, provider, &auth, &handle, error)
+                            .await;
                     }
                 };
                 guard.track(&auth);
@@ -2590,20 +2683,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     let mut response = match fetch {
                         SnowflakeOutcome::Ok(response) => response,
                         SnowflakeOutcome::Err(error) => {
-                            return abandon_with_error(cx, client, &auth, &handle, error).await;
+                            return guard
+                                .abandon_with_error(cx, provider, &auth, &handle, error)
+                                .await;
                         }
                         SnowflakeOutcome::Cancelled(reason) => {
-                            return cancel_locally(cx, client, &auth, &handle, reason).await;
+                            return guard
+                                .cancel_locally(cx, provider, &auth, &handle, reason)
+                                .await;
                         }
                         SnowflakeOutcome::Panicked(payload) => {
-                            return abandon_with_outcome(
-                                cx,
-                                client,
-                                &auth,
-                                &handle,
-                                SnowflakeOutcome::panicked(payload),
-                            )
-                            .await;
+                            return guard
+                                .abandon_with_outcome(
+                                    cx,
+                                    provider,
+                                    &auth,
+                                    &handle,
+                                    SnowflakeOutcome::panicked(payload),
+                                )
+                                .await;
                         }
                     };
                     if response.status == StatusClass::Unauthorized {
@@ -2611,7 +2709,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         // cancelled this window. Do not refresh credentials or
                         // issue a replacement GET after that cancellation.
                         if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
-                            return cancel_locally(cx, client, &auth, &handle, reason).await;
+                            return guard
+                                .cancel_locally(cx, provider, &auth, &handle, reason)
+                                .await;
                         }
                         // A window shares one bearer: re-sign once for the first
                         // rejection, then refetch later rejections from the same
@@ -2624,14 +2724,17 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             ) {
                                 Ok(fresh) => fresh,
                                 Err(error) => {
-                                    return abandon_with_error(cx, client, &auth, &handle, error)
+                                    return guard
+                                        .abandon_with_error(cx, provider, &auth, &handle, error)
                                         .await;
                                 }
                             };
                             guard.track(&auth);
                         }
                         if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
-                            return cancel_locally(cx, client, &auth, &handle, reason).await;
+                            return guard
+                                .cancel_locally(cx, provider, &auth, &handle, reason)
+                                .await;
                         }
                         stats.partitions_fetched = stats.partitions_fetched.saturating_add(1);
                         let refetch = client
@@ -2648,9 +2751,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             SnowflakeOutcome::Ok(response)
                                 if response.status == StatusClass::Unauthorized =>
                             {
-                                return abandon_with_error(
+                                return guard.abandon_with_error(
                                     cx,
-                                    client,
+                                    provider,
                                     &auth,
                                     &handle,
                                     unauthorized_error(
@@ -2662,20 +2765,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                             }
                             SnowflakeOutcome::Ok(response) => response,
                             SnowflakeOutcome::Err(error) => {
-                                return abandon_with_error(cx, client, &auth, &handle, error).await;
+                                return guard
+                                    .abandon_with_error(cx, provider, &auth, &handle, error)
+                                    .await;
                             }
                             SnowflakeOutcome::Cancelled(reason) => {
-                                return cancel_locally(cx, client, &auth, &handle, reason).await;
+                                return guard
+                                    .cancel_locally(cx, provider, &auth, &handle, reason)
+                                    .await;
                             }
                             SnowflakeOutcome::Panicked(payload) => {
-                                return abandon_with_outcome(
-                                    cx,
-                                    client,
-                                    &auth,
-                                    &handle,
-                                    SnowflakeOutcome::panicked(payload),
-                                )
-                                .await;
+                                return guard
+                                    .abandon_with_outcome(
+                                        cx,
+                                        provider,
+                                        &auth,
+                                        &handle,
+                                        SnowflakeOutcome::panicked(payload),
+                                    )
+                                    .await;
                             }
                         };
                     }
@@ -2702,23 +2810,25 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         Ok(progress) => progress,
                         Err(error) => {
                             if cx.checkpoint().is_err() {
-                                return cancel_locally(
+                                return guard
+                                    .cancel_locally(
+                                        cx,
+                                        provider,
+                                        &auth,
+                                        &handle,
+                                        local_cancel_reason(cx),
+                                    )
+                                    .await;
+                            }
+                            return guard
+                                .abandon_with_error(
                                     cx,
-                                    client,
+                                    provider,
                                     &auth,
                                     &handle,
-                                    local_cancel_reason(cx),
+                                    error.into_snowflake_error(),
                                 )
                                 .await;
-                            }
-                            return abandon_with_error(
-                                cx,
-                                client,
-                                &auth,
-                                &handle,
-                                error.into_snowflake_error(),
-                            )
-                            .await;
                         }
                     };
                     notify(
@@ -2736,17 +2846,18 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     None => {
                         // The machine asked for a partition at or past `total`;
                         // that is a lifecycle invariant violation, not a retry.
-                        return abandon_with_error(
-                            cx,
-                            client,
-                            &auth,
-                            &handle,
-                            SnowflakeError::new(
-                                SnowflakeErrorCode::Internal,
-                                format!("empty partition window {next}..{window_end}"),
-                            ),
-                        )
-                        .await;
+                        return guard
+                            .abandon_with_error(
+                                cx,
+                                provider,
+                                &auth,
+                                &handle,
+                                SnowflakeError::new(
+                                    SnowflakeErrorCode::Internal,
+                                    format!("empty partition window {next}..{window_end}"),
+                                ),
+                            )
+                            .await;
                     }
                 };
             }
@@ -2813,6 +2924,124 @@ impl<'t, T: StatementTransport> DropGuard<'t, T> {
         if let Some((held, _)) = self.armed.as_mut() {
             held.clone_from(auth);
         }
+    }
+
+    /// Cancel an owned handle using the last valid bearer, then refresh once
+    /// if Snowflake rejects it. Long requests can outlive a JWT or a projected
+    /// workload credential even when authentication was fresh before the
+    /// exchange. All attempts share this deadline; a rejected/failed refresh
+    /// cannot turn cleanup into an unbounded authentication loop.
+    async fn cleanup<A: AuthProvider>(
+        &mut self,
+        cx: &Cx,
+        provider: &mut A,
+        auth: &AuthorizationDescriptor,
+        handle: &StatementHandle,
+        reason: Option<&CancelReason>,
+    ) {
+        if !self.owns_statement {
+            // An observation never owns the query. In particular it must not
+            // refresh credentials in order to cancel somebody else's work.
+            return;
+        }
+        let client = self.transport;
+        let limit = client
+            .cleanup_timeout()
+            .min(franken_snowflake_http::DEFAULT_CANCEL_ATTEMPT_TIMEOUT);
+        let deadline = cx.now_for_observability() + limit;
+        let operation = async {
+            let mut current = auth.clone();
+            let mut reauth_left = 1;
+            loop {
+                if cx.now_for_observability() >= deadline {
+                    return;
+                }
+                let outcome = match reason {
+                    Some(reason) => {
+                        client
+                            .cancel_after_local_cancel(
+                                cx,
+                                current.clone(),
+                                handle.clone(),
+                                reason.clone(),
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .cancel_orphaned_statement(cx, current.clone(), handle.clone())
+                            .await
+                    }
+                };
+                if cx.now_for_observability() >= deadline
+                    || !matches!(
+                        outcome,
+                        SnowflakeOutcome::Ok(CancelHttpResponse {
+                            status: StatusClass::Unauthorized,
+                            ..
+                        })
+                    )
+                {
+                    return;
+                }
+                current = match refresh_after_unauthorized(
+                    provider,
+                    &mut reauth_left,
+                    "automatic cancellation",
+                ) {
+                    Ok(fresh) => fresh,
+                    Err(_) => return,
+                };
+                // A disconnect can drop cleanup while the second POST is
+                // pending. Its drop guard must retain the refreshed bearer.
+                self.track(&current);
+            }
+        };
+        // The query may already be cancelled or have spent its execution
+        // budget. Mask the outer timer as well as the transport's independent
+        // cleanup reserve, without renewing this deadline after a 401.
+        let _ =
+            run_with_cancellation_mask(cx, asupersync::time::timeout_at(deadline, operation)).await;
+    }
+
+    /// A cleanup failure must not replace the original error or returned panic.
+    async fn abandon_with_outcome<A: AuthProvider>(
+        &mut self,
+        cx: &Cx,
+        provider: &mut A,
+        auth: &AuthorizationDescriptor,
+        handle: &StatementHandle,
+        outcome: StatementOutcome,
+    ) -> StatementOutcome {
+        self.cleanup(cx, provider, auth, handle, None).await;
+        outcome
+    }
+
+    async fn abandon_with_error<A: AuthProvider>(
+        &mut self,
+        cx: &Cx,
+        provider: &mut A,
+        auth: &AuthorizationDescriptor,
+        handle: &StatementHandle,
+        error: SnowflakeError,
+    ) -> StatementOutcome {
+        self.abandon_with_outcome(cx, provider, auth, handle, SnowflakeOutcome::err(error))
+            .await
+    }
+
+    /// Preserve the caller's cancellation regardless of the cancel response or
+    /// whether its single credential refresh succeeds.
+    async fn cancel_locally<A: AuthProvider>(
+        &mut self,
+        cx: &Cx,
+        provider: &mut A,
+        auth: &AuthorizationDescriptor,
+        handle: &StatementHandle,
+        reason: CancelReason,
+    ) -> StatementOutcome {
+        self.cleanup(cx, provider, auth, handle, Some(&reason))
+            .await;
+        SnowflakeOutcome::cancelled(reason)
     }
 
     /// Execution ended or ownership was explicitly handed off: this driver
@@ -2911,53 +3140,6 @@ where
             Poll::Pending
         }
     }
-}
-
-/// The driver is giving up on a live handle because of a local error (transport
-/// failure or an undecodable response). Fire a best-effort remote cancel so the
-/// statement is not left running server-side, then surface the original error.
-/// A failed cleanup does not change the error the caller sees.
-async fn abandon_with_error<T: StatementTransport>(
-    cx: &Cx,
-    client: &T,
-    auth: &AuthorizationDescriptor,
-    handle: &StatementHandle,
-    error: SnowflakeError,
-) -> StatementOutcome {
-    abandon_with_outcome(cx, client, auth, handle, SnowflakeOutcome::err(error)).await
-}
-
-/// Drain the same handle obligation for errors and returned panic outcomes.
-/// Cleanup failure cannot replace the original outcome or its panic payload.
-/// This handles `Panicked` values, not an unwinding transport future.
-async fn abandon_with_outcome<T: StatementTransport>(
-    cx: &Cx,
-    client: &T,
-    auth: &AuthorizationDescriptor,
-    handle: &StatementHandle,
-    outcome: StatementOutcome,
-) -> StatementOutcome {
-    let _ = client
-        .cancel_orphaned_statement(cx, auth.clone(), handle.clone())
-        .await;
-    outcome
-}
-
-/// Fire the SQL API cancel endpoint through the transport's masked cleanup path,
-/// then report the local outcome as `Cancelled`.
-async fn cancel_locally<T: StatementTransport>(
-    cx: &Cx,
-    client: &T,
-    auth: &AuthorizationDescriptor,
-    handle: &StatementHandle,
-    reason: CancelReason,
-) -> StatementOutcome {
-    // Best-effort: the local outcome is Cancelled regardless of whether the
-    // remote cancel acknowledgement arrives.
-    let _ = client
-        .cancel_after_local_cancel(cx, auth.clone(), handle.clone(), reason.clone())
-        .await;
-    SnowflakeOutcome::cancelled(reason)
 }
 
 /// Await `exchange`, or `None` once `cx` is asked to cancel while it is still
@@ -3246,9 +3428,11 @@ mod tests {
         /// once, e.g. `401` then the body).
         partitions: RefCell<BTreeMap<u32, VecDeque<Scripted>>>,
         cancels_after_local: RefCell<Vec<(StatementHandle, CancelKind)>>,
+        local_cancel_auth: RefCell<Vec<String>>,
         orphan_cancels: RefCell<Vec<StatementHandle>>,
         orphan_cancel_auth: RefCell<Vec<String>>,
         orphan_cancel_result: Scripted,
+        cleanup_replies: RefCell<VecDeque<Scripted>>,
         orphan_cleanup_finished: Cell<bool>,
         /// Credential fingerprint attached to every submit/poll/partition, in order.
         auth_seen: RefCell<Vec<String>>,
@@ -3260,6 +3444,7 @@ mod tests {
         yield_once: Cell<bool>,
         /// Every statement whose driver future was dropped mid-flight.
         dropped_cancels: RefCell<Vec<StatementHandle>>,
+        dropped_cancel_auth: RefCell<Vec<String>>,
         /// Recovery requests scheduled when a submit is abandoned without a handle.
         dropped_submits: RefCell<Vec<SubmitHttpRequest>>,
         /// Leave the submit unanswered for one turn, without cancelling its Cx.
@@ -3288,14 +3473,17 @@ mod tests {
                 polled: RefCell::new(Vec::new()),
                 partitions: RefCell::new(BTreeMap::new()),
                 cancels_after_local: RefCell::new(Vec::new()),
+                local_cancel_auth: RefCell::new(Vec::new()),
                 orphan_cancels: RefCell::new(Vec::new()),
                 orphan_cancel_auth: RefCell::new(Vec::new()),
                 orphan_cancel_result: Scripted::Ok(StatusClass::Completed, Vec::new()),
+                cleanup_replies: RefCell::new(VecDeque::new()),
                 orphan_cleanup_finished: Cell::new(false),
                 auth_seen: RefCell::new(Vec::new()),
                 partition_events: RefCell::new(Vec::new()),
                 yield_once: Cell::new(false),
                 dropped_cancels: RefCell::new(Vec::new()),
+                dropped_cancel_auth: RefCell::new(Vec::new()),
                 dropped_submits: RefCell::new(Vec::new()),
                 yield_submit_once: Cell::new(false),
                 submit_queries: RefCell::new(Vec::new()),
@@ -3454,14 +3642,22 @@ mod tests {
         async fn cancel_after_local_cancel(
             &self,
             _cx: &Cx,
-            _auth: AuthorizationDescriptor,
+            auth: AuthorizationDescriptor,
             statement_handle: StatementHandle,
             reason: CancelReason,
         ) -> TransportOutcome<CancelHttpResponse> {
             self.cancels_after_local
                 .borrow_mut()
                 .push((statement_handle, reason.kind));
-            TransportOutcome::cancelled(reason)
+            self.local_cancel_auth
+                .borrow_mut()
+                .push(auth.redacted_fingerprint().to_owned());
+            let response = self
+                .cleanup_replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Scripted::Cancelled(reason));
+            cancel_reply(response)
         }
 
         async fn cancel_orphaned_statement(
@@ -3478,29 +3674,32 @@ mod tests {
                 YieldOnce { yielded: false }.await;
             }
             self.orphan_cleanup_finished.set(true);
-            match &self.orphan_cancel_result {
-                Scripted::Ok(status, body) => TransportOutcome::ok(CancelHttpResponse {
-                    status: *status,
-                    body: body.clone(),
-                }),
-                Scripted::Err => TransportOutcome::err(Self::transport_error()),
-                Scripted::Cancelled(reason) => TransportOutcome::cancelled(reason.clone()),
-                Scripted::Panicked(message) => {
-                    TransportOutcome::panicked(PanicPayload::new(*message))
-                }
-            }
+            let response = self
+                .cleanup_replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| self.orphan_cancel_result.clone());
+            cancel_reply(response)
         }
 
-        fn cancel_on_drop(
-            &self,
-            _auth: AuthorizationDescriptor,
-            statement_handle: StatementHandle,
-        ) {
+        fn cancel_on_drop(&self, auth: AuthorizationDescriptor, statement_handle: StatementHandle) {
             self.dropped_cancels.borrow_mut().push(statement_handle);
+            self.dropped_cancel_auth
+                .borrow_mut()
+                .push(auth.redacted_fingerprint().to_owned());
         }
 
         fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
             self.dropped_submits.borrow_mut().push(request);
+        }
+    }
+
+    fn cancel_reply(response: Scripted) -> TransportOutcome<CancelHttpResponse> {
+        match response {
+            Scripted::Ok(status, body) => TransportOutcome::ok(CancelHttpResponse { status, body }),
+            Scripted::Err => TransportOutcome::err(FakeTransport::transport_error()),
+            Scripted::Cancelled(reason) => TransportOutcome::cancelled(reason),
+            Scripted::Panicked(message) => TransportOutcome::panicked(PanicPayload::new(message)),
         }
     }
 
@@ -4839,6 +5038,647 @@ mod tests {
             self.resigns += 1;
             Ok(true)
         }
+    }
+
+    #[test]
+    fn automatic_cleanup_stops_after_a_second_401_or_a_nonrefreshing_lane() {
+        for can_refresh in [false, true] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport.cleanup_replies.borrow_mut().extend([
+                    unauthorized(),
+                    unauthorized(),
+                    Scripted::Ok(StatusClass::Completed, Vec::new()),
+                ]);
+                let mut provider = FakeAuth::resigning();
+                provider.can_resign = can_refresh;
+                let (outcome, _) = run_statement_with_auth(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut provider,
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(0),
+                )
+                .await;
+                assert!(matches!(outcome, SnowflakeOutcome::Cancelled(reason)
+                    if reason.kind == CancelKind::PollQuota));
+                let expected_attempts = if can_refresh { 2 } else { 1 };
+                assert_eq!(
+                    transport.cancels_after_local.borrow().len(),
+                    expected_attempts
+                );
+                assert_eq!(
+                    transport.cleanup_replies.borrow().len(),
+                    3 - expected_attempts
+                );
+                assert_eq!(provider.resigns, u32::from(can_refresh));
+                assert!(transport.polls.borrow().is_empty());
+                assert_eq!(transport.submit_queries.borrow().len(), 1);
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+            });
+        }
+    }
+
+    struct UnavailableCleanupAuth {
+        fail_descriptor: bool,
+        refreshes: u32,
+    }
+
+    impl AuthProvider for UnavailableCleanupAuth {
+        fn descriptor(&mut self) -> Result<AuthorizationDescriptor, SnowflakeError> {
+            if self.refreshes > 0 && self.fail_descriptor {
+                Err(unauthorized_error(
+                    "fixture",
+                    "replacement credential unavailable",
+                ))
+            } else {
+                Ok(fake_auth())
+            }
+        }
+
+        fn on_unauthorized(&mut self) -> Result<bool, SnowflakeError> {
+            self.refreshes += 1;
+            if self.fail_descriptor {
+                Ok(true)
+            } else {
+                Err(unauthorized_error(
+                    "fixture",
+                    "credential refresh unavailable",
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_cleanup_refresh_errors_do_not_replace_the_original_error() {
+        for fail_descriptor in [false, true] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport.polls.borrow_mut().push(Scripted::Err);
+                transport
+                    .cleanup_replies
+                    .borrow_mut()
+                    .push_back(unauthorized());
+                let mut provider = UnavailableCleanupAuth {
+                    fail_descriptor,
+                    refreshes: 0,
+                };
+                let (outcome, _) = run_statement_with_auth(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut provider,
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(1),
+                )
+                .await;
+                let SnowflakeOutcome::Err(error) = outcome else {
+                    panic!("cleanup must preserve the original transport error");
+                };
+                let expected = FakeTransport::transport_error();
+                assert_eq!(error.code, expected.code);
+                assert_eq!(error.message, expected.message);
+                assert_eq!(provider.refreshes, 1);
+                assert_eq!(*transport.orphan_cancels.borrow(), [fixture_handle()]);
+                assert!(transport.cancels_after_local.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn automatic_cleanup_does_not_refresh_or_cancel_passive_observations() {
+        asupersync::test_utils::run_test(|| async {
+            for fail_poll in [false, true] {
+                let transport = passive_transport(if fail_poll {
+                    vec![Scripted::Err]
+                } else {
+                    vec![]
+                });
+                transport
+                    .cleanup_replies
+                    .borrow_mut()
+                    .push_back(unauthorized());
+                let mut provider = FakeAuth::resigning();
+                let (outcome, _) = fetch_statement_with_auth(
+                    &Cx::for_testing(),
+                    &transport,
+                    &mut provider,
+                    fixture_handle(),
+                    fast_poll_plan(u32::from(fail_poll)),
+                )
+                .await;
+                if fail_poll {
+                    assert!(matches!(outcome, SnowflakeOutcome::Err(_)));
+                } else {
+                    assert!(matches!(outcome, SnowflakeOutcome::Cancelled(reason)
+                        if reason.kind == CancelKind::PollQuota));
+                }
+                assert_eq!(provider.resigns, 0);
+                assert_eq!(transport.cleanup_replies.borrow().len(), 1);
+                assert_no_statement_mutation(&transport);
+            }
+        });
+    }
+
+    #[test]
+    fn automatic_cleanup_refreshes_once_and_preserves_the_original_outcome() {
+        fn without_value<R>(outcome: SnowflakeOutcome<R>) -> SnowflakeOutcome<()> {
+            match outcome {
+                SnowflakeOutcome::Ok(_) => SnowflakeOutcome::Ok(()),
+                SnowflakeOutcome::Err(error) => SnowflakeOutcome::Err(error),
+                SnowflakeOutcome::Cancelled(reason) => SnowflakeOutcome::Cancelled(reason),
+                SnowflakeOutcome::Panicked(payload) => SnowflakeOutcome::Panicked(payload),
+            }
+        }
+
+        for scenario in ["user", "quota", "network", "panic", "handoff"] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport
+                    .cancel_with_submit_response
+                    .set(matches!(scenario, "user" | "handoff"));
+                match scenario {
+                    "network" => transport.polls.borrow_mut().push(Scripted::Err),
+                    "panic" => transport
+                        .polls
+                        .borrow_mut()
+                        .push(Scripted::Panicked("original poll panic")),
+                    _ => {}
+                }
+                transport.cleanup_replies.borrow_mut().extend([
+                    Scripted::Ok(
+                        StatusClass::Unauthorized,
+                        br#"{"message":"Bearer cleanup-secret-canary"}"#.to_vec(),
+                    ),
+                    Scripted::Ok(StatusClass::Completed, Vec::new()),
+                ]);
+                let cx = Cx::for_testing();
+                let mut provider = RotatingAuth::default();
+                let mut observer = CollectingObserver::default();
+                let outcome = if scenario == "handoff" {
+                    let transport_cx =
+                        franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                    without_value(
+                        submit_read_statement_with_transport_cx(
+                            &transport_cx,
+                            &transport,
+                            &mut provider,
+                            handoff_request("select 1"),
+                            idempotent_params(),
+                            PollPlan::default(),
+                            Some(&mut observer),
+                        )
+                        .await
+                        .0,
+                    )
+                } else {
+                    without_value(
+                        run_statement_hooked(
+                            &cx,
+                            &transport,
+                            &mut provider,
+                            SubmitStatementRequest::new("select 1"),
+                            SubmitQueryParams::default(),
+                            fast_poll_plan(if scenario == "quota" { 0 } else { 5 }),
+                            StatementHooks {
+                                sink: None,
+                                observer: Some(&mut observer),
+                            },
+                        )
+                        .await
+                        .0,
+                    )
+                };
+                match (&outcome, scenario) {
+                    (SnowflakeOutcome::Err(error), "network") => {
+                        let expected = FakeTransport::transport_error();
+                        assert_eq!(error.code, expected.code);
+                        assert_eq!(error.message, expected.message);
+                    }
+                    (SnowflakeOutcome::Panicked(payload), "panic") => {
+                        assert_eq!(payload.message(), "original poll panic");
+                    }
+                    (SnowflakeOutcome::Cancelled(reason), "user" | "quota" | "handoff") => {
+                        assert_eq!(
+                            reason.kind,
+                            if scenario == "quota" {
+                                CancelKind::PollQuota
+                            } else {
+                                CancelKind::User
+                            }
+                        );
+                    }
+                    _ => panic!("unexpected original outcome for {scenario}: {outcome:?}"),
+                }
+                assert_eq!(provider.resigns, 1);
+                let generation = if matches!(scenario, "network" | "panic") {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(provider.descriptors, generation + 1);
+                let expected_auth = [
+                    format!("cred_derived{generation}"),
+                    format!("cred_derived{}", generation + 1),
+                ];
+                if matches!(scenario, "network" | "panic") {
+                    assert_eq!(
+                        *transport.orphan_cancels.borrow(),
+                        [fixture_handle(), fixture_handle()]
+                    );
+                    assert_eq!(*transport.orphan_cancel_auth.borrow(), expected_auth);
+                    assert!(transport.cancels_after_local.borrow().is_empty());
+                } else {
+                    let cancels = transport.cancels_after_local.borrow();
+                    assert_eq!(cancels.len(), 2);
+                    assert!(
+                        cancels
+                            .iter()
+                            .all(|(handle, _)| handle == &fixture_handle())
+                    );
+                    assert_eq!(*transport.local_cancel_auth.borrow(), expected_auth);
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                }
+                let events = observer
+                    .0
+                    .iter()
+                    .filter_map(|event| match event {
+                        DriverEvent::RemoteCancel {
+                            acknowledged,
+                            detail,
+                            ..
+                        } => Some((*acknowledged, detail.as_str())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(events, [(false, "unauthorized"), (true, "completed")]);
+                assert!(!format!("{outcome:?} {:?}", observer.0).contains("cleanup-secret-canary"));
+                assert!(transport.cleanup_replies.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn dropping_a_refreshed_cleanup_retains_its_latest_credential() {
+        let transport = FakeTransport::new(Scripted::Ok(
+            StatusClass::Completed,
+            multi_partition_body(1, &[1]),
+        ));
+        transport.script_partition(1, Scripted::Err);
+        transport.cleanup_replies.borrow_mut().extend([
+            unauthorized(),
+            Scripted::Ok(StatusClass::Completed, Vec::new()),
+        ]);
+        transport.yield_once.set(true);
+        let cx = Cx::for_testing();
+        let mut provider = FakeAuth::resigning();
+        {
+            let mut driver = std::pin::pin!(run_statement_with_auth(
+                &cx,
+                &transport,
+                &mut provider,
+                SubmitStatementRequest::new("select 1"),
+                SubmitQueryParams::default(),
+                fast_poll_plan(1),
+            ));
+            assert!(poll_once(driver.as_mut()).is_pending()); // partition fetch
+            assert!(poll_once(driver.as_mut()).is_pending()); // first cancel
+            assert!(poll_once(driver).is_pending()); // refreshed cancel
+        }
+        assert_eq!(provider.resigns, 1);
+        assert_eq!(
+            *transport.orphan_cancel_auth.borrow(),
+            ["cred_gen0", "cred_gen1"]
+        );
+        assert_eq!(*transport.dropped_cancels.borrow(), [fixture_handle()]);
+        assert_eq!(*transport.dropped_cancel_auth.borrow(), ["cred_gen1"]);
+    }
+
+    /// The production HTTP facade with only its socket exchange replaced.
+    struct CleanupHttp {
+        first_delay: Duration,
+        second_delay: Option<Duration>,
+        calls: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl RawHttp for CleanupHttp {
+        async fn send(
+            &self,
+            cx: &Cx,
+            method: asupersync::http::Method,
+            url: String,
+            headers: Vec<(String, String)>,
+            _body: Vec<u8>,
+            _timeout: Option<Duration>,
+        ) -> Result<asupersync::http::Response, asupersync::http::ClientError> {
+            assert_eq!(method, asupersync::http::Method::Post);
+            assert!(
+                url.ends_with("/cancel"),
+                "cleanup must only cancel its owned handle"
+            );
+            let bearer = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.clone())
+                .expect("authenticated request");
+            let attempt = {
+                let mut calls = self.calls.lock().expect("HTTP request log");
+                calls.push((url, bearer));
+                calls.len()
+            };
+            assert!(attempt <= 2, "automatic cleanup must not loop on 401");
+            let delay = if attempt == 1 {
+                Some(self.first_delay)
+            } else {
+                self.second_delay
+            };
+            match delay {
+                Some(delay) if !delay.is_zero() => {
+                    asupersync::time::sleep(cx.now_for_observability(), delay).await;
+                }
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+            Ok(asupersync::http::Response::new(
+                if attempt == 1 { 401 } else { 200 },
+                "scripted cleanup",
+                b"{}".to_vec(),
+            ))
+        }
+    }
+
+    fn cleanup_http_config(limit: Duration) -> TransportConfig {
+        let endpoint = SnowflakeEndpoint::parse("https://fixture.snowflakecomputing.com")
+            .expect("fixture Snowflake endpoint");
+        let mut config = TransportConfig::new(endpoint);
+        config.cancel_attempt_timeout = Some(limit);
+        config
+    }
+
+    #[test]
+    fn automatic_cleanup_refresh_shares_one_production_http_deadline() {
+        use std::sync::Arc;
+        for limit in [Duration::from_secs(3), Duration::from_secs(10)] {
+            for refresh in [false, true] {
+                let mut lab = LabRuntime::new(LabConfig::new(0xca_401).max_steps(1_000));
+                let region = lab.state.create_root_region(Budget::INFINITE);
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let first_delay = if refresh {
+                    limit / 2
+                } else {
+                    limit + Duration::from_secs(1)
+                };
+                let client = SnowflakeHttpClient::new(
+                    cleanup_http_config(limit),
+                    CleanupHttp {
+                        first_delay,
+                        second_delay: None,
+                        calls: Arc::clone(&calls),
+                    },
+                );
+                let slot = Arc::new(Mutex::new(None));
+                let filled = Arc::clone(&slot);
+                let (task, _handle) = lab
+                    .state
+                    .create_task(region, Budget::INFINITE, async move {
+                        let cx = Cx::current().expect("active lab task");
+                        let recorder = CancelRecorder {
+                            inner: &client,
+                            cancels: Mutex::new(Vec::new()),
+                            can_submit: true,
+                            owns_statement: true,
+                        };
+                        let mut guard = DropGuard::new(&recorder, true);
+                        let mut provider = FakeAuth::resigning();
+                        let auth = provider.descriptor().expect("initial credential");
+                        let handle = fixture_handle();
+                        guard.arm(&cx, &auth, &Progress::PollAgain(handle.clone()));
+                        cx.cancel_with(CancelKind::User, Some("original cancellation"));
+                        let reason = cx.cancel_reason().expect("original reason");
+                        let outcome = guard
+                            .cancel_locally(&cx, &mut provider, &auth, &handle, reason)
+                            .await;
+                        guard.settle(&outcome);
+                        let events = recorder.cancels.lock().expect("cancel events").clone();
+                        *filled.lock().expect("outcome slot") = Some((
+                            outcome,
+                            provider.resigns,
+                            cx.now_for_observability(),
+                            events,
+                        ));
+                        let _ = cx.checkpoint();
+                    })
+                    .expect("spawn cleanup");
+                lab.scheduler.lock().schedule(task, 0);
+                lab.run_until_idle();
+                assert_eq!(calls.lock().expect("HTTP request log").len(), 1);
+                assert!(slot.lock().expect("outcome slot").is_none());
+                let bound_nanos = u64::try_from(limit.as_nanos()).expect("test duration");
+                let elapsed = if refresh {
+                    let first_nanos = u64::try_from(first_delay.as_nanos()).expect("test duration");
+                    lab.advance_time(first_nanos);
+                    lab.run_until_idle();
+                    assert_eq!(calls.lock().expect("HTTP request log").len(), 2);
+                    first_nanos
+                } else {
+                    0
+                };
+                lab.advance_time(bound_nanos - elapsed - 1);
+                lab.run_until_idle();
+                assert!(slot.lock().expect("outcome slot").is_none());
+                lab.advance_time(1);
+                lab.run_until_quiescent();
+                let (outcome, refreshes, finished, events) = slot
+                    .lock()
+                    .expect("outcome slot")
+                    .take()
+                    .expect("cleanup ends at the original deadline");
+                assert!(matches!(outcome, SnowflakeOutcome::Cancelled(reason)
+                    if reason.kind == CancelKind::User));
+                assert_eq!(finished, Time::from_nanos(bound_nanos));
+                assert_eq!(refreshes, u32::from(refresh));
+                let requests = calls.lock().expect("HTTP request log");
+                assert_eq!(requests.len(), if refresh { 2 } else { 1 });
+                assert_eq!(requests[0].1, "Bearer jwt-gen-0");
+                if refresh {
+                    assert_eq!(requests[0].0, requests[1].0, "same owned handle");
+                    assert_eq!(requests[1].1, "Bearer jwt-gen-1");
+                }
+                assert_eq!(events.len(), requests.len());
+                assert!(matches!(
+                    events.last(),
+                    Some(DriverEvent::RemoteCancel {
+                        acknowledged: false,
+                        ..
+                    })
+                ));
+                if refresh {
+                    assert!(
+                        matches!(events.last(), Some(DriverEvent::RemoteCancel { detail, .. })
+                        if detail == "the cancel request ended before acknowledgement")
+                    );
+                }
+                assert!(lab.is_quiescent());
+                assert!(lab.check_invariants().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_cleanup_refresh_survives_exhausted_ambient_query_budgets() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("the runtime starts");
+        runtime.block_on(async {
+            for (budget, kind) in [
+                (
+                    Budget::new().with_deadline(Time::ZERO),
+                    CancelKind::Deadline,
+                ),
+                (Budget::new().with_poll_quota(0), CancelKind::PollQuota),
+                (Budget::new().with_cost_quota(0), CancelKind::CostBudget),
+                (Budget::new(), CancelKind::User),
+            ] {
+                let cx = Cx::for_testing_with_budget(budget);
+                cx.cancel_with(kind, Some("original cancellation"));
+                let reason = cx.cancel_reason().expect("original reason");
+                let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+                let client = SnowflakeHttpClient::new(
+                    cleanup_http_config(Duration::from_secs(1)),
+                    CleanupHttp {
+                        first_delay: Duration::from_millis(1),
+                        second_delay: Some(Duration::from_millis(1)),
+                        calls: std::sync::Arc::clone(&calls),
+                    },
+                );
+                let recorder = CancelRecorder {
+                    inner: &client,
+                    cancels: Mutex::new(Vec::new()),
+                    can_submit: true,
+                    owns_statement: true,
+                };
+                let mut guard = DropGuard::new(&recorder, true);
+                let mut provider = FakeAuth::resigning();
+                let auth = provider.descriptor().expect("initial credential");
+                let handle = fixture_handle();
+                guard.arm(&cx, &auth, &Progress::PollAgain(handle.clone()));
+                let outcome = {
+                    let mut cleanup = std::pin::pin!(guard.cancel_locally(
+                        &cx,
+                        &mut provider,
+                        &auth,
+                        &handle,
+                        reason.clone(),
+                    ));
+                    std::future::poll_fn(|task| {
+                        // The timer must see this exhausted query as its
+                        // ambient context, not the runtime's healthy root.
+                        // HTTP reserves its own independent cleanup Cx.
+                        let _ambient = cx.clone().set_current_restricted();
+                        cleanup.as_mut().poll(task)
+                    })
+                    .await
+                };
+                guard.settle(&outcome);
+                assert!(matches!(outcome, SnowflakeOutcome::Cancelled(ref actual)
+                    if actual == &reason));
+                assert_eq!(provider.resigns, 1);
+                assert_eq!(calls.lock().expect("HTTP request log").len(), 2);
+                assert_eq!(cx.budget(), budget, "cleanup must not renew execution");
+                assert_eq!(cx.cancel_reason(), Some(reason));
+                let events = recorder.cancels.lock().expect("cancel events");
+                assert_eq!(events.len(), 2);
+                assert!(matches!(
+                    events.last(),
+                    Some(DriverEvent::RemoteCancel {
+                        acknowledged: true,
+                        ..
+                    })
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn automatic_cleanup_empty_replacement_is_refused_without_another_http_request() {
+        struct EmptyReplacementAuth {
+            refreshed: bool,
+        }
+
+        impl AuthProvider for EmptyReplacementAuth {
+            fn descriptor(&mut self) -> Result<AuthorizationDescriptor, SnowflakeError> {
+                Ok(if self.refreshed {
+                    AuthorizationDescriptor::bearer(
+                        SnowflakeAuthTokenType::ProgrammaticAccessToken,
+                        "",
+                        "cred_empty",
+                    )
+                } else {
+                    fake_auth()
+                })
+            }
+
+            fn on_unauthorized(&mut self) -> Result<bool, SnowflakeError> {
+                assert!(!self.refreshed, "refresh must be attempted at most once");
+                self.refreshed = true;
+                Ok(true)
+            }
+        }
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("the runtime starts");
+        runtime.block_on(async {
+            let cx = Cx::current().expect("active runtime task");
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let client = SnowflakeHttpClient::new(
+                cleanup_http_config(Duration::from_secs(1)),
+                CleanupHttp {
+                    first_delay: Duration::ZERO,
+                    second_delay: Some(Duration::ZERO),
+                    calls: std::sync::Arc::clone(&calls),
+                },
+            );
+            let recorder = CancelRecorder {
+                inner: &client,
+                cancels: Mutex::new(Vec::new()),
+                can_submit: true,
+                owns_statement: true,
+            };
+            let mut provider = EmptyReplacementAuth { refreshed: false };
+            let mut guard = DropGuard::new(&recorder, true);
+            let auth = provider.descriptor().expect("initial credential");
+            let handle = fixture_handle();
+            guard.arm(&cx, &auth, &Progress::PollAgain(handle.clone()));
+            cx.cancel_with(CancelKind::User, Some("original cancellation"));
+            let reason = cx.cancel_reason().expect("original reason");
+            let outcome = guard
+                .cancel_locally(&cx, &mut provider, &auth, &handle, reason.clone())
+                .await;
+            guard.settle(&outcome);
+            assert!(matches!(outcome, SnowflakeOutcome::Cancelled(ref actual)
+                if actual == &reason));
+            assert!(provider.refreshed);
+            assert_eq!(calls.lock().expect("HTTP request log").len(), 1);
+            let events = recorder.cancels.lock().expect("cancel events");
+            assert_eq!(events.len(), 2);
+            assert!(events.iter().all(|event| matches!(
+                event,
+                DriverEvent::RemoteCancel {
+                    acknowledged: false,
+                    ..
+                }
+            )));
+            let _ = cx.checkpoint();
+        });
     }
 
     fn unauthorized() -> Scripted {
