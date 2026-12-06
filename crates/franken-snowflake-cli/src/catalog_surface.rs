@@ -160,11 +160,17 @@ fn latest_snapshot(
     Ok((snapshot, record))
 }
 
-/// The node an agent means: an exact node key, a dataset id, or a qualified
-/// name (case-insensitive, the catalog object before a dataset that shares
-/// it). Otherwise the suggestions: close names, and names ending in the same
-/// last segment (`EVENTS` suggests `DB.PUBLIC.EVENTS`).
-fn resolve_graph_node(graph: &CatalogGraph, object: &str) -> Result<String, Vec<String>> {
+#[derive(Debug, PartialEq, Eq)]
+enum GraphNodeLookupError {
+    Unknown(Vec<String>),
+    Ambiguous(Vec<String>),
+}
+
+/// Resolve an exact node key, dataset id, or exact qualified display name.
+/// Case-insensitive shorthand must identify one node. Display names can also
+/// collide across object types or quoted names containing dots; use node keys
+/// to disambiguate those identities instead of selecting the first match.
+fn resolve_graph_node(graph: &CatalogGraph, object: &str) -> Result<String, GraphNodeLookupError> {
     if graph.nodes.contains_key(object) {
         return Ok(object.to_owned());
     }
@@ -175,15 +181,35 @@ fn resolve_graph_node(graph: &CatalogGraph, object: &str) -> Result<String, Vec<
     let mut matches: Vec<_> = graph
         .nodes
         .values()
-        .filter(|node| {
-            node.qualified_name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(object))
-        })
+        .filter(|node| node.qualified_name.as_deref() == Some(object))
         .collect();
-    matches.sort_by_key(|node| node.kind == CatalogNodeKind::Dataset);
-    if let Some(node) = matches.first() {
-        return Ok(node.key.clone());
+    if matches.is_empty() {
+        matches = graph
+            .nodes
+            .values()
+            .filter(|node| {
+                node.qualified_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(object))
+            })
+            .collect();
+    }
+    // A discovered dataset and its backing object share a display name.
+    // Qualified-name lookup selects the object; dataset ids remain explicit.
+    if matches
+        .iter()
+        .any(|node| node.kind != CatalogNodeKind::Dataset)
+    {
+        matches.retain(|node| node.kind != CatalogNodeKind::Dataset);
+    }
+    match matches.as_slice() {
+        [node] => return Ok(node.key.clone()),
+        [] => {}
+        _ => {
+            return Err(GraphNodeLookupError::Ambiguous(
+                matches.iter().map(|node| node.key.clone()).collect(),
+            ));
+        }
     }
     let names: Vec<&str> = graph
         .nodes
@@ -200,7 +226,7 @@ fn resolve_graph_node(graph: &CatalogGraph, object: &str) -> Result<String, Vec<
     }
     suggestions.sort();
     suggestions.truncate(5);
-    Err(suggestions)
+    Err(GraphNodeLookupError::Unknown(suggestions))
 }
 
 fn graph_node_json(graph: &CatalogGraph, key: &str) -> Json {
@@ -241,7 +267,66 @@ pub fn catalog_graph_query_outcome(
         Err(outcome) => return outcome,
     };
     let graph = graph_from_snapshot(&snapshot);
-    let unknown = |object: &str, suggestions: Vec<String>| {
+    let lookup_error = |object: &str, error: GraphNodeLookupError| {
+        let graph_command = format!(
+            "franken-snowflake catalog graph {} --json",
+            crate::shell_argument(&profile)
+        );
+        let (message, suggestions, repairs) = match error {
+            GraphNodeLookupError::Unknown(suggestions) => (
+                format!(
+                    "`{object}` is not in the catalog snapshot of profile `{profile}`; use a node key, a dataset id, or DB.SCHEMA.OBJECT[.COLUMN]"
+                ),
+                suggestions,
+                vec![format!(
+                    "franken-snowflake catalog scan {} --database <db> --schema <schema> --json",
+                    crate::shell_argument(&profile)
+                )],
+            ),
+            GraphNodeLookupError::Ambiguous(keys) => {
+                let repairs = keys
+                    .iter()
+                    .take(5)
+                    .map(|key| {
+                        let mut command = format!(
+                            "franken-snowflake {} {} {}",
+                            command_id.replace('.', " "),
+                            crate::shell_argument(&profile),
+                            crate::shell_argument(key)
+                        );
+                        match &query {
+                            GraphQuery::Relates {
+                                depth: Some(depth), ..
+                            } => {
+                                command.push_str(&format!(
+                                    " --depth {}",
+                                    crate::shell_argument(depth)
+                                ));
+                            }
+                            GraphQuery::Lineage { up, .. } => {
+                                command.push_str(if *up { " --up" } else { " --down" });
+                            }
+                            _ => {}
+                        }
+                        for (flag, value) in [("--database", &database), ("--schema", &schema)] {
+                            if let Some(value) = value {
+                                command
+                                    .push_str(&format!(" {flag} {}", crate::shell_argument(value)));
+                            }
+                        }
+                        command.push_str(" --json");
+                        command
+                    })
+                    .collect();
+                (
+                    format!(
+                        "`{object}` names multiple catalog nodes in profile `{profile}`; use an exact node key from did_you_mean to select the intended object"
+                    ),
+                    keys,
+                    repairs,
+                )
+            }
+        };
         typed_error(
             format,
             command_id,
@@ -249,14 +334,10 @@ pub fn catalog_graph_query_outcome(
             request_id.clone(),
             Some(profile.clone()),
             SnowflakeErrorCode::MetadataError,
-            format!(
-                "`{object}` is not in the catalog snapshot of profile `{profile}`; use a node key, a dataset id, or DB.SCHEMA.OBJECT[.COLUMN]"
-            ),
+            message,
             vec![json_string("local store")],
-            vec![format!("franken-snowflake catalog graph {profile} --json")],
-            vec![format!(
-                "franken-snowflake catalog scan {profile} --database <db> --schema <schema> --json"
-            )],
+            vec![graph_command],
+            repairs,
             suggestions,
         )
     };
@@ -285,7 +366,7 @@ pub fn catalog_graph_query_outcome(
             };
             let key = match resolve_graph_node(&graph, object) {
                 Ok(key) => key,
-                Err(suggestions) => return unknown(object, suggestions),
+                Err(error) => return lookup_error(object, error),
             };
             let related: Vec<Json> = graph
                 .what_relates_to(&key, depth)
@@ -319,7 +400,7 @@ pub fn catalog_graph_query_outcome(
         GraphQuery::Lineage { object, up } => {
             let key = match resolve_graph_node(&graph, object) {
                 Ok(key) => key,
-                Err(suggestions) => return unknown(object, suggestions),
+                Err(error) => return lookup_error(object, error),
             };
             let direction = if *up {
                 LineageDirection::Upstream
@@ -3412,6 +3493,176 @@ mod dataset_identity_tests {
         let (input, snapshot) = inventory(profile, snapshot_id, scope, present);
         persist_snapshot(&*store.cache, &input, &snapshot, captured_at_ms)
             .map_err(|error| error.to_string())
+    }
+
+    fn graph_cli(
+        profile: &str,
+        verb: &str,
+        object: &str,
+        options: &[&str],
+    ) -> Result<(i32, serde_json::Value), String> {
+        let mut args = vec![
+            "catalog".to_owned(),
+            verb.to_owned(),
+            profile.to_owned(),
+            object.to_owned(),
+        ];
+        args.extend(options.iter().map(|option| (*option).to_owned()));
+        args.push("--json".to_owned());
+        let output = crate::execute_cli_contract(args);
+        let envelope = serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
+        Ok((output.exit_code, envelope))
+    }
+
+    #[test]
+    fn catalog_graph_queries_preserve_exact_case_and_refuse_ambiguous_shorthand()
+    -> Result<(), String> {
+        let profile = "graph-exact-case-profile";
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let (input, mut snapshot) = inventory(
+            profile,
+            "graph-exact-case-snapshot",
+            Some(scan_scope(Some("PUBLIC"), None)),
+            true,
+        );
+        snapshot.datasets[0].id = "graph-upper-events".to_owned();
+        let mut lower = snapshot.datasets[0].clone();
+        lower.id = "graph-lower-events".to_owned();
+        lower.object = "Events".to_owned();
+        snapshot.datasets.push(lower);
+        snapshot.relations_discovered = true;
+        for (object, source) in [("EVENTS", "UPPER_SOURCE"), ("Events", "LOWER_SOURCE")] {
+            snapshot.relations.push(CatalogRelation::ForeignKey {
+                from: ObjectRef::new("DB", "PUBLIC", object),
+                to: ObjectRef::new("DB", "PUBLIC", source),
+                constraint: format!("{object}_FK"),
+            });
+        }
+        persist_snapshot(&*store.cache, &input, &snapshot, 1).map_err(|error| error.to_string())?;
+        let upper_key = franken_snowflake_graph::object_key(profile, "DB", "PUBLIC", "EVENTS");
+        let lower_key = franken_snowflake_graph::object_key(profile, "DB", "PUBLIC", "Events");
+
+        for (name, key, source) in [
+            ("DB.PUBLIC.EVENTS", &upper_key, "DB.PUBLIC.UPPER_SOURCE"),
+            ("DB.PUBLIC.Events", &lower_key, "DB.PUBLIC.LOWER_SOURCE"),
+        ] {
+            let (status, envelope) = graph_cli(profile, "lineage", name, &["--up"])?;
+            assert_eq!(status, 0, "{envelope}");
+            assert_eq!(envelope["data"]["object"]["key"], key.as_str());
+            assert_eq!(envelope["data"]["nodes"].as_array().map(Vec::len), Some(1));
+            assert_eq!(
+                envelope["data"]["nodes"][0]["node"]["qualified_name"],
+                source
+            );
+
+            let (status, envelope) = graph_cli(profile, "relates", name, &["--depth", "1"])?;
+            assert_eq!(status, 0, "{envelope}");
+            assert_eq!(envelope["data"]["object"]["key"], key.as_str());
+        }
+        for (verb, options) in [("lineage", vec!["--up"]), ("relates", vec!["--depth", "1"])] {
+            let (status, envelope) = graph_cli(profile, verb, "db.public.events", &options)?;
+            assert_eq!(status, 7, "{envelope}");
+            assert_eq!(envelope["ok"], false);
+            assert!(
+                envelope["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("multiple catalog nodes")),
+                "{envelope}"
+            );
+            assert_eq!(
+                envelope["did_you_mean"],
+                serde_json::json!([upper_key, lower_key])
+            );
+            for key in [&upper_key, &lower_key] {
+                assert!(
+                    envelope["repair_commands"]
+                        .as_array()
+                        .is_some_and(|commands| commands.iter().any(|command| command
+                            .as_str()
+                            .is_some_and(|command| command.contains(key)))),
+                    "the repair commands must use unambiguous node keys: {envelope}"
+                );
+                let (status, retried) = graph_cli(profile, verb, key, &options)?;
+                assert_eq!(status, 0, "{retried}");
+                assert_eq!(retried["data"]["object"]["key"], key.as_str());
+            }
+        }
+        let (status, unique) = graph_cli(profile, "lineage", "db.public.upper_source", &["--up"])?;
+        assert_eq!(status, 0, "{unique}");
+        assert_eq!(
+            unique["data"]["object"]["qualified_name"],
+            "DB.PUBLIC.UPPER_SOURCE"
+        );
+        let (status, dataset) = graph_cli(profile, "lineage", "graph-lower-events", &["--up"])?;
+        assert_eq!(status, 0, "{dataset}");
+        assert_eq!(dataset["data"]["object"]["kind"], "dataset");
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_graph_queries_require_node_keys_for_dotted_and_cross_kind_names()
+    -> Result<(), String> {
+        let profile = "graph-qualified-collision-profile";
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let (input, mut snapshot) = inventory(
+            profile,
+            "graph-qualified-collision-snapshot",
+            Some(scan_scope(None, None)),
+            true,
+        );
+        snapshot.datasets[0].id = "graph-dotted-schema".to_owned();
+        snapshot.datasets[0].schema = "PUBLIC.DOT".to_owned();
+        let mut dotted_object = snapshot.datasets[0].clone();
+        dotted_object.id = "graph-dotted-object".to_owned();
+        dotted_object.schema = "PUBLIC".to_owned();
+        dotted_object.object = "DOT.EVENTS".to_owned();
+        snapshot.datasets.push(dotted_object);
+        snapshot
+            .stages
+            .push(franken_snowflake_catalog::model::StageEntry {
+                stage: ObjectRef::new("DB", "PUBLIC", "DOT.EVENTS"),
+                stage_type: None,
+                url: None,
+                region: None,
+                comment: None,
+            });
+        persist_snapshot(&*store.cache, &input, &snapshot, 1).map_err(|error| error.to_string())?;
+
+        let candidates = [
+            (
+                franken_snowflake_graph::object_key(profile, "DB", "PUBLIC.DOT", "EVENTS"),
+                "object",
+            ),
+            (
+                franken_snowflake_graph::object_key(profile, "DB", "PUBLIC", "DOT.EVENTS"),
+                "object",
+            ),
+            (
+                format!(
+                    "{}/stage:DOT.EVENTS",
+                    franken_snowflake_graph::schema_key(profile, "DB", "PUBLIC")
+                ),
+                "stage",
+            ),
+        ];
+        let (status, ambiguous) = graph_cli(profile, "relates", "DB.PUBLIC.DOT.EVENTS", &[])?;
+        assert_eq!(status, 7, "{ambiguous}");
+        let suggestions = ambiguous["did_you_mean"]
+            .as_array()
+            .ok_or_else(|| "ambiguous graph lookup omitted exact node keys".to_owned())?;
+        assert_eq!(suggestions.len(), candidates.len());
+        for (key, kind) in &candidates {
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|value| value.as_str() == Some(key.as_str()))
+            );
+            let (status, selected) = graph_cli(profile, "relates", key, &[])?;
+            assert_eq!(status, 0, "{selected}");
+            assert_eq!(selected["data"]["object"]["key"], key.as_str());
+            assert_eq!(selected["data"]["object"]["kind"], *kind);
+        }
+        Ok(())
     }
 
     fn persist_authority_inventory(

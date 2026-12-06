@@ -1196,7 +1196,7 @@ impl CatalogGraph {
         provenance: &Provenance,
     ) -> NodeKey {
         let schema = self.ensure_schema(profile, named, provenance);
-        let key = format!("{schema}/{}:{}", kind.as_str(), named.name);
+        let key = format!("{schema}/{}:{}", kind.as_str(), key_component(&named.name));
         if !self.nodes.contains_key(&key) {
             self.add_node(node(
                 key.clone(),
@@ -1418,25 +1418,33 @@ pub fn graph_from_snapshot(snapshot: &CatalogSnapshot) -> CatalogGraph {
 /// Stable profile node key.
 #[must_use]
 pub fn profile_key(profile: &str) -> NodeKey {
-    format!("profile:{profile}")
+    format!("profile:{}", key_component(profile))
 }
 
 /// Stable database node key.
 #[must_use]
 pub fn database_key(profile: &str, database: &str) -> NodeKey {
-    format!("{}/db:{database}", profile_key(profile))
+    format!("{}/db:{}", profile_key(profile), key_component(database))
 }
 
 /// Stable schema node key.
 #[must_use]
 pub fn schema_key(profile: &str, database: &str, schema: &str) -> NodeKey {
-    format!("{}/schema:{schema}", database_key(profile, database))
+    format!(
+        "{}/schema:{}",
+        database_key(profile, database),
+        key_component(schema)
+    )
 }
 
 /// Stable object node key.
 #[must_use]
 pub fn object_key(profile: &str, database: &str, schema: &str, object: &str) -> NodeKey {
-    format!("{}/object:{object}", schema_key(profile, database, schema))
+    format!(
+        "{}/object:{}",
+        schema_key(profile, database, schema),
+        key_component(object)
+    )
 }
 
 /// Stable column node key.
@@ -1449,21 +1457,44 @@ pub fn column_key(
     column: &str,
 ) -> NodeKey {
     format!(
-        "{}/column:{column}",
-        object_key(profile, database, schema, object)
+        "{}/column:{}",
+        object_key(profile, database, schema, object),
+        key_component(column)
     )
 }
 
 /// Stable dataset node key.
 #[must_use]
 pub fn dataset_key(dataset_id: &str) -> NodeKey {
-    format!("dataset:{dataset_id}")
+    format!("dataset:{}", key_component(dataset_id))
 }
 
 /// Stable tag node key.
 #[must_use]
 pub fn tag_key(profile: &str, tag: &ObjectRef) -> NodeKey {
-    format!("{}/tag:{}", profile_key(profile), tag.qualified())
+    let component = |value: &str| key_component(value).replace('.', "%2E");
+    format!(
+        "{}/tag:{}.{}.{}",
+        profile_key(profile),
+        component(&tag.database),
+        component(&tag.schema),
+        component(&tag.name)
+    )
+}
+
+/// Escape separators inside exact identifiers, preserving existing keys for
+/// ordinary names. A quoted object named `T/column:C` is not column C of T;
+/// escaping percent itself keeps a literal `%2F` distinct from an escaped slash.
+fn key_component(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '%' => escaped.push_str("%25"),
+            '/' => escaped.push_str("%2F"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 fn node(
@@ -1990,6 +2021,118 @@ mod tests {
             ]
         );
         assert_eq!(graph.cycles(), Vec::<Vec<String>>::new());
+    }
+
+    #[test]
+    fn quoted_object_names_cannot_replace_another_objects_column() {
+        let mut snapshot = fixture_snapshot();
+        let mut other = snapshot.datasets[0].clone();
+        other.id = "shadow_table".to_owned();
+        other.object = "EVENTS_DAILY/column:VALUE".to_owned();
+        other.fields.clear();
+        snapshot.datasets.push(other);
+        snapshot.relations.push(CatalogRelation::ViewDependsOn {
+            view: analytics("V_SHADOW"),
+            source: analytics("EVENTS_DAILY/column:VALUE"),
+            source_type: Some("TABLE".to_owned()),
+        });
+
+        let graph = CatalogGraph::from_snapshot(&snapshot);
+        let value = column_key("demo", "ANALYTICS", "PUBLIC", "EVENTS_DAILY", "VALUE");
+        let other = object_key("demo", "ANALYTICS", "PUBLIC", "EVENTS_DAILY/column:VALUE");
+        assert_ne!(value, other);
+        assert_eq!(graph.nodes[&value].kind, CatalogNodeKind::Column);
+        assert_eq!(graph.nodes[&other].kind, CatalogNodeKind::Object);
+        assert_eq!(
+            graph.nodes[&other].qualified_name.as_deref(),
+            Some("ANALYTICS.PUBLIC.EVENTS_DAILY/column:VALUE")
+        );
+        assert!(!graph.reachable(&dataset_key("shadow_table"), &value));
+        let upstream = graph.lineage(
+            &object_key("demo", "ANALYTICS", "PUBLIC", "V_SHADOW"),
+            LineageDirection::Upstream,
+        );
+        assert_eq!(upstream.len(), 1);
+        assert_eq!(upstream[0].node, other);
+        assert_eq!(upstream[0].via, CatalogEdgeKind::ViewDependsOn);
+    }
+
+    #[test]
+    fn graph_key_components_preserve_boundaries_and_literal_escapes() {
+        for (left, right) in [
+            (
+                database_key("demo/db:A", "B"),
+                database_key("demo", "A/db:B"),
+            ),
+            (
+                schema_key("demo", "A/schema:B", "C"),
+                schema_key("demo", "A", "B/schema:C"),
+            ),
+            (
+                object_key("demo", "DB", "A/object:B", "C"),
+                object_key("demo", "DB", "A", "B/object:C"),
+            ),
+            (
+                column_key("demo", "DB", "PUBLIC", "A/column:B", "C"),
+                column_key("demo", "DB", "PUBLIC", "A", "B/column:C"),
+            ),
+            (
+                object_key("demo", "DB", "PUBLIC", "A/B"),
+                object_key("demo", "DB", "PUBLIC", "A%2FB"),
+            ),
+            (dataset_key("A/B"), dataset_key("A%2FB")),
+        ] {
+            assert_ne!(
+                left, right,
+                "exact identifier boundaries must survive in keys"
+            );
+        }
+        assert_eq!(profile_key("demo"), "profile:demo");
+        assert_eq!(
+            column_key("demo", "DB", "PUBLIC", "EVENTS", "VALUE"),
+            "profile:demo/db:DB/schema:PUBLIC/object:EVENTS/column:VALUE"
+        );
+        assert_eq!(dataset_key("events_daily"), "dataset:events_daily");
+        assert_eq!(
+            tag_key("demo", &ObjectRef::new("GOV", "TAGS", "PII")),
+            "profile:demo/tag:GOV.TAGS.PII"
+        );
+    }
+
+    #[test]
+    fn dotted_tag_names_keep_separate_nodes_and_assignments() {
+        let mut snapshot = fixture_snapshot();
+        let tags = [
+            ObjectRef::new("A.B", "C", "D"),
+            ObjectRef::new("A", "B.C", "D"),
+            ObjectRef::new("A%2EB", "C", "D"),
+        ];
+        for (index, tag) in tags.iter().enumerate() {
+            snapshot.tags.push(TagAssignment {
+                tag: tag.clone(),
+                value: Some(index.to_string()),
+                object: analytics("EVENTS_DAILY"),
+                column: None,
+            });
+        }
+        let graph = CatalogGraph::from_snapshot(&snapshot);
+        let targets: BTreeSet<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == CatalogEdgeKind::Tagged)
+            .map(|edge| edge.target.clone())
+            .collect();
+        assert_eq!(targets.len(), 3);
+        for tag in &tags {
+            let key = tag_key("demo", tag);
+            let qualified = tag.qualified();
+            assert!(targets.contains(&key));
+            assert_eq!(graph.nodes[&key].kind, CatalogNodeKind::Tag);
+            assert_eq!(
+                graph.nodes[&key].qualified_name.as_deref(),
+                Some(qualified.as_str())
+            );
+        }
     }
 
     #[test]
