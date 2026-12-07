@@ -1274,10 +1274,14 @@ impl ParquetColumnBuilder {
             Some(s) => {
                 self.defs.push(1_u8);
                 if self.desc.codec == CellCodec::Text {
+                    if self.desc.logical == Some(ParquetLogicalType::Json) {
+                        serde_json::from_str::<serde::de::IgnoredAny>(s)
+                            .map_err(|_| cell_error("JSON", "invalid JSON text"))?;
+                    }
                     self.stats.update_str(s);
                     let bytes = s.as_bytes();
                     let len_u32 = u32::try_from(bytes.len())
-                        .map_err(|_| cell_error(s, "a Parquet BYTE_ARRAY", "longer than 4 GiB"))?;
+                        .map_err(|_| cell_error("a Parquet BYTE_ARRAY", "longer than 4 GiB"))?;
                     self.values.extend_from_slice(&len_u32.to_le_bytes());
                     self.values.extend_from_slice(bytes);
                     return Ok(());
@@ -1297,9 +1301,8 @@ impl ParquetColumnBuilder {
                     }
                     PlainValue::Bool(val) => self.bool_bits.push(val),
                     PlainValue::Bytes(bytes) => {
-                        let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
-                            cell_error(s, "a Parquet BYTE_ARRAY", "longer than 4 GiB")
-                        })?;
+                        let len_u32 = u32::try_from(bytes.len())
+                            .map_err(|_| cell_error("a Parquet BYTE_ARRAY", "longer than 4 GiB"))?;
                         self.values.extend_from_slice(&len_u32.to_le_bytes());
                         self.values.extend_from_slice(&bytes);
                     }
@@ -1391,10 +1394,9 @@ enum PlainValue {
     Fixed(Vec<u8>),
 }
 
-fn cell_error(cell: &str, target: &str, detail: impl std::fmt::Display) -> ExportError {
-    let shown: String = cell.chars().take(64).collect();
+fn cell_error(target: &str, detail: impl std::fmt::Display) -> ExportError {
     ExportError::Sink {
-        message: format!("cannot encode `{shown}` as {target} without loss: {detail}"),
+        message: format!("cannot encode cell as {target} without loss: {detail}"),
     }
 }
 
@@ -1406,30 +1408,29 @@ fn encode_cell(desc: &ParquetColumnDescriptor, s: &str) -> ExportResult<PlainVal
         CellCodec::Text => Ok(PlainValue::Bytes(s.as_bytes().to_vec())),
         CellCodec::HexBytes => decode_hex(trimmed)
             .map(PlainValue::Bytes)
-            .ok_or_else(|| cell_error(s, "BINARY", "not an even-length hex string")),
+            .ok_or_else(|| cell_error("BINARY", "not an even-length hex string")),
         CellCodec::Boolean => match trimmed.to_ascii_lowercase().as_str() {
             "true" | "t" | "1" => Ok(PlainValue::Bool(true)),
             "false" | "f" | "0" => Ok(PlainValue::Bool(false)),
-            _ => Err(cell_error(s, "BOOLEAN", "not true/false")),
+            _ => Err(cell_error("BOOLEAN", "not true/false")),
         },
         CellCodec::Integer => {
-            let value = parse_scaled_decimal(trimmed, 0).map_err(|e| cell_error(s, "INT64", e))?;
+            let value = parse_scaled_decimal(trimmed, 0).map_err(|e| cell_error("INT64", e))?;
             i64::try_from(value)
                 .map(PlainValue::I64)
-                .map_err(|_| cell_error(s, "INT64", "outside the 64-bit range"))
+                .map_err(|_| cell_error("INT64", "outside the 64-bit range"))
         }
         CellCodec::Float => trimmed
             .parse::<f64>()
             .map(PlainValue::F64)
-            .map_err(|e| cell_error(s, "DOUBLE", e)),
+            .map_err(|e| cell_error("DOUBLE", e)),
         CellCodec::Decimal { precision, scale } => {
             let target = || format!("DECIMAL({precision},{scale})");
             let unscaled =
-                parse_scaled_decimal(trimmed, scale).map_err(|e| cell_error(s, &target(), e))?;
+                parse_scaled_decimal(trimmed, scale).map_err(|e| cell_error(&target(), e))?;
             let limit = 10_i128.pow(precision.min(38));
             if unscaled.abs() >= limit {
                 return Err(cell_error(
-                    s,
                     &target(),
                     "more digits than the declared precision",
                 ));
@@ -1437,10 +1438,10 @@ fn encode_cell(desc: &ParquetColumnDescriptor, s: &str) -> ExportResult<PlainVal
             match desc.physical {
                 ParquetType::Int32 => i32::try_from(unscaled)
                     .map(PlainValue::I32)
-                    .map_err(|_| cell_error(s, &target(), "outside INT32")),
+                    .map_err(|_| cell_error(&target(), "outside INT32")),
                 ParquetType::Int64 => i64::try_from(unscaled)
                     .map(PlainValue::I64)
-                    .map_err(|_| cell_error(s, &target(), "outside INT64")),
+                    .map_err(|_| cell_error(&target(), "outside INT64")),
                 _ => {
                     let width = desc.type_length.unwrap_or(16).clamp(1, 16) as usize;
                     let be = unscaled.to_be_bytes();
@@ -1453,31 +1454,35 @@ fn encode_cell(desc: &ParquetColumnDescriptor, s: &str) -> ExportResult<PlainVal
                 .parse::<i32>()
                 .ok()
                 .or_else(|| parse_iso_date_to_days(trimmed))
-                .ok_or_else(|| cell_error(s, "DATE", "not days-since-epoch or YYYY-MM-DD"))?;
+                .ok_or_else(|| cell_error("DATE", "not days-since-epoch or YYYY-MM-DD"))?;
             Ok(PlainValue::I32(days))
         }
-        CellCodec::TimeOfDay { unit } | CellCodec::Epoch { unit } => {
-            scaled_seconds_i64(trimmed, unit)
-                .map(PlainValue::I64)
-                .map_err(|e| cell_error(s, "TIME/TIMESTAMP", e))
+        CellCodec::TimeOfDay { unit } => {
+            let value = scaled_seconds_i64(trimmed, unit).map_err(|e| cell_error("TIME", e))?;
+            if !(0..86_400 * 10_i64.pow(unit.digits())).contains(&value) {
+                return Err(cell_error("TIME", "outside a single day"));
+            }
+            Ok(PlainValue::I64(value))
         }
+        CellCodec::Epoch { unit } => scaled_seconds_i64(trimmed, unit)
+            .map(PlainValue::I64)
+            .map_err(|e| cell_error("TIMESTAMP", e)),
         CellCodec::TzInstant { unit } => {
             let instant = trimmed.split_whitespace().next().unwrap_or_default();
             scaled_seconds_i64(instant, unit)
                 .map(PlainValue::I64)
-                .map_err(|e| cell_error(s, "TIMESTAMP_TZ", e))
+                .map_err(|e| cell_error("TIMESTAMP_TZ", e))
         }
         CellCodec::TzOffsetMinutes => {
-            let raw = trimmed
-                .split_whitespace()
+            let mut parts = trimmed.split_whitespace();
+            let raw = parts
                 .nth(1)
                 .and_then(|offset| offset.parse::<i32>().ok())
-                .ok_or_else(|| cell_error(s, "TIMESTAMP_TZ offset", "missing `<offset+1440>`"))?;
-            let minutes = raw - 1440;
-            if !(-1440..=1440).contains(&minutes) {
-                return Err(cell_error(s, "TIMESTAMP_TZ offset", "outside ±24h"));
+                .ok_or_else(|| cell_error("TIMESTAMP_TZ offset", "expected an encoded offset"))?;
+            if parts.next().is_some() || !(0..=2880).contains(&raw) {
+                return Err(cell_error("TIMESTAMP_TZ offset", "invalid offset"));
             }
-            Ok(PlainValue::I32(minutes))
+            Ok(PlainValue::I32(raw - 1440))
         }
     }
 }
@@ -1560,42 +1565,30 @@ fn format_scaled(unscaled: i128, scale: u32) -> String {
 
 /// Howard Hinnant's algorithm for converting civil date to days since 1970-01-01.
 fn parse_iso_date_to_days(s: &str) -> Option<i32> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 3 {
+    // Split from the right so that negative years emitted by the reader
+    // remain representable. Check the calendar before applying the formula:
+    // days_from_civil alone would normalize an impossible date into another.
+    let mut parts = s.rsplitn(3, '-');
+    let day = parts.next()?.parse::<u32>().ok()?;
+    let month = parts.next()?.parse::<u32>().ok()?;
+    let year = i64::from(parts.next()?.parse::<i32>().ok()?);
+    let last_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) {
         return None;
     }
-    let y = parts[0].parse::<i32>().ok()?;
-    let m = parts[1].parse::<u32>().ok()?;
-    let d = parts[2].parse::<u32>().ok()?;
-    Some(days_from_civil(y, m, d))
-}
-
-fn days_from_civil(mut y: i32, mut m: u32, d: u32) -> i32 {
-    if m <= 2 {
-        y -= 1;
-        m += 9;
-    } else {
-        m -= 3;
-    }
-    let era = (if y >= 0 { y } else { y - 399 }) / 400;
-    let yoe = (y - era * 400) as u32;
-    let doy = (153 * m + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + (doe as i32) - 719468
-}
-
-fn civil_from_days(z: i32) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 142400) / 365;
-    let y = yoe as i32 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+    let year = year - i64::from(month <= 2);
+    let month = if month <= 2 { month + 9 } else { month - 3 };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + i64::from(doy);
+    i32::try_from(era * 146_097 + doe - 719_468).ok()
 }
 
 // ─── Thrift PageHeader & FileMetaData Serializers ────────────────────────────
@@ -2902,8 +2895,7 @@ impl PlainCursor<'_> {
                 let days = i32::try_from(integer).map_err(|_| ExportError::Sink {
                     message: "DATE value outside the INT32 range".to_owned(),
                 })?;
-                let (y, m, d) = civil_from_days(days);
-                format!("{y:04}-{m:02}-{d:02}")
+                franken_snowflake_core::typed::format_epoch_day(i64::from(days))
             }
             CellCodec::TimeOfDay { unit }
             | CellCodec::Epoch { unit }

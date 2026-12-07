@@ -434,6 +434,75 @@ fn test_lossy_values_are_refused_not_rounded() {
     assert_eq!(re_read.partitions[0].rows[0][0].as_deref(), Some("1.50"));
 }
 
+#[test]
+fn parquet_dates_round_trip_century_boundaries_and_the_full_physical_range() {
+    let dates = [
+        ("-2147483648", "-5877641-06-23"),
+        ("-0001-03-01", "-0001-03-01"),
+        ("0000-02-29", "0000-02-29"),
+        ("1600-02-29", "1600-02-29"),
+        ("1900-03-01", "1900-03-01"),
+        ("2000-02-29", "2000-02-29"),
+        ("2024-02-29", "2024-02-29"),
+        ("2100-03-01", "2100-03-01"),
+        ("2147483647", "5881580-07-11"),
+    ];
+    let rows = dates
+        .iter()
+        .map(|(wire, _)| vec![Some((*wire).to_owned())])
+        .collect();
+    let input = LocalExportInput::new(
+        vec![ExportColumn::new("day", "DATE")],
+        vec![ResultPartition::new(0, rows)],
+    );
+    let artifact = export_parquet(&input, "dates.parquet", 1, None).expect("date export");
+    let read = read_parquet_records(&artifact.bytes).expect("date readback");
+    for (row, (_, expected)) in read.partitions[0].rows.iter().zip(dates) {
+        assert_eq!(row[0].as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn parquet_invalid_values_fail_closed_without_disclosing_cell_contents() {
+    use franken_snowflake_export::parquet::StreamingParquetExport;
+
+    let marker = "private-medical-result";
+    for (kind, wire) in [
+        ("fixed", marker),
+        ("binary", marker),
+        ("float", marker),
+        ("TIME(9)", "86400.000000000"),
+        ("TIME(6)", "-0.000001"),
+        ("TIMESTAMP_TZ", "1 -2147483648"),
+        ("TIMESTAMP_TZ", "1 1440 private-medical-result"),
+        ("DATE", "2025-02-29"),
+        ("DATE", "2025-00-00"),
+        ("DATE", "1900-02-29"),
+        ("DATE", "2147483647-12-31"),
+        ("VARIANT", r#"{"private-medical-result":}"#),
+    ] {
+        let rows = [vec![Some(wire.to_owned())]];
+        for raw in [false, true] {
+            let mut writer = StreamingParquetExport::new(
+                vec![ExportColumn::new("value", kind)],
+                Vec::new(),
+                ParquetWriterOptions::default(),
+            )
+            .expect("open writer");
+            let write = if raw {
+                writer.write_raw_partition(&serde_json::to_vec(&rows).expect("wire rows"))
+            } else {
+                writer.write_rows(&rows)
+            };
+            let err = write.expect_err("invalid logical value accepted");
+            assert!(err.to_string().contains("without loss"));
+            assert!(!format!("{err} {err:?}").contains(wire));
+            assert!(!format!("{err} {err:?}").contains(marker));
+            assert!(writer.finish("invalid.parquet", 1).is_err());
+        }
+    }
+}
+
 /// Locate `uv` on PATH (then `$HOME/.local/bin`). `None` when absent.
 fn find_uv() -> Option<std::path::PathBuf> {
     let on_path = std::env::var_os("PATH").and_then(|path| {

@@ -271,7 +271,7 @@ impl ColumnCodec {
                 let days = wire.parse::<i64>().map_err(|_| TypedCellError {
                     reason: "not a day count",
                 })?;
-                Ok(Value::String(format_date(i128::from(days))))
+                Ok(Value::String(format_epoch_day(days)))
             }
             JsonRepr::Time => {
                 let nanos = parse_epoch_nanos(wire)?;
@@ -562,6 +562,12 @@ fn format_time_of_day(nanos: i128) -> String {
         (seconds / 60) % 60,
         seconds % 60
     )
+}
+
+/// Render a Snowflake or Parquet epoch-day count as an ISO calendar date.
+#[must_use]
+pub fn format_epoch_day(days: i64) -> String {
+    format_date(i128::from(days))
 }
 
 /// `"YYYY-MM-DD"` for days since 1970-01-01 (proleptic Gregorian; years
