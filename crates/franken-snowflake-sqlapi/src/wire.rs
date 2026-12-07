@@ -440,6 +440,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_numbers_keep_their_wire_precision() -> Result<(), String> {
+        let numbers = "[18446744073709551615,12345678901234567890123456789012345678,0.1234567890123456789012345678]";
+        for kind in ["VARIANT", "OBJECT", "ARRAY"] {
+            let input = if kind == "ARRAY" {
+                numbers.to_owned()
+            } else {
+                format!(r#"{{"numbers":{numbers}}}"#)
+            };
+            let CellValue::Json(value) =
+                decode_cell(Some(&input), &col(kind)).map_err(|e| e.to_string())?
+            else {
+                return Err(format!("expected a JSON cell for {kind}"));
+            };
+            assert_eq!(value.to_string(), input);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn variant_preserves_embedded_json() -> Result<(), String> {
         let value =
             decode_cell(Some(r#"{"k":[1,2]}"#), &col("VARIANT")).map_err(|e| e.to_string())?;

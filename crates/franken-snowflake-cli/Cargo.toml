@@ -101,7 +101,7 @@ asupersync = { workspace = true, optional = true }
 # safe flag API; already in the graph through asupersync.
 signal-hook = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 # SHA-256 of the running executable for `capabilities --with-exe-hash` (bead H1);
 # already in the graph through franken-snowflake-auth.
 sha2 = "0.11"

@@ -405,11 +405,15 @@ fn number_is_exact(token: &str) -> bool {
     let Some(round_trip) = parsed.as_f64().and_then(serde_json::Number::from_f64) else {
         return false;
     };
-    match (
-        decimal_identity(token),
-        decimal_identity(&round_trip.to_string()),
-    ) {
-        (Some(original), Some(rendered)) => original == rendered,
+    same_decimal_value(token, &round_trip.to_string())
+}
+
+/// Compare decimal number text exactly across output encodings. Exponent and
+/// trailing-zero spelling can differ without changing the numeric value.
+#[must_use]
+pub fn same_decimal_value(left: &str, right: &str) -> bool {
+    match (decimal_identity(left), decimal_identity(right)) {
+        (Some(left), Some(right)) => left == right,
         _ => false,
     }
 }

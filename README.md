@@ -433,7 +433,7 @@ Read commands default to `--json`. Pass `--toon` for the alternate TOON
 encoding (available when the default `toon` feature is compiled in); a payload
 holding a control character TOON cannot escape (Snowflake names, comments and
 cells are data and can carry terminal escapes) is printed as JSON instead, with
-a note on stderr. No output mode writes a raw control character: JSON escapes
+a note on stderr. The same fallback preserves numbers that TOON would round, including large integer identifiers. No output mode writes a raw control character: JSON escapes
 them, and `--mermaid`/`--svg` show them as visible symbols. The CLI never
 colors its output, so `--no-color` is accepted and ignored. There is no `--version` flag; the compiled version and
 feature set are reported inside the `capabilities` and `onboard` envelopes.

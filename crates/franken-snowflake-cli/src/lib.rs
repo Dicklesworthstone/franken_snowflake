@@ -308,7 +308,7 @@ enum Json {
     Null,
     Bool(bool),
     Number(i64),
-    Float(f64),
+    ExactNumber(serde_json::Number),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -323,10 +323,7 @@ impl Json {
             serde_json::Value::Bool(value) => Self::Bool(value),
             serde_json::Value::Number(number) => match number.as_i64() {
                 Some(value) => Self::Number(value),
-                None => match number.as_u64().and_then(|value| i64::try_from(value).ok()) {
-                    Some(value) => Self::Number(value),
-                    None => Self::Float(number.as_f64().unwrap_or(0.0)),
-                },
+                None => Self::ExactNumber(number),
             },
             serde_json::Value::String(value) => Self::String(value),
             serde_json::Value::Array(values) => {
@@ -2811,7 +2808,7 @@ fn redact_json_values(values: &mut [Json]) -> bool {
 
 fn redact_json_value(value: &mut Json) -> bool {
     match value {
-        Json::Null | Json::Bool(_) | Json::Number(_) | Json::Float(_) => false,
+        Json::Null | Json::Bool(_) | Json::Number(_) | Json::ExactNumber(_) => false,
         Json::String(value) => redact_string(value),
         Json::Array(values) => {
             let mut changed = false;
@@ -7452,7 +7449,7 @@ fn has_control_toon_cannot_escape(value: &Json) -> bool {
         Json::Object(entries) => entries
             .iter()
             .any(|(key, item)| unescapable(key) || has_control_toon_cannot_escape(item)),
-        Json::Null | Json::Bool(_) | Json::Number(_) | Json::Float(_) => false,
+        Json::Null | Json::Bool(_) | Json::Number(_) | Json::ExactNumber(_) => false,
     }
 }
 
@@ -7466,13 +7463,7 @@ fn render_json_into(value: &Json, out: &mut String) {
         Json::Null => out.push_str("null"),
         Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         Json::Number(value) => out.push_str(&value.to_string()),
-        Json::Float(value) => {
-            if value.is_finite() {
-                out.push_str(&value.to_string());
-            } else {
-                out.push_str("null");
-            }
-        }
+        Json::ExactNumber(value) => out.push_str(&value.to_string()),
         Json::String(value) => {
             out.push('"');
             out.push_str(&escape_json_string(value));
@@ -7522,8 +7513,16 @@ fn escape_json_string(value: &str) -> String {
 
 #[cfg(feature = "toon")]
 fn render_toon(value: &Json) -> String {
+    let Some(payload) = toon_json_value(value) else {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "--toon: a number cannot be represented exactly in TOON; printed as JSON"
+        );
+        return render_json(value);
+    };
     toon::encode(
-        toon_json_value(value),
+        payload,
         Some(toon::EncodeOptions {
             indent: Some(1),
             delimiter: None,
@@ -7726,29 +7725,43 @@ fn output_mode_usage() -> &'static str {
 }
 
 #[cfg(feature = "toon")]
-fn toon_json_value(value: &Json) -> toon::JsonValue {
-    match value {
-        Json::Null => toon::JsonValue::Primitive(toon::StringOrNumberOrBoolOrNull::Null),
-        Json::Bool(value) => {
-            toon::JsonValue::Primitive(toon::StringOrNumberOrBoolOrNull::Bool(*value))
+fn exact_toon_number(number: &serde_json::Number) -> Option<f64> {
+    let value = number.as_f64()?;
+    let encoded = toon::encode::primitives::encode_primitive(
+        &toon::StringOrNumberOrBoolOrNull::Number(value),
+        ',',
+    );
+    franken_snowflake_core::typed::same_decimal_value(&number.to_string(), &encoded)
+        .then_some(value)
+}
+
+#[cfg(feature = "toon")]
+fn toon_json_value(value: &Json) -> Option<toon::JsonValue> {
+    use toon::{JsonValue, StringOrNumberOrBoolOrNull as Primitive};
+    Some(match value {
+        Json::Null => JsonValue::Primitive(Primitive::Null),
+        Json::Bool(value) => JsonValue::Primitive(Primitive::Bool(*value)),
+        // Every integer in this range survives binary64 conversion exactly.
+        Json::Number(value) if value.unsigned_abs() <= 1_u64 << 53 => {
+            JsonValue::Primitive(Primitive::Number(*value as f64))
         }
-        Json::Number(value) => {
-            toon::JsonValue::Primitive(toon::StringOrNumberOrBoolOrNull::Number(*value as f64))
+        Json::Number(value) => JsonValue::Primitive(Primitive::Number(exact_toon_number(
+            &serde_json::Number::from(*value),
+        )?)),
+        Json::ExactNumber(value) => {
+            JsonValue::Primitive(Primitive::Number(exact_toon_number(value)?))
         }
-        Json::Float(value) => {
-            toon::JsonValue::Primitive(toon::StringOrNumberOrBoolOrNull::Number(*value))
+        Json::String(value) => JsonValue::Primitive(Primitive::String(value.clone())),
+        Json::Array(values) => {
+            JsonValue::Array(values.iter().map(toon_json_value).collect::<Option<_>>()?)
         }
-        Json::String(value) => {
-            toon::JsonValue::Primitive(toon::StringOrNumberOrBoolOrNull::String(value.clone()))
-        }
-        Json::Array(values) => toon::JsonValue::Array(values.iter().map(toon_json_value).collect()),
-        Json::Object(entries) => toon::JsonValue::Object(
+        Json::Object(entries) => JsonValue::Object(
             entries
                 .iter()
-                .map(|(key, value)| (key.clone(), toon_json_value(value)))
-                .collect(),
+                .map(|(key, value)| Some((key.clone(), toon_json_value(value)?)))
+                .collect::<Option<_>>()?,
         ),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -9201,6 +9214,27 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn numeric_envelopes_preserve_nested_identifiers_and_decimals() -> Result<(), serde_json::Error>
+    {
+        let source = r#"{"rows":[[18446744073709551615,12345678901234567890123456789012345678,0.1234567890123456789012345678,1e-400,1e400]]}"#;
+        let original: serde_json::Value = serde_json::from_str(source)?;
+        let envelope = Json::from_value(&original);
+        assert_eq!(render_json(&envelope), original.to_string());
+        #[cfg(feature = "toon")]
+        {
+            assert_eq!(render_toon_payload(&envelope), render_json(&envelope));
+            let large_id = Json::Number(9_007_199_254_740_993);
+            assert!(toon_json_value(&large_id).is_none());
+            for number in ["9007199254740992", "1.2500", "2.5e-3"] {
+                assert!(
+                    toon_json_value(&Json::from_serde(serde_json::from_str(number)?)).is_some()
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "toon")]
     #[test]
     fn toon_renderer_uses_same_envelope_keys() {
@@ -9228,7 +9262,7 @@ mod tests {
             }),
         )
         .map_err(|e| format!("{e:?}"))?;
-        assert_eq!(decoded, toon_json_value(&envelope));
+        assert_eq!(Some(decoded), toon_json_value(&envelope));
         Ok(())
     }
 
