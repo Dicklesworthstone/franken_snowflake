@@ -789,6 +789,7 @@ mod fastmcp_surface {
                             "Filter by exact command id, for example query.submit.",
                             false,
                         ),
+                        ParamSpec::string("statement_handle", "Restrict this profile's history to one exact Snowflake statement handle.", false),
                         ParamSpec::bounded_integer("limit", "Maximum recent receipts.", 1, 100, 20),
                     ],
                     tags: &["receipt", "offline"],
@@ -1172,7 +1173,7 @@ mod fastmcp_surface {
                 }
                 Self::ReceiptList => {
                     let mut args = vec!["receipt".to_owned(), "list".to_owned()];
-                    for (key, flag) in [("profile", "--profile"), ("command_id", "--command-id")] {
+                    for (key, flag) in [("profile", "--profile"), ("command_id", "--command-id"), ("statement_handle", "--statement-handle")] {
                         if let Some(value) = optional_string(arguments, key)? {
                             args.push(format!("{flag}={value}"));
                         }

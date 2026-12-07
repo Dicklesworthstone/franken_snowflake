@@ -34,6 +34,7 @@ use crate::{
     CompactionReport, CostHistoryRecord, DatasetManifestRecord, ExportRecord, InMemoryCache,
     OfflineReplayBundleRecord, PartitionMetadataRecord, ProfileRecord, QueryPlanRecord,
     QueryReceiptRecord, ReceiptHistory, ReceiptSummary, RetentionPolicy, SchemaVersion,
+    StatementReceiptHistory,
 };
 
 /// Log-line format version. Bump only with a migration path.
@@ -556,9 +557,21 @@ impl ReceiptHistory for FileCache {
         command_id: Option<&str>,
         limit: u8,
     ) -> CacheResult<Vec<ReceiptSummary>> {
+        self.matching_receipts(profile_id, command_id, None, limit)
+    }
+}
+
+impl StatementReceiptHistory for FileCache {
+    fn matching_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        statement_handle: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>> {
         self.with_read(|| {
             self.ensure_table_loaded(Table::QueryReceipts)?;
-            self.inner.recent_receipts(profile_id, command_id, limit)
+            self.inner.matching_receipts(profile_id, command_id, statement_handle, limit)
         })
     }
 }

@@ -198,6 +198,7 @@ enum Command {    Help,
     ReceiptList {
         profile: String,
         command_id: Option<String>,
+        statement_handle: Option<String>,
         limit: u8,
     },
     ReceiptShow {
@@ -707,7 +708,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "receipt.list",
-        invocation: "franken-snowflake receipt list --profile <profile> [--command-id <id>] [--limit <n>] --json",
+        invocation: "franken-snowflake receipt list --profile <profile> [--command-id <id>] [--statement-handle <handle>] [--limit <n>] --json",
         output_contract_id: "fsnow.receipt.list.v1",
         description: "Recover recent receipt hashes and statement handles from one profile's local history, newest first.",
         read_only: true,
@@ -1584,7 +1585,13 @@ fn parse_receipt(args: &[String], output: OutputFormat) -> Result<Command, Outco
             .ok_or_else(|| {
                 invalid("Receipt list --limit must be an integer from 1 through 100.")
             })?;
+        let statement_handle = value_after(args, "--statement-handle");
+        if let Some(handle) = &statement_handle {
+            query_options::validate_statement_handle(handle)
+                .map_err(|_| invalid("Invalid statement handle for receipt history."))?;
+        }
         return Ok(Command::ReceiptList {
+            statement_handle,
             profile,
             command_id: value_after(args, "--command-id"),
             limit,
@@ -2206,12 +2213,14 @@ fn dispatch(invocation: Invocation) -> Outcome {
         Command::ReceiptList {
             profile,
             command_id,
+            statement_handle,
             limit,
         } => catalog_surface::receipt_list_outcome(
             invocation.output,
             request_id,
             profile,
             command_id,
+            statement_handle,
             limit,
         ),
         Command::ReceiptShow { selector } => {
@@ -3650,6 +3659,10 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "string",
                 false,
                 "Filter by exact command id, for example query.submit (--command-id)",
+            ),
+            input(
+                "statement_handle", "string", false,
+                "Only receipts recording this exact Snowflake statement handle (--statement-handle)",
             ),
             input(
                 "limit",
@@ -7223,6 +7236,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--bindings-env"
             | "--column"
             | "--command-id"
+            | "--statement-handle"
             | "--trace-id"
             | "--compression"
             | "--confirm"

@@ -3223,6 +3223,7 @@ pub(crate) fn receipt_list_outcome(
     request_id: String,
     profile: String,
     command_id: Option<String>,
+    statement_handle: Option<String>,
     limit: u8,
 ) -> Outcome {
     const ID: &str = "receipt.list";
@@ -3233,7 +3234,7 @@ pub(crate) fn receipt_list_outcome(
     };
     let receipts = match store
         .cache
-        .recent_receipts(&profile, command_id.as_deref(), limit)
+        .matching_receipts(&profile, command_id.as_deref(), statement_handle.as_deref(), limit)
     {
         Ok(receipts) => receipts,
         Err(error) => return cache_error(format, ID, CONTRACT, request_id, Some(profile), &error),
@@ -3247,6 +3248,7 @@ pub(crate) fn receipt_list_outcome(
         json_object(vec![
             ("receipts", Json::from_value(&receipts)),
             ("command_id_filter", option_json(command_id)),
+            ("statement_handle_filter", option_json(statement_handle)),
             ("limit", Json::Number(i64::from(limit))),
         ]),
     );

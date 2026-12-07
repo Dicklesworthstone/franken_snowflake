@@ -664,6 +664,18 @@ pub trait ReceiptTraceLookup: ReceiptHistory {
     fn receipt_ids_for_trace(&self, trace_id: &str) -> CacheResult<Vec<String>>;
 }
 
+/// Profile-scoped receipt history with optional statement-handle matching.
+pub trait StatementReceiptHistory: ReceiptTraceLookup {
+    /// Newest first. Both optional filters apply before the result limit.
+    fn matching_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        statement_handle: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>>;
+}
+
 /// Summary of an on-disk store compaction pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -826,10 +838,24 @@ impl ReceiptHistory for InMemoryCache {
         command_id: Option<&str>,
         limit: u8,
     ) -> CacheResult<Vec<ReceiptSummary>> {
+        self.matching_receipts(profile_id, command_id, None, limit)
+    }
+}
+
+impl StatementReceiptHistory for InMemoryCache {
+    fn matching_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        statement_handle: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>> {
         let receipts = self.query_receipts.borrow();
         let mut newest = BTreeMap::new();
         for record in receipts.values().filter(|record| {
-            record.profile_id == profile_id && command_id.is_none_or(|id| record.command_id == id)
+            record.profile_id == profile_id
+                && command_id.is_none_or(|id| record.command_id == id)
+                && statement_handle.is_none_or(|handle| record.statement_handle.as_deref() == Some(handle))
         }) {
             newest.insert((record.created_at_ms, &record.receipt_id), record);
             if newest.len() > usize::from(limit) {
@@ -1252,12 +1278,34 @@ impl ReceiptHistory for FrankenSqliteCache {
         command_id: Option<&str>,
         limit: u8,
     ) -> CacheResult<Vec<ReceiptSummary>> {
-        let rows = self.query(
-            "SELECT receipt_id, command_id, trace_id, receipt_state, outcome_kind, statement_handle, created_at_ms \
-             FROM query_receipts WHERE profile_id = ?1 AND (?2 IS NULL OR command_id = ?2) \
-             ORDER BY created_at_ms DESC, receipt_id DESC LIMIT ?3",
-            &[Value::Text(profile_id.to_owned()), opt_text(command_id.map(str::to_owned)), Value::BigInt(i64::from(limit))],
-        )?;
+        self.matching_receipts(profile_id, command_id, None, limit)
+    }
+}
+
+#[cfg(feature = "frankensqlite")]
+impl StatementReceiptHistory for FrankenSqliteCache {
+    fn matching_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        statement_handle: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>> {
+        let projection = "SELECT receipt_id, command_id, trace_id, receipt_state, outcome_kind, statement_handle, created_at_ms \
+                          FROM query_receipts WHERE profile_id = ?1 AND (?2 IS NULL OR command_id = ?2)";
+        let ordering = "ORDER BY created_at_ms DESC, receipt_id DESC LIMIT ?3";
+        let mut params = vec![
+            Value::Text(profile_id.to_owned()),
+            opt_text(command_id.map(str::to_owned)),
+            Value::BigInt(i64::from(limit)),
+        ];
+        let sql = if let Some(handle) = statement_handle {
+            params.push(Value::Text(handle.to_owned()));
+            format!("{projection} AND statement_handle = ?4 {ordering}")
+        } else {
+            format!("{projection} {ordering}")
+        };
+        let rows = self.query(&sql, &params)?;
         rows.iter()
             .map(|row| {
                 Ok(ReceiptSummary {
@@ -2806,7 +2854,7 @@ mod tests {
         }
     }
 
-    fn check_receipt_history(cache: &dyn ReceiptTraceLookup) -> CacheResult<()> {
+    fn check_receipt_history(cache: &dyn StatementReceiptHistory) -> CacheResult<()> {
         for (id, profile, command, time) in [
             ("old", "alpha", "query.submit", 1),
             ("x", "alpha", "query.submit", 2),
@@ -2817,9 +2865,28 @@ mod tests {
             let mut record = sample_receipt(id, "plan", time, "ok");
             record.profile_id = profile.to_owned();
             record.command_id = command.to_owned();
+            record.statement_handle = Some(if id == "recent" { "other" } else { "target" }.to_owned());
             record.trace_id = if id == "old" || id == "private" { "shared" } else { id }.to_owned();
             cache.append_query_receipt(record)?;
         }
+        assert_eq!(
+            cache
+                .matching_receipts("alpha", None, Some("target"), 2)?
+                .iter()
+                .map(|r| r.receipt_id.as_str())
+                .collect::<Vec<_>>(),
+            ["y", "x"]
+        );
+        assert!(
+            cache
+                .matching_receipts("alpha", Some("query.fetch"), Some("target"), 10)?
+                .is_empty()
+        );
+        assert!(
+            cache
+                .matching_receipts("beta", None, Some("other"), 10)?
+                .is_empty()
+        );
         assert_eq!(cache.receipt_ids_for_trace("x")?, ["x"]);
         assert_eq!(cache.receipt_ids_for_trace("shared")?, ["old", "private"]);
         assert!(cache.receipt_ids_for_trace("SHARED")?.is_empty());
@@ -2839,6 +2906,42 @@ mod tests {
             ["recent", "y", "x", "old"]
         );
         assert!(cache.recent_receipts("missing", None, 20)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn statement_history_preserves_earlier_receipts_amid_unrelated_work() -> CacheResult<()> {
+        let cache = InMemoryCache::new();
+        for (id, command, state, time) in [
+            ("accepted", "query.submit", "submitted", 1),
+            ("poll", "query.status", "running", 2),
+            ("fetched", "query.fetch", "completed", 3),
+        ] {
+            let mut record = sample_receipt(id, "plan", time, "ok");
+            record.profile_id = "profile".to_owned();
+            record.statement_handle = Some("handle".to_owned());
+            record.command_id = command.to_owned();
+            record.receipt_state = state.to_owned();
+            cache.append_query_receipt(record)?;
+        }
+        for time in 4..110 {
+            let mut record = sample_receipt(&format!("other-{time}"), "plan", time, "ok");
+            record.profile_id = "profile".to_owned();
+            record.statement_handle = Some("unrelated".to_owned());
+            cache.append_query_receipt(record)?;
+        }
+        let history = cache.matching_receipts("profile", None, Some("handle"), 3)?;
+        assert_eq!(
+            history
+                .iter()
+                .map(|s| (s.command_id.as_str(), s.receipt_state.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("query.fetch", "completed"),
+                ("query.status", "running"),
+                ("query.submit", "submitted")
+            ]
+        );
         Ok(())
     }
 

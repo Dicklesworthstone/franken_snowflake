@@ -1214,6 +1214,31 @@ fn receipt_list_recovers_a_submitted_handle_without_its_receipt_hash() {
         ambiguous.json()["error"]["evidence"][0]["receipt_ids"],
         serde_json::json!(candidates)
     );
+    let history = h
+        .run(&[
+            "receipt",
+            "list",
+            "--profile",
+            "history",
+            "--statement-handle=accepted-handle",
+        ])
+        .json();
+    assert_eq!(history["data"]["receipts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        history["data"]["statement_handle_filter"],
+        "accepted-handle"
+    );
+    assert_eq!(
+        h.run(&[
+            "receipt",
+            "list",
+            "--profile",
+            "history",
+            "--statement-handle=unrelated"
+        ])
+        .json()["data"]["receipts"],
+        serde_json::json!([])
+    );
     let empty = h.run(&["receipt", "list", "--profile", "other"]);
     assert_eq!(empty.exit, 0);
     assert_eq!(empty.json()["data"]["receipts"], serde_json::json!([]));
