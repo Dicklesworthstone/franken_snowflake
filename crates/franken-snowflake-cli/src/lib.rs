@@ -142,6 +142,7 @@ enum Command {    Help,
     },
     DatasetProfile {
         dataset_id: String,
+        columns: Vec<String>,
         execute: bool,
     },
     DatasetValidateManifest,
@@ -568,7 +569,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "dataset.profile",
-        invocation: "franken-snowflake dataset profile <dataset-id> [--execute] --json",
+        invocation: "franken-snowflake dataset profile <dataset-id> [--columns <json>] [--execute] --json",
         output_contract_id: "fsnow.dataset.profile.v1",
         description: "Plan pushed-down APPROX_COUNT_DISTINCT / null-count / min-max profiling for a dataset from the local store; --execute runs it live.",
         read_only: true,
@@ -1368,6 +1369,19 @@ fn parse_dataset(args: &[String], output: OutputFormat) -> Result<Command, Outco
         Some("profile") => match args.get(2) {
             Some(dataset_id) => Ok(Command::DatasetProfile {
                 dataset_id: dataset_id.clone(),
+                columns: catalog_surface::parse_profile_columns(
+                    value_after(args, "--columns").as_deref(),
+                )
+                .map_err(|message| {
+                    usage_error(
+                        output,
+                        "dataset.profile",
+                        "fsnow.dataset.profile.v1",
+                        &message,
+                        vec![],
+                        vec![],
+                    )
+                })?,
                 execute: has_flag(args, "--execute"),
             }),
             None => Err(usage_error(
@@ -2137,8 +2151,9 @@ fn dispatch(invocation: Invocation) -> Outcome {
         }
         Command::DatasetProfile {
             dataset_id,
+            columns,
             execute,
-        } => dataset_profile_dispatch(invocation.output, request_id, dataset_id, execute),
+        } => dataset_profile_dispatch(invocation.output, request_id, dataset_id, &columns, execute),
         Command::DatasetValidateManifest => {
             catalog_surface::validate_manifest_outcome(invocation.output, request_id)
         }
@@ -3379,6 +3394,12 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "string",
                 true,
                 "positional: dataset id from catalog scan",
+            ),
+            input(
+                "columns",
+                "string",
+                false,
+                "Optional JSON array naming up to 50 catalog columns to profile (--columns)",
             ),
             input(
                 "execute",
@@ -6775,9 +6796,10 @@ fn dataset_profile_dispatch(
     format: OutputFormat,
     request_id: String,
     dataset_id: String,
+    columns: &[String],
     execute: bool,
 ) -> Outcome {
-    catalog_surface::dataset_profile_plan_outcome(format, request_id, dataset_id, execute)
+    catalog_surface::dataset_profile_plan_outcome(format, request_id, dataset_id, columns, execute)
 }
 
 #[cfg(feature = "live")]
@@ -6785,12 +6807,15 @@ fn dataset_profile_dispatch(
     format: OutputFormat,
     request_id: String,
     dataset_id: String,
+    columns: &[String],
     execute: bool,
 ) -> Outcome {
     if execute {
-        live::dataset_profile_execute_outcome(format, request_id, dataset_id)
+        live::dataset_profile_execute_outcome(format, request_id, dataset_id, columns)
     } else {
-        catalog_surface::dataset_profile_plan_outcome(format, request_id, dataset_id, false)
+        catalog_surface::dataset_profile_plan_outcome(
+            format, request_id, dataset_id, columns, false,
+        )
     }
 }
 
@@ -7238,6 +7263,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--command-id"
             | "--statement-handle"
             | "--trace-id"
+            | "--columns"
             | "--compression"
             | "--confirm"
             | "--database"

@@ -686,6 +686,11 @@ mod fastmcp_surface {
                     read_only: true,
                     params: vec![
                         ParamSpec::string("dataset_id", "Dataset identifier to profile.", true),
+                        ParamSpec::string(
+                            "columns",
+                            "JSON array of up to 50 exact catalog column names, including columns beyond the default first 50.",
+                            false,
+                        ),
                         ParamSpec::boolean(
                             "execute",
                             "Set true to execute the profiling statement live (needs credentials).",
@@ -1140,6 +1145,9 @@ mod fastmcp_surface {
                         "profile".to_string(),
                         required_string(arguments, "dataset_id")?,
                     ];
+                    if let Some(columns) = optional_string(arguments, "columns")? {
+                        args.extend(["--columns".to_owned(), columns]);
+                    }
                     if optional_bool(arguments, "execute")?.unwrap_or(false) {
                         args.push("--execute".to_string());
                     }

@@ -550,7 +550,7 @@ fsnow catalog graph demo-prod --database ANALYTICS --schema PUBLIC --svg
 | Command | What it does |
 |---|---|
 | `fsnow dataset inspect <dataset-id> --json` | Return the dataset manifest (roles, limits, row/byte hints), its column catalog (with column tags), its primary key and relations, and the operator catalog from the local store |
-| `fsnow dataset profile <dataset-id> [--execute] --json` | Build the pushed-down `APPROX_COUNT_DISTINCT` / null-count / min-max profiling statement; `--execute` runs it live and returns the stats |
+| `fsnow dataset profile <dataset-id> [--columns <json>] [--execute] --json` | Build the pushed-down distinct-count, null-count and min/max profiling statement. The default profiles the first 50 columns. Use `--columns '["AMOUNT","TAX"]'` to profile up to 50 named columns anywhere in a wide table. `--execute` runs the selection live |
 | `fsnow dataset validate-manifest --json` | Parse the dataset manifest overlay and check each entry's fields against the datasets in the local store |
 | `fsnow dataset describe-operator <operator> --jsonschema` | Return the catalog entry and JSON Schema 2020-12 for one of the 11 filter operators (`eq neq lt lte gt gte between in is_null is_not_null contains`) |
 

@@ -688,6 +688,43 @@ fn dataset_submit_validates_source_and_selection_before_catalog_or_binding_reads
 }
 
 #[test]
+fn dataset_profile_compiles_only_the_requested_columns() {
+    let h = Harness::new("targeted-profile");
+    let dataset = "db_public_events_b3_profile";
+    h.seed_dataset(dataset);
+    let run = h.run(&[
+        "dataset",
+        "profile",
+        dataset,
+        "--columns",
+        r#"["value","EVENT_DATE"]"#,
+        "--json",
+    ]);
+    let result = assert_envelope(&run, "dataset.profile");
+    assert_eq!(run.exit, 0, "{result}");
+    assert_eq!(
+        result["data"]["profiled_columns"],
+        serde_json::json!(["VALUE", "EVENT_DATE"])
+    );
+    assert_eq!(result["data"]["skipped_columns"], serde_json::json!([]));
+    assert!(
+        result["safe_next_commands"][0]
+            .as_str()
+            .unwrap()
+            .contains("--columns")
+    );
+    let invalid = h.run(&[
+        "dataset",
+        "profile",
+        dataset,
+        "--columns",
+        r#"["VALUE","value"]"#,
+        "--json",
+    ]);
+    assert_eq!(invalid.exit, 64, "{}", invalid.stdout);
+}
+
+#[test]
 fn dataset_submit_preserves_the_persisted_plan_and_truthfully_refuses_without_transport() {
     let h = Harness::new("dataset-submit-context");
     let dataset_id = "db_public_events_b3_async_context";

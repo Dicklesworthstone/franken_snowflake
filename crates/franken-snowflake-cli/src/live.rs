@@ -2171,11 +2171,13 @@ pub fn dataset_profile_execute_outcome(
     format: OutputFormat,
     request_id: String,
     dataset_id: String,
+    requested: &[String],
 ) -> crate::Outcome {
-    let plan = match catalog_surface::resolve_profile_plan(format, &request_id, &dataset_id) {
-        Ok(plan) => plan,
-        Err(outcome) => return outcome,
-    };
+    let plan =
+        match catalog_surface::resolve_profile_plan(format, &request_id, &dataset_id, requested) {
+            Ok(plan) => plan,
+            Err(outcome) => return outcome,
+        };
     let fail = |error: &SnowflakeError| {
         failure_outcome(
             format,
@@ -2219,7 +2221,7 @@ pub fn dataset_profile_execute_outcome(
         &plan.sql,
         &rows,
         "dataset_profiled",
-        serde_json::json!({ "dataset_id": plan.dataset_id }),
+        serde_json::json!({ "dataset_id": plan.dataset_id, "profiled_columns": plan.profiled_columns }),
     );
     let stats: Vec<(String, Json)> = rows
         .rows
@@ -8353,6 +8355,7 @@ mod tests {
             OutputFormat::Json,
             "req-profile-1".to_owned(),
             dataset_id,
+            &[],
         ));
         assert_eq!(profile["ok"], true, "{profile}");
         assert_eq!(
@@ -8674,6 +8677,7 @@ mod tests {
                 OutputFormat::Json,
                 "bound-source-stats".to_owned(),
                 dataset_id.clone(),
+                &[],
             ));
             assert_eq!(stats["error"]["code"], "FSNOW-7002", "{stats}");
             assert!(

@@ -2239,6 +2239,49 @@ pub struct ProfilePlan {
     pub statement_timeout_seconds: u32,
 }
 
+/// Decode a bounded explicit selection before touching the store or the network.
+pub(super) fn parse_profile_columns(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let columns: Vec<String> = serde_json::from_str(raw)
+        .map_err(|err| format!("--columns requires a JSON array of catalog column names: {err}"))?;
+    if columns.is_empty()
+        || columns.len() > PROFILE_COLUMN_CAP
+        || columns.iter().any(String::is_empty)
+    {
+        return Err(format!(
+            "--columns requires 1..={PROFILE_COLUMN_CAP} nonempty catalog column names"
+        ));
+    }
+    Ok(columns)
+}
+
+fn profile_columns<'a>(
+    columns: &[&'a ColumnCatalogEntry],
+    requested: &[String],
+) -> Result<Vec<&'a ColumnCatalogEntry>, (String, Vec<String>)> {
+    if requested.is_empty() {
+        return Ok(columns.to_vec());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    requested
+        .iter()
+        .map(|name| {
+            let column =
+                franken_snowflake_catalog::predicate::resolve_column(name, columns.iter().copied())
+                    .map_err(|error| (error.message, error.did_you_mean))?;
+            if !seen.insert(&column.column) {
+                return Err((
+                    format!("--columns repeats catalog column {:?}", column.column),
+                    vec![],
+                ));
+            }
+            Ok(column)
+        })
+        .collect()
+}
+
 /// Build the profiling statement for a dataset. Columns beyond
 /// [`PROFILE_COLUMN_CAP`] are skipped (reported), and semi-structured or
 /// unknown-typed columns get null/distinct counts only.
@@ -2261,7 +2304,7 @@ pub fn build_profile_plan(
             alias("approx_distinct")
         ));
         select.push(format!(
-            "COUNT_IF({ident} IS NULL) AS {}",
+            "COUNT(*) - COUNT({ident}) AS {}",
             alias("null_count")
         ));
         if matches!(
@@ -2343,6 +2386,7 @@ pub fn resolve_profile_plan(
     format: OutputFormat,
     request_id: &str,
     dataset_id: &str,
+    requested: &[String],
 ) -> Result<ProfilePlan, Outcome> {
     let store = local_store::open_store().map_err(|error| {
         store_error(
@@ -2364,6 +2408,24 @@ pub fn resolve_profile_plan(
         )
     })?;
     let columns = stored.snapshot.columns_for_dataset(&stored.manifest.id);
+    let columns = profile_columns(&columns, requested).map_err(|(message, suggestions)| {
+        typed_error(
+            format,
+            "dataset.profile",
+            "fsnow.dataset.profile.v1",
+            request_id.to_owned(),
+            Some(stored.manifest.profile.clone()),
+            SnowflakeErrorCode::UsageError,
+            message,
+            vec![],
+            vec![format!(
+                "franken-snowflake dataset inspect {} --json",
+                crate::shell_argument(dataset_id)
+            )],
+            vec![],
+            suggestions,
+        )
+    })?;
     Ok(build_profile_plan(&stored.manifest, &columns))
 }
 
@@ -2372,9 +2434,10 @@ pub fn dataset_profile_plan_outcome(
     format: OutputFormat,
     request_id: String,
     dataset_id: String,
+    requested: &[String],
     execute_requested_but_unavailable: bool,
 ) -> Outcome {
-    let plan = match resolve_profile_plan(format, &request_id, &dataset_id) {
+    let plan = match resolve_profile_plan(format, &request_id, &dataset_id, requested) {
         Ok(plan) => plan,
         Err(outcome) => return outcome,
     };
@@ -2404,11 +2467,23 @@ pub fn dataset_profile_plan_outcome(
     envelope.data_source = DATA_SOURCE_CACHE;
     envelope.profile_id = Some(profile.clone());
     envelope.warnings = warnings;
-    envelope.safe_next_commands = vec![
-        format!("franken-snowflake dataset profile {dataset_id} --execute --json"),
+    let selection = if requested.is_empty() {
+        String::new()
+    } else {
         format!(
-            "franken-snowflake query run --profile {profile} --sql \"{}\" --json",
-            plan.sql
+            " --columns {}",
+            crate::shell_argument(&serde_json::json!(&plan.profiled_columns).to_string())
+        )
+    };
+    envelope.safe_next_commands = vec![
+        format!(
+            "franken-snowflake dataset profile {}{selection} --execute --json",
+            crate::shell_argument(&dataset_id)
+        ),
+        format!(
+            "franken-snowflake query run --profile {} --sql {} --json",
+            crate::shell_argument(&profile),
+            crate::shell_argument(&plan.sql)
         ),
     ];
     Outcome {
@@ -3546,6 +3621,56 @@ mod dataset_identity_tests {
             fields: Vec::new(),
         });
         snapshot
+    }
+
+    #[test]
+    fn targeted_profiles_include_late_columns_and_preserve_exact_names() -> Result<(), String> {
+        let snap = fixture_snapshot("demo", "wide");
+        let manifest = &snap.datasets[0];
+        let mut columns = (0..=PROFILE_COLUMN_CAP)
+            .map(|i| ColumnCatalogEntry {
+                dataset_id: manifest.id.clone(),
+                database: manifest.database.clone(),
+                schema: manifest.schema.clone(),
+                object: manifest.object.clone(),
+                column: format!("C{i}"),
+                ordinal: (i + 1) as u32,
+                snowflake_type: "NUMBER".into(),
+                dtype_class: DtypeClass::Number,
+                nullable: true,
+                precision: None,
+                scale: None,
+                length: None,
+                aliases: vec![],
+                comment: None,
+                tags: vec![],
+                provenance: None,
+            })
+            .collect::<Vec<_>>();
+        columns[PROFILE_COLUMN_CAP].column = r#"Net, "USD""#.into();
+        let refs: Vec<_> = columns.iter().collect();
+        let default = build_profile_plan(manifest, &refs);
+        assert_eq!(default.skipped_columns, [r#"Net, "USD""#]);
+        let names = parse_profile_columns(Some(r#"["Net, \"USD\"","c2"]"#))?;
+        let chosen = profile_columns(&refs, &names).map_err(|(message, _)| message)?;
+        let plan = build_profile_plan(manifest, &chosen);
+        assert_eq!(plan.profiled_columns, [r#"Net, "USD""#, "C2"]);
+        assert!(plan.skipped_columns.is_empty());
+        assert!(plan.sql.contains(r#"COUNT(*) - COUNT("Net, ""USD""")"#));
+        assert!(!plan.sql.contains(r#""C0""#));
+        assert!(profile_columns(&refs, &["C1".into(), "c1".into()]).is_err());
+        assert!(profile_columns(&refs, &["unknown".into()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_profile_selection_cannot_be_empty_or_exceed_the_cap() {
+        for value in ["[]", "[1]", r#"[""]"#, "NULL"] {
+            assert!(parse_profile_columns(Some(value)).is_err());
+        }
+        let too_many = serde_json::json!(vec!["X"; PROFILE_COLUMN_CAP + 1]).to_string();
+        assert!(parse_profile_columns(Some(&too_many)).is_err());
+        assert_eq!(parse_profile_columns(None), Ok(Vec::new()));
     }
 
     fn persist_fixture(
