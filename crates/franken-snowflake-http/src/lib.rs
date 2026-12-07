@@ -1216,12 +1216,17 @@ impl Default for PoolConfig {
     }
 }
 
+// Only completed queries carry a potentially large inline result partition.
+// Keep running statuses, cancellations and errors under the control-body limit.
+const CONTROL_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+const RESULT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Response/request body limits enforced before decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BodyLimits {
-    /// Maximum submit response bytes.
+    /// Maximum submit response bytes, including result metadata and inline rows.
     pub max_submit_response_bytes: u64,
-    /// Maximum poll response bytes.
+    /// Maximum poll response bytes, including result metadata and inline rows.
     pub max_poll_response_bytes: u64,
     /// Maximum compressed partition bytes.
     pub max_partition_compressed_bytes: u64,
@@ -1283,11 +1288,28 @@ impl BodyLimits {
         route: TransportRouteKind,
         body_len: usize,
     ) -> Result<(), TransportError> {
+        self.enforce_http_response_size(route, 200, body_len)
+    }
+
+    fn enforce_http_response_size(
+        self,
+        route: TransportRouteKind,
+        status: u16,
+        body_len: usize,
+    ) -> Result<(), TransportError> {
         let max = match route {
             TransportRouteKind::Submit => self.max_submit_response_bytes,
             TransportRouteKind::Poll => self.max_poll_response_bytes,
             TransportRouteKind::Cancel => self.max_poll_response_bytes,
             TransportRouteKind::Partition => self.max_partition_compressed_bytes,
+        };
+        let max = if route == TransportRouteKind::Cancel
+            || (status != 200
+                && matches!(route, TransportRouteKind::Submit | TransportRouteKind::Poll))
+        {
+            max.min(CONTROL_RESPONSE_BYTES)
+        } else {
+            max
         };
         if body_len as u64 > max {
             Err(TransportError::new(
@@ -1303,9 +1325,12 @@ impl BodyLimits {
 impl Default for BodyLimits {
     fn default() -> Self {
         Self {
-            max_submit_response_bytes: 8 * 1024 * 1024,
-            max_poll_response_bytes: 8 * 1024 * 1024,
-            max_partition_compressed_bytes: 64 * 1024 * 1024,
+            // The SQL API's documented multipart example returns 14,384,873
+            // bytes of inline rows before the metadata envelope. A successful
+            // submit or poll must be able to carry this first partition too.
+            max_submit_response_bytes: RESULT_RESPONSE_BYTES,
+            max_poll_response_bytes: RESULT_RESPONSE_BYTES,
+            max_partition_compressed_bytes: RESULT_RESPONSE_BYTES,
             max_partition_uncompressed_bytes: 512 * 1024 * 1024,
             max_submit_request_bytes: 2 * 1024 * 1024,
         }
@@ -2811,7 +2836,11 @@ impl FromResponseBody for SubmitHttpResponse {
         limits: BodyLimits,
         _partition: Option<u32>,
     ) -> Result<Self, TransportError> {
-        limits.enforce_response_size(TransportRouteKind::Submit, response.body.len())?;
+        limits.enforce_http_response_size(
+            TransportRouteKind::Submit,
+            response.status,
+            response.body.len(),
+        )?;
         Ok(Self {
             status: classify_status(StatusCode(response.status)),
             body: response.body,
@@ -2825,7 +2854,11 @@ impl FromResponseBody for PollHttpResponse {
         limits: BodyLimits,
         _partition: Option<u32>,
     ) -> Result<Self, TransportError> {
-        limits.enforce_response_size(TransportRouteKind::Poll, response.body.len())?;
+        limits.enforce_http_response_size(
+            TransportRouteKind::Poll,
+            response.status,
+            response.body.len(),
+        )?;
         Ok(Self {
             status: classify_status(StatusCode(response.status)),
             body: response.body,
@@ -2854,7 +2887,11 @@ impl FromResponseBody for CancelHttpResponse {
         limits: BodyLimits,
         _partition: Option<u32>,
     ) -> Result<Self, TransportError> {
-        limits.enforce_response_size(TransportRouteKind::Cancel, response.body.len())?;
+        limits.enforce_http_response_size(
+            TransportRouteKind::Cancel,
+            response.status,
+            response.body.len(),
+        )?;
         Ok(Self {
             status: classify_status(StatusCode(response.status)),
             body: response.body,
@@ -3029,6 +3066,55 @@ mod tests {
             ..limits
         };
         assert_eq!(max_response_body_bytes(&tight), 2048);
+    }
+
+    // The first partition in Snowflake's SQL API example exceeds 8 MiB.
+    // https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses
+    #[test]
+    fn completed_queries_accept_large_inline_partitions_with_bounded_control_responses() {
+        let partition_and_metadata = 14_384_873 + 4096;
+        let limits = BodyLimits::default();
+        for route in [TransportRouteKind::Submit, TransportRouteKind::Poll] {
+            assert!(
+                limits
+                    .enforce_http_response_size(route, 200, partition_and_metadata)
+                    .is_ok()
+            );
+            assert!(
+                limits
+                    .enforce_http_response_size(route, 200, RESULT_RESPONSE_BYTES as usize + 1)
+                    .is_err()
+            );
+            for status in [202, 401, 408, 422, 429, 500] {
+                assert!(
+                    limits
+                        .enforce_http_response_size(route, status, CONTROL_RESPONSE_BYTES as usize)
+                        .is_ok()
+                );
+                assert!(
+                    limits
+                        .enforce_http_response_size(route, status, partition_and_metadata)
+                        .is_err()
+                );
+            }
+        }
+        assert!(
+            limits
+                .enforce_http_response_size(TransportRouteKind::Cancel, 200, partition_and_metadata)
+                .is_err()
+        );
+
+        let tight = BodyLimits {
+            max_submit_response_bytes: 17,
+            max_poll_response_bytes: 17,
+            ..limits
+        };
+        for status in [200, 202] {
+            for route in [TransportRouteKind::Submit, TransportRouteKind::Poll] {
+                assert!(tight.enforce_http_response_size(route, status, 17).is_ok());
+                assert!(tight.enforce_http_response_size(route, status, 18).is_err());
+            }
+        }
     }
 
     #[cfg(feature = "testkit-endpoint")]
