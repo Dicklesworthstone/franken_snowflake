@@ -5890,6 +5890,38 @@ fn a_batch_of_reads_runs_as_one_multi_statement_request() {
         before,
         "refused batches never reach the server"
     );
+
+    // The same two reads may be detached. Even an immediate completed parent
+    // hands off its child handles without retrieving either result.
+    let detached = h.run(
+        server.port,
+        &[
+            "query",
+            "submit",
+            "--profile",
+            "sock",
+            "--sql",
+            "select 1 as n; select word from words;",
+            "--allow-multiple-statements",
+            "--json",
+        ],
+    );
+    assert_eq!(detached.exit, 0, "{}", detached.context());
+    assert_eq!(server.seen().len(), before + 1);
+    let accepted = &detached.envelope["data"];
+    assert_eq!(accepted["statement_handle"], PARENT);
+    assert_eq!(accepted["statement_count"], 2);
+    assert_eq!(
+        accepted["statement_handles"],
+        serde_json::json!([FIRST, SECOND])
+    );
+    assert_eq!(accepted["rows_included"], false);
+    let request = server.seen().last().cloned().expect("one submission");
+    assert!(request.is_submit());
+    assert_eq!(
+        request.body_json()["parameters"]["MULTI_STATEMENT_COUNT"],
+        "2"
+    );
 }
 
 /// Reality-check bead oj0.39: the local-store adapter conforms over the store

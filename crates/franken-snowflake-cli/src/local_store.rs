@@ -444,6 +444,7 @@ pub(crate) fn record_statement_submission(
     store: &Store,
     facts: &ExecutionFacts<'_>,
     running: bool,
+    statement_count: usize,
 ) -> Result<String, CacheError> {
     if facts.command_id != "query.submit" {
         return Err(CacheError::InvalidRow {
@@ -478,7 +479,14 @@ pub(crate) fn record_statement_submission(
                     .to_owned(),
         });
     }
-    record_execution_with_origin(store, facts, ReceiptOrigin::SubmissionHandoff { running })
+    record_execution_with_origin(
+        store,
+        facts,
+        ReceiptOrigin::SubmissionHandoff {
+            running,
+            statement_count,
+        },
+    )
 }
 
 /// A catalog scan can finish with incomplete metadata even when its individual
@@ -540,6 +548,7 @@ enum ReceiptOrigin<'a> {
     Submission,
     SubmissionHandoff {
         running: bool,
+        statement_count: usize,
     },
     CatalogScan {
         incomplete: bool,
@@ -572,7 +581,10 @@ fn record_execution_with_origin(
     let passive = observation.is_some();
     let handed_off = matches!(origin, ReceiptOrigin::SubmissionHandoff { .. });
     let running = (observation.is_some_and(|(_, running)| running)
-        || matches!(origin, ReceiptOrigin::SubmissionHandoff { running: true }))
+        || matches!(
+            origin,
+            ReceiptOrigin::SubmissionHandoff { running: true, .. }
+        ))
         && facts.terminal_failure.is_none();
     let result_observed = !handed_off
         && (!passive
@@ -794,8 +806,16 @@ fn record_execution_with_origin(
             budget.insert("statements_submitted".to_owned(), serde_json::json!(0));
         }
     }
-    if handed_off {
-        stamp_submission_handoff(&mut receipt, statement_status, receipt_state);
+    if let ReceiptOrigin::SubmissionHandoff {
+        statement_count, ..
+    } = origin
+    {
+        stamp_submission_handoff(
+            &mut receipt,
+            statement_status,
+            receipt_state,
+            statement_count,
+        );
     }
     if let (Some(completeness), Some(body)) = (result_completeness, receipt.as_object_mut()) {
         body.insert(
@@ -931,8 +951,11 @@ fn record_execution_with_origin(
         );
         body.insert("receipt_state".to_owned(), serde_json::json!(receipt_state));
     }
-    if handed_off {
-        stamp_submission_handoff(&mut audit, statement_status, receipt_state);
+    if let ReceiptOrigin::SubmissionHandoff {
+        statement_count, ..
+    } = origin
+    {
+        stamp_submission_handoff(&mut audit, statement_status, receipt_state, statement_count);
     }
     if let (Some(completeness), Some(body)) = (result_completeness, audit.as_object_mut()) {
         body.insert(
@@ -956,6 +979,7 @@ fn stamp_submission_handoff(
     payload: &mut serde_json::Value,
     statement_status: &str,
     receipt_state: &str,
+    statement_count: usize,
 ) {
     let Some(body) = payload.as_object_mut() else {
         return;
@@ -967,7 +991,7 @@ fn stamp_submission_handoff(
         ("receipt_state", serde_json::json!(receipt_state)),
         ("execution_handed_off", serde_json::json!(true)),
         ("rows_included", serde_json::json!(false)),
-        ("statements_submitted", serde_json::json!(1)),
+        ("statements_submitted", serde_json::json!(statement_count)),
     ] {
         body.insert(key.to_owned(), value);
     }
@@ -975,7 +999,10 @@ fn stamp_submission_handoff(
         .get_mut("budget_consumed")
         .and_then(serde_json::Value::as_object_mut)
     {
-        budget.insert("statements_submitted".to_owned(), serde_json::json!(1));
+        budget.insert(
+            "statements_submitted".to_owned(),
+            serde_json::json!(statement_count),
+        );
     }
 }
 
@@ -1322,7 +1349,7 @@ mod tests {
                 event_kind: "statement_submitted",
                 ..observation_facts(handle)
             };
-            let hash = record_statement_submission(&store, &facts, running)?;
+            let hash = record_statement_submission(&store, &facts, running, 1)?;
             let record = store
                 .cache
                 .query_receipt(&hash)?
@@ -1442,7 +1469,7 @@ mod tests {
                 ..facts()
             },
         ] {
-            assert!(record_statement_submission(&store, &invalid, true).is_err());
+            assert!(record_statement_submission(&store, &invalid, true, 1).is_err());
         }
         assert!(store.cache.audit_events()?.is_empty());
         Ok(())

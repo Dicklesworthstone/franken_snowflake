@@ -732,7 +732,7 @@ mod fastmcp_surface {
                 },
                 Self::QuerySubmit => ToolSpec {
                     name: "query_submit",
-                    description: "Submit one side-effect-free raw read or a semantic dataset read asynchronously and return its validated handle without polling or fetching rows. Dataset mode uses the catalog planner's typed bindings, provenance checks, pushed-down filters and SQL row limit. Success means accepted handoff; running/completed is reported separately. The finite statement_timeout continues on Snowflake; use query_status, query_fetch, export_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
+                    description: "Submit a raw read, explicitly allowed read batch, or semantic dataset read asynchronously and return its validated handle without polling or fetching rows. Dataset mode uses the catalog planner's typed bindings, provenance checks, pushed-down filters and SQL row limit. Success means accepted handoff; running/completed is reported separately. The finite statement_timeout continues on Snowflake; use query_status, query_fetch, export_fetch or query_cancel afterward. Client credit caps are refused because this mode cannot monitor them after handoff.",
                     open_world_hint: true,
                     read_only: true,
                     params: query_submit_params(),
@@ -1357,7 +1357,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "sql",
-                "Exactly one side-effect-free raw read to submit asynchronously; mutually exclusive with dataset_id.",
+                "Side-effect-free raw SQL to submit asynchronously; mutually exclusive with dataset_id.",
                 false,
             ),
             ParamSpec::string(
@@ -1419,6 +1419,11 @@ mod fastmcp_surface {
                 "Raw mode only: env var holding typed positional bindings; binding values are never echoed. Dataset bindings are supplied by the planner.",
                 false,
             ),
+            ParamSpec::boolean(
+                "allow_multiple_statements",
+                "Raw SQL mode: hand off a counted read-only batch without bindings.",
+                false,
+            ),
             ParamSpec::string("query_tag", "QUERY_TAG for the submitted read.", false),
             ParamSpec::boolean("require_live", "Require live SQL API transport.", false),
             ParamSpec::boolean(
@@ -1438,6 +1443,15 @@ mod fastmcp_surface {
         let sql = optional_string(arguments, "sql")?;
         let dataset = optional_string(arguments, "dataset_id")?;
         let dataset_mode = dataset.is_some();
+        if optional_bool(arguments, "allow_multiple_statements")?.unwrap_or(false) {
+            if dataset_mode {
+                return Err(invalid_params(
+                    "allow_multiple_statements requires raw SQL",
+                    None,
+                ));
+            }
+            args.push("--allow-multiple-statements".to_owned());
+        }
         match (sql, dataset) {
             (Some(sql), None) => args.extend(["--sql".to_owned(), sql]),
             (None, Some(dataset)) => args.extend(["--dataset".to_owned(), dataset]),
@@ -2895,14 +2909,13 @@ mod fastmcp_surface {
                 ]
                 .map(str::to_owned)
             );
-            for key in [
-                "dataset_id",
-                "entity",
-                "limit",
-                "raw_cells",
-                "allow_multiple_statements",
-                "wait_timeout",
-            ] {
+            let args = ReadVerb::QuerySubmit
+                .cli_args(&json!({
+                    "sql": "select 1; select 2", "allow_multiple_statements": true
+                }))
+                .map_err(|error| error.to_string())?;
+            assert!(args.iter().any(|arg| arg == "--allow-multiple-statements"));
+            for key in ["dataset_id", "entity", "limit", "raw_cells", "wait_timeout"] {
                 let mut arguments = json!({"sql": "SELECT 1"});
                 arguments[key] = json!(true);
                 let error = ReadVerb::QuerySubmit

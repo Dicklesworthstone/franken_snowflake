@@ -18,12 +18,12 @@ pub(super) fn outcome(
     options: QueryRunOptions,
     dataset: Option<crate::dataset_mode::DatasetQuerySpec>,
 ) -> Outcome {
-    if options.raw_cells || options.allow_multiple_statements {
+    if options.raw_cells {
         return crate::usage_error(
             format,
             COMMAND_ID,
             CONTRACT_ID,
-            "query submit accepts one read and returns no rows; use query run for batches or query fetch for row encoding.",
+            "query submit returns no rows; use query fetch for row encoding.",
             vec![EXAMPLE.to_owned()],
             vec![],
         );
@@ -81,31 +81,7 @@ pub(super) fn outcome(
         );
     };
 
-    // Reuse the same lexer and read guards as query plan/run. Keep this before
-    // binding resolution, profile credentials, local writes, or provider I/O.
-    let refusal = if let Some(reason) = crate::ambiguous_sql_reason(&sql) {
-        Some((SnowflakeErrorCode::MultiStatementRefused, reason.to_owned()))
-    } else if crate::has_multiple_statements(&sql)
-        || franken_snowflake_core::sql_lexer::lex(&sql).has_empty_statement()
-    {
-        Some((
-            SnowflakeErrorCode::MultiStatementRefused,
-            "`query submit` accepts exactly one read; use `query run --allow-multiple-statements` for a read batch.".to_owned(),
-        ))
-    } else if let Some(function) = crate::read_side_effect(&sql) {
-        Some((
-            SnowflakeErrorCode::MutationRefused,
-            crate::side_effect_refusal_message(&function).to_owned(),
-        ))
-    } else if !crate::is_select_like(&sql) {
-        Some((
-            SnowflakeErrorCode::MutationRefused,
-            "`query submit` accepts one side-effect-free SELECT/WITH/SHOW/DESCRIBE/EXPLAIN. Mutations require `query write`.".to_owned(),
-        ))
-    } else {
-        None
-    };
-    if let Some((code, message)) = refusal {
+    if let Some((code, message)) = raw_refusal(&sql, &options) {
         return crate::refusal(
             format,
             COMMAND_ID,
@@ -118,6 +94,46 @@ pub(super) fn outcome(
         );
     }
     dispatch(format, request_id, profile, &sql, options)
+}
+
+pub(super) fn raw_refusal(
+    sql: &str,
+    options: &QueryRunOptions,
+) -> Option<(SnowflakeErrorCode, String)> {
+    // Reuse the same lexer and read guards as query plan/run. Keep this before
+    // binding resolution, profile credentials, local writes, or provider I/O.
+    if let Some(reason) = crate::ambiguous_sql_reason(sql) {
+        Some((SnowflakeErrorCode::MultiStatementRefused, reason.to_owned()))
+    } else if franken_snowflake_core::sql_lexer::lex(sql).has_empty_statement() {
+        Some((
+            SnowflakeErrorCode::MultiStatementRefused,
+            "An empty statement cannot be submitted.".to_owned(),
+        ))
+    } else if crate::has_multiple_statements(sql) {
+        if !options.allow_multiple_statements {
+            return Some((
+                SnowflakeErrorCode::MultiStatementRefused,
+                "Pass --allow-multiple-statements to submit a read-only batch.".to_owned(),
+            ));
+        }
+        crate::batch_refusal(
+            sql,
+            &franken_snowflake_core::sql_lexer::split_statements(sql),
+            options,
+        )
+    } else if let Some(function) = crate::read_side_effect(sql) {
+        Some((
+            SnowflakeErrorCode::MutationRefused,
+            crate::side_effect_refusal_message(&function).to_owned(),
+        ))
+    } else if !crate::is_select_like(sql) {
+        Some((
+            SnowflakeErrorCode::MutationRefused,
+            "`query submit` accepts one side-effect-free SELECT/WITH/SHOW/DESCRIBE/EXPLAIN. Mutations require `query write`.".to_owned(),
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "live")]

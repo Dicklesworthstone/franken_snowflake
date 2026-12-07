@@ -464,7 +464,11 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
             .iter()
             .any(|input| input == "sql" || input == "dataset")
     );
-    for key in ["raw_cells", "allow_multiple_statements", "wait_timeout"] {
+    assert_eq!(
+        command["input_schema"]["properties"]["allow_multiple_statements"]["type"],
+        "boolean"
+    );
+    for key in ["raw_cells", "wait_timeout"] {
         assert!(
             command["input_schema"]["properties"].get(key).is_none(),
             "{key}"
@@ -504,7 +508,6 @@ fn async_submit_is_discoverable_and_refuses_unsafe_or_unconsumed_options_before_
         vec!["--entity", "E1"],
         vec!["--limit", "10"],
         vec!["--raw-cells"],
-        vec!["--allow-multiple-statements"],
         vec!["--wait-timeout", "10"],
         vec!["--dry-run"],
     ] {

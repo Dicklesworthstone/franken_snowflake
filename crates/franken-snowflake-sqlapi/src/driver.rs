@@ -1036,6 +1036,15 @@ impl StatementSubmission {
         }
     }
 
+    /// Ordered child handles from an already completed batch acceptance.
+    #[must_use]
+    pub fn child_handles(&self) -> &[StatementHandle] {
+        match self {
+            Self::Running(_) => &[],
+            Self::Completed(result) => result.statement_handles.as_deref().unwrap_or_default(),
+        }
+    }
+
     /// Whether the accepted response said the statement was still executing.
     #[must_use]
     pub const fn is_running(&self) -> bool {
@@ -1043,7 +1052,7 @@ impl StatementSubmission {
     }
 }
 
-/// Submit one side-effect-free read with `async=true` and hand its accepted
+/// Submit a side-effect-free read or explicitly counted read batch with `async=true` and hand its accepted
 /// handle to the caller, without polling or fetching result partitions.
 ///
 /// A stable `requestId`, `retry=true`, and a positive server-side `timeout`
@@ -1074,9 +1083,10 @@ pub async fn submit_read_statement_with_transport_cx<T: StatementTransport, A: A
         max_polls: 0,
         ..poll_plan
     });
-    if let Err(error) = validate_handoff_request(&request, &params, &poll_plan) {
-        return (SnowflakeOutcome::err(error), stats);
-    }
+    let count = match validate_handoff_request(&request, &params, &poll_plan) {
+        Ok(count) => count,
+        Err(error) => return (SnowflakeOutcome::err(error), stats),
+    };
     let Some(masked) = runtime_masked_cx(cx) else {
         return (SnowflakeOutcome::cancelled(CancelReason::shutdown()), stats);
     };
@@ -1094,6 +1104,7 @@ pub async fn submit_read_statement_with_transport_cx<T: StatementTransport, A: A
         auth,
         &request,
         &params,
+        count,
         poll_plan,
         &mut stats,
         &mut guard,
@@ -1118,7 +1129,7 @@ fn validate_handoff_request(
     request: &SubmitStatementRequest,
     params: &SubmitQueryParams,
     poll_plan: &PollPlan,
-) -> Result<(), SnowflakeError> {
+) -> Result<usize, SnowflakeError> {
     if !sql_lexer::is_side_effect_free_read(&request.statement) {
         return Err(SnowflakeError::new(
             SnowflakeErrorCode::MutationRefused,
@@ -1126,17 +1137,26 @@ fn validate_handoff_request(
         ));
     }
     let lexed = sql_lexer::lex(&request.statement);
-    if lexed.statement_count() != 1
-        || lexed.has_empty_statement()
-        || request.parameters.as_ref().is_some_and(|parameters| {
-            parameters.iter().any(|(key, value)| {
-                key.eq_ignore_ascii_case("MULTI_STATEMENT_COUNT") && value != "1"
-            })
-        })
+    let count = lexed.statement_count();
+    let mut configured = request
+        .parameters
+        .iter()
+        .flat_map(|parameters| parameters.iter())
+        .filter(|(key, _)| key.eq_ignore_ascii_case("MULTI_STATEMENT_COUNT"))
+        .map(|(_, value)| value.as_str());
+    if lexed.has_empty_statement()
+        || configured.next().unwrap_or("1") != count.to_string()
+        || configured.next().is_some()
     {
         return Err(SnowflakeError::new(
             SnowflakeErrorCode::UsageError,
-            "asynchronous handoff accepts exactly one SQL statement",
+            "handoff requires nonempty SQL and an exact MULTI_STATEMENT_COUNT for a batch",
+        ));
+    }
+    if count > 1 && request.bindings.is_some() {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "bindings are unsupported for multi-statement handoff",
         ));
     }
     if !submit_route(params).has_retry_contract() {
@@ -1157,7 +1177,7 @@ fn validate_handoff_request(
             "a client credit cap cannot be enforced after asynchronous handoff; use a waited execution with this cap",
         ));
     }
-    Ok(())
+    Ok(count)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1167,6 +1187,7 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
     provider: &mut A,
     request: &SubmitStatementRequest,
     params: &SubmitQueryParams,
+    count: usize,
     poll_plan: PollPlan,
     stats: &mut DriverStats,
     guard: &mut DropGuard<'_, T>,
@@ -1247,12 +1268,10 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
         }
     };
     if let StatementSubmission::Completed(result) = &mut result {
-        if result.is_multi_statement() {
+        let expected_children = if count > 1 { count } else { 0 };
+        if let Err(error) = validated_child_handles(result, Some(expected_children), count > 1) {
             guard.finish();
-            return SnowflakeOutcome::err(SnowflakeError::new(
-                SnowflakeErrorCode::UpstreamError,
-                "single-statement submission returned multiple statement handles",
-            ));
+            return SnowflakeOutcome::err(error);
         }
         result.data.clear();
     }
@@ -9728,6 +9747,60 @@ mod tests {
                 assert!(transport.orphan_cancels.borrow().is_empty());
                 assert!(transport.dropped_cancels.borrow().is_empty());
                 assert!(transport.dropped_submits.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn async_batch_handoff_validates_children_and_never_downloads_them() {
+        asupersync::test_utils::run_test(|| async {
+            let first = "01b2c3d4-0000-0000-0000-0000000000a1";
+            let second = "01b2c3d4-0000-0000-0000-0000000000a2";
+            for handles in [vec![first, second], vec![first], vec![first, first], vec![]] {
+                let transport = FakeTransport::new(Scripted::Ok(
+                    StatusClass::Completed,
+                    if handles.is_empty() {
+                        RESP_200_SINGLE.to_vec()
+                    } else {
+                        multi_parent(&handles)
+                    },
+                ));
+                let mut auth = fake_auth();
+                let cx = Cx::for_testing();
+                let transport_cx = franken_snowflake_core::capabilities::narrow_to_transport(&cx);
+                let mut request = handoff_request("select ';'; select 2");
+                request.parameters = Some(BTreeMap::from([(
+                    "MULTI_STATEMENT_COUNT".to_owned(),
+                    "2".to_owned(),
+                )]));
+                let (outcome, stats) = submit_read_statement_with_transport_cx(
+                    &transport_cx,
+                    &transport,
+                    &mut auth,
+                    request,
+                    idempotent_params(),
+                    PollPlan::default(),
+                    None,
+                )
+                .await;
+                if handles == [first, second] {
+                    let SnowflakeOutcome::Ok(StatementSubmission::Completed(parent)) = outcome
+                    else {
+                        panic!("expected batch parent, got {outcome:?}");
+                    };
+                    assert_eq!(
+                        parent.statement_handles.unwrap(),
+                        [StatementHandle::new(first), StatementHandle::new(second)]
+                    );
+                    assert!(parent.data.is_empty());
+                } else {
+                    assert!(
+                        matches!(outcome, SnowflakeOutcome::Err(error) if error.code == SnowflakeErrorCode::UpstreamError)
+                    );
+                }
+                assert_eq!(stats.polls, 0);
+                assert!(transport.partition_events.borrow().is_empty());
+                assert!(transport.polled.borrow().is_empty());
             }
         });
     }

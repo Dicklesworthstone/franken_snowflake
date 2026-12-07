@@ -365,7 +365,11 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
                 .any(|key| key == "sql" || key == "dataset_id")),
         "the source is selected per call: {submit_schema}"
     );
-    for key in ["raw_cells", "allow_multiple_statements", "wait_timeout"] {
+    assert_eq!(
+        submit_schema["properties"]["allow_multiple_statements"]["type"],
+        "boolean"
+    );
+    for key in ["raw_cells", "wait_timeout"] {
         assert!(submit_schema["properties"].get(key).is_none(), "{key}");
     }
 

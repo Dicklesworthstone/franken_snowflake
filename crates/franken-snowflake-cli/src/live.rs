@@ -559,13 +559,7 @@ fn execute_batch(
     let row_cap = options.row_cap;
     let result_byte_cap = options.result_byte_cap.unwrap_or(conn.result_byte_cap);
     let mut request = build_request(conn, sql, options);
-    // The one place the pinned single-statement count is lifted: the guard
-    // counted the batch with the shared lexer, and Snowflake refuses the
-    // request (422) when its own count differs.
-    request
-        .parameters
-        .get_or_insert_with(BTreeMap::new)
-        .insert("MULTI_STATEMENT_COUNT".to_owned(), count.to_string());
+    set_statement_count(&mut request, count);
     let identity = request_identity(conn, &request);
     let query_tag = request
         .parameters
@@ -5678,6 +5672,13 @@ fn prepared_query_tag(request: &SubmitStatementRequest) -> Option<&str> {
         .as_ref()
         .and_then(|parameters| parameters.get("QUERY_TAG"))
         .map(String::as_str)
+}
+
+fn set_statement_count(request: &mut SubmitStatementRequest, count: usize) {
+    request
+        .parameters
+        .get_or_insert_with(BTreeMap::new)
+        .insert("MULTI_STATEMENT_COUNT".to_owned(), count.to_string());
 }
 
 fn build_request(

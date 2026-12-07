@@ -37,28 +37,15 @@ pub(crate) fn submit_query_outcome(
         )
     };
     // Retain this admission check for embedded callers as well as CLI parsing.
-    if options.limit.is_some()
-        || options.raw_cells
-        || options.allow_multiple_statements
-        || options.catalog_profile_fingerprint.is_some()
+    if options.limit.is_some() || options.raw_cells || options.catalog_profile_fingerprint.is_some()
     {
         return fail(&SnowflakeError::new(
             SnowflakeErrorCode::UsageError,
-            "raw query submit accepts a single read without row options; use --dataset for a planned row limit, query run for batches, or query fetch for result options",
+            "raw query submit accepts reads without row options; use --dataset for a planned row limit or query fetch for result options",
         ));
     }
-    if !franken_snowflake_core::sql_lexer::is_side_effect_free_read(sql) {
-        return fail(&SnowflakeError::new(
-            SnowflakeErrorCode::MutationRefused,
-            "query submit requires a single side-effect-free read statement",
-        ));
-    }
-    let lexed = franken_snowflake_core::sql_lexer::lex(sql);
-    if lexed.statement_count() != 1 || lexed.has_empty_statement() {
-        return fail(&SnowflakeError::new(
-            SnowflakeErrorCode::UsageError,
-            "query submit accepts exactly one nonempty SQL statement",
-        ));
+    if let Some((code, message)) = crate::query_submit::raw_refusal(sql, options) {
+        return fail(&SnowflakeError::new(code, message));
     }
     let request_options = match query_request_options(
         sql,
@@ -179,7 +166,11 @@ fn submit_prepared_outcome(
         Ok(cap) => Some(cap),
         Err(error) => return fail(&error),
     };
-    let request = build_request(conn, sql, request_options);
+    let mut request = build_request(conn, sql, request_options);
+    if options.allow_multiple_statements {
+        let count = franken_snowflake_core::sql_lexer::lex(sql).statement_count();
+        set_statement_count(&mut request, count);
+    }
     let submitted = match submit_request(conn, request, poll_plan) {
         Ok(submitted) => submitted,
         Err(error) => {
@@ -321,7 +312,10 @@ fn submission_success(
     let handle = submitted.submission.statement_handle().as_str();
     let running = submitted.submission.is_running();
     let status = if running { "running" } else { "completed" };
-    let (receipt_hash, warnings) = record_submission(conn, &request_id, sql, &submitted, dataset);
+    let statement_count = franken_snowflake_core::sql_lexer::lex(sql).statement_count();
+    let children = submitted.submission.child_handles();
+    let (receipt_hash, warnings) =
+        record_submission(conn, &request_id, sql, &submitted, dataset, statement_count);
     let metadata = match &submitted.submission {
         StatementSubmission::Running(_) => Json::Null,
         StatementSubmission::Completed(result) => Json::from_value(&result.result_set_meta_data),
@@ -335,6 +329,8 @@ fn submission_success(
         json_object(vec![
             ("statement_handle", json_string(handle)),
             ("statement_status", json_string(status)),
+            ("statement_count", Json::from_value(&statement_count)),
+            ("statement_handles", Json::from_value(&children)),
             ("submission_status", json_string("accepted")),
             ("accepted_by_snowflake", Json::Bool(true)),
             ("execution_handed_off", Json::Bool(true)),
@@ -356,7 +352,7 @@ fn submission_success(
     envelope.query_id = Some(handle.to_owned());
     envelope.receipt_hash = receipt_hash.clone();
     envelope.warnings = warnings;
-    envelope.budget_consumed = submission_budget(&submitted.stats);
+    envelope.budget_consumed = submission_budget(&submitted.stats, statement_count);
     let quoted_handle = crate::shell_argument(handle);
     let profile = crate::shell_argument(&conn.profile);
     envelope.safe_next_commands = vec![
@@ -384,10 +380,13 @@ fn record_submission(
     sql: &str,
     submitted: &SubmittedQuery,
     dataset: Option<&serde_json::Value>,
+    statement_count: usize,
 ) -> (Option<String>, Vec<Json>) {
     let preview = crate::compact_sql(&redact(sql));
     let stats = &submitted.stats;
     let mut extra = serde_json::json!({
+        "statement_count": statement_count,
+        "statement_handles": submitted.submission.child_handles(),
         "submission_ms": stats.execution.map(duration_ms),
         "submission_timeout_ms": stats.execution_timeout.map(duration_ms),
         "result_bytes": stats.result_bytes,
@@ -431,6 +430,7 @@ fn record_submission(
                 &store,
                 &facts,
                 submitted.submission.is_running(),
+                statement_count,
             )
             .map_err(|error| error.to_string())
         });
@@ -447,7 +447,7 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn submission_budget(stats: &DriverStats) -> Json {
+fn submission_budget(stats: &DriverStats, statement_count: usize) -> Json {
     let mut budget = budget_consumed(stats.polls, stats, 0);
     if let Json::Object(fields) = &mut budget {
         for (key, _) in fields.iter_mut() {
@@ -457,7 +457,10 @@ fn submission_budget(stats: &DriverStats) -> Json {
                 _ => {}
             }
         }
-        fields.push(("statements_submitted".to_owned(), Json::Number(1)));
+        fields.push((
+            "statements_submitted".to_owned(),
+            Json::from_value(&statement_count),
+        ));
         fields.push(("partitions_fetched".to_owned(), Json::Number(0)));
     }
     budget
@@ -945,6 +948,47 @@ mod tests {
     }
 
     #[test]
+    fn detached_batch_submits_exact_count_and_records_parent_handoff() {
+        let profile = "submit_read_batch";
+        let handle = "01b2c3d4-0000-0000-0000-00000000cc42";
+        let script = install(profile, None, None, Vec::new());
+        script.set_submissions(vec![Ok(StatementSubmission::Running(
+            StatementHandle::new(handle),
+        ))]);
+        let options = QueryRunOptions {
+            allow_multiple_statements: true,
+            ..Default::default()
+        };
+        let env = envelope(submit_query_outcome(
+            OutputFormat::Json,
+            "batch-accept".to_owned(),
+            profile.to_owned(),
+            "SELECT ';' AS MARK; SHOW TABLES",
+            &options,
+        ));
+        assert_eq!(env["ok"], true, "{env}");
+        assert_eq!(script.submitted().len(), 1);
+        let wire = serde_json::to_value(&script.submitted()[0]).unwrap();
+        assert_eq!(wire["parameters"]["MULTI_STATEMENT_COUNT"], "2");
+        assert!(wire.get("bindings").is_none());
+        assert!(script.submission_params()[0].asynchronous);
+        assert_eq!(env["data"]["statement_handle"], handle);
+        assert_eq!(env["data"]["statement_count"], 2);
+        assert_eq!(env["budget_consumed"]["statements_submitted"], 2);
+        assert_eq!(env["data"]["statement_handles"], serde_json::json!([]));
+        let store = local_store::open_store().unwrap();
+        let record = store
+            .cache
+            .query_receipt(env["receipt_hash"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical).unwrap();
+        assert_eq!(body["statement_handle"], handle);
+        assert_eq!(body["extra"]["statement_count"], 2);
+        assert_eq!(body["budget_consumed"]["statements_submitted"], 2);
+    }
+
+    #[test]
     fn immediate_submit_completion_returns_metadata_without_rows_or_fetch_claims() {
         let profile = "submit_complete";
         let script = install(profile, None, None, Vec::new());
@@ -1016,7 +1060,7 @@ mod tests {
                 },
             ),
             (
-                "SELECT 1",
+                "SELECT 1; DELETE FROM EVENTS",
                 QueryRunOptions {
                     allow_multiple_statements: true,
                     ..Default::default()
