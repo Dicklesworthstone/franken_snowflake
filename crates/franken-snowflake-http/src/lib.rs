@@ -309,6 +309,11 @@ impl SnowflakeHttpClient {
         let client = match &config.tls_roots {
             TlsRootPolicy::NativeRoots => LiveHttp::NativeRoots(
                 AsupersyncHttpClient::builder()
+                    // RawHttp::send represents one exchange. Retries (including
+                    // stale pooled connections) must pass our quota and backoff
+                    // checks; redirects would issue an unaccounted request too.
+                    .no_retries()
+                    .no_redirects()
                     .max_body_size(max_response_body_bytes(&config.limits))
                     .build(),
             ),
@@ -413,7 +418,8 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         cx: &Cx,
         request: SubmitHttpRequest,
     ) -> TransportOutcome<SubmitHttpResponse> {
-        self.execute(cx, request, TransportRouteKind::Submit).await
+        self.execute(cx, request, TransportRouteKind::Submit, None)
+            .await
     }
 
     /// Recover the handle of an interrupted read using its original request ID
@@ -457,7 +463,20 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         cx: &Cx,
         request: PollHttpRequest,
     ) -> TransportOutcome<PollHttpResponse> {
-        self.execute(cx, request, TransportRouteKind::Poll).await
+        self.execute(cx, request, TransportRouteKind::Poll, None)
+            .await
+    }
+
+    /// Poll under a shared statement request ceiling, charging each send,
+    /// including retries of a transient HTTP status or network failure.
+    pub async fn poll_statement_with_quota(
+        &self,
+        cx: &Cx,
+        request: PollHttpRequest,
+        quota: PollRequestQuota<'_>,
+    ) -> TransportOutcome<PollHttpResponse> {
+        self.execute(cx, request, TransportRouteKind::Poll, Some(quota))
+            .await
     }
 
     /// Fetch and decode a result partition.
@@ -466,7 +485,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         cx: &Cx,
         request: PartitionHttpRequest,
     ) -> TransportOutcome<PartitionBody> {
-        self.execute(cx, request, TransportRouteKind::Partition)
+        self.execute(cx, request, TransportRouteKind::Partition, None)
             .await
     }
 
@@ -476,7 +495,8 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         cx: &Cx,
         request: CancelHttpRequest,
     ) -> TransportOutcome<CancelHttpResponse> {
-        self.execute(cx, request, TransportRouteKind::Cancel).await
+        self.execute(cx, request, TransportRouteKind::Cancel, None)
+            .await
     }
 
     /// Send a remote cancel during a bounded cleanup phase after local
@@ -575,7 +595,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             .min(limit);
         let mut planned = request.into();
         planned.budget = cleanup_budget;
-        let exchange = std::pin::pin!(self.execute(&cleanup_cx, planned, route_kind));
+        let exchange = std::pin::pin!(self.execute(&cleanup_cx, planned, route_kind, None));
         let mut bounded = std::pin::pin!(asupersync::time::timeout(now, limit, exchange));
         let result = std::future::poll_fn(|task| {
             // Install the narrowed context only for this poll. Keeping the
@@ -677,6 +697,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                         request.child_budget,
                     ),
                     TransportRouteKind::Partition,
+                    None,
                 )
                 .await;
             // A successful exchange can become ready on the same wake as a
@@ -807,6 +828,7 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
         cx: &Cx,
         request: R,
         route_kind: TransportRouteKind,
+        mut poll_quota: Option<PollRequestQuota<'_>>,
     ) -> TransportOutcome<T>
     where
         R: Into<PlannedTransportRequest>,
@@ -841,6 +863,11 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
             let budget_now = cx.now_for_observability();
             if let Some(reason) = budget_exhaustion_reason_at(attempt_budget, budget_now) {
                 return TransportOutcome::cancelled(reason);
+            }
+            if let Some(quota) = poll_quota.as_mut()
+                && !quota.try_consume()
+            {
+                return TransportOutcome::cancelled(CancelReason::poll_quota());
             }
             let result = self
                 .client
@@ -885,8 +912,13 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                             retry_after_ms,
                             retry_spent_ms,
                         ) {
-                            if let Err(reason) =
-                                wait_retry_delay(cx, retry.delay, attempt_budget).await
+                            if let Err(reason) = wait_retry_delay(
+                                cx,
+                                retry.delay,
+                                attempt_budget,
+                                poll_quota.as_ref(),
+                            )
+                            .await
                             {
                                 return TransportOutcome::cancelled(reason);
                             }
@@ -932,7 +964,9 @@ impl<H: RawHttp> SnowflakeHttpClient<H> {
                             retry_spent_ms,
                         )
                     {
-                        if let Err(reason) = wait_retry_delay(cx, retry.delay, attempt_budget).await
+                        if let Err(reason) =
+                            wait_retry_delay(cx, retry.delay, attempt_budget, poll_quota.as_ref())
+                                .await
                         {
                             return TransportOutcome::cancelled(reason);
                         }
@@ -2279,13 +2313,22 @@ fn partition_stream_interruption(cx: &Cx, child_budget: Budget) -> Option<Cancel
 /// both the exchange and its retry delay. Sleeping against only the ambient
 /// context can keep a cancelled child waiting for a long `Retry-After` before
 /// the next attempt notices its exhausted budget.
-async fn wait_retry_delay(cx: &Cx, delay: Duration, budget: Budget) -> Result<(), CancelReason> {
+async fn wait_retry_delay(
+    cx: &Cx,
+    delay: Duration,
+    budget: Budget,
+    poll_quota: Option<&PollRequestQuota<'_>>,
+) -> Result<(), CancelReason> {
     if cx.checkpoint().is_err() {
         return Err(cancel_reason_or(cx, CancelReason::parent_cancelled));
     }
     let now = cx.now_for_observability();
     if let Some(reason) = budget_exhaustion_reason_at(budget, now) {
         return Err(reason);
+    }
+    // No Retry-After sleep for a request we cannot send.
+    if poll_quota.is_some_and(PollRequestQuota::exhausted) {
+        return Err(CancelReason::poll_quota());
     }
     let delay = budget_timeout_at(budget, now).map_or(delay, |remaining| delay.min(remaining));
     if asupersync::time::budget_sleep(cx, delay, now)
@@ -2531,6 +2574,33 @@ impl fmt::Debug for SubmitHttpResponse {
             .field("status", &self.status)
             .field("body_len", &self.body.len())
             .finish()
+    }
+}
+
+/// The whole operation's poll GET allowance. Borrow the caller's counter so
+/// an interrupted exchange retains every attempt already sent.
+pub struct PollRequestQuota<'a> {
+    used: &'a mut u32,
+    limit: u32,
+}
+
+impl<'a> PollRequestQuota<'a> {
+    /// Share a counter across poll calls, credential refresh and batch children.
+    pub fn new(used: &'a mut u32, limit: u32) -> Self {
+        Self { used, limit }
+    }
+
+    /// Charge a request immediately before sending. False denies the send.
+    pub fn try_consume(&mut self) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        *self.used += 1;
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        *self.used >= self.limit
     }
 }
 

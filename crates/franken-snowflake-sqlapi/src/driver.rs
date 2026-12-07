@@ -33,7 +33,7 @@ use franken_snowflake_core::redact::redact;
 use franken_snowflake_core::sql_lexer;
 use franken_snowflake_http::{
     AuthorizationDescriptor, CancelHttpResponse, PartitionBody, PartitionHttpRequest,
-    PollHttpRequest, PollHttpResponse, RawHttp, SnowflakeHttpClient, StatusClass,
+    PollHttpRequest, PollHttpResponse, PollRequestQuota, RawHttp, SnowflakeHttpClient, StatusClass,
     SubmitHttpRequest, SubmitHttpResponse, TransportOutcome, TransportRoute,
     run_with_cancellation_mask,
 };
@@ -76,6 +76,22 @@ pub trait StatementTransport {
         cx: &Cx,
         request: PollHttpRequest,
     ) -> impl Future<Output = TransportOutcome<PollHttpResponse>>;
+    /// Poll against the operation's request ceiling. A single-exchange
+    /// transport can use this default. Transports that retry internally must
+    /// charge the quota immediately before each GET, including retries.
+    fn poll_statement_with_quota(
+        &self,
+        cx: &Cx,
+        request: PollHttpRequest,
+        mut quota: PollRequestQuota<'_>,
+    ) -> impl Future<Output = TransportOutcome<PollHttpResponse>> {
+        async move {
+            if !quota.try_consume() {
+                return TransportOutcome::cancelled(CancelReason::poll_quota());
+            }
+            self.poll_statement(cx, request).await
+        }
+    }
     /// `GET /api/v2/statements/{handle}?partition=N` (gzip already decoded).
     fn fetch_partition(
         &self,
@@ -145,6 +161,15 @@ impl<H: RawHttp> StatementTransport for SnowflakeHttpClient<H> {
         request: PollHttpRequest,
     ) -> TransportOutcome<PollHttpResponse> {
         Self::poll_statement(self, cx, request).await
+    }
+
+    async fn poll_statement_with_quota(
+        &self,
+        cx: &Cx,
+        request: PollHttpRequest,
+        quota: PollRequestQuota<'_>,
+    ) -> TransportOutcome<PollHttpResponse> {
+        Self::poll_statement_with_quota(self, cx, request, quota).await
     }
 
     async fn fetch_partition(
@@ -332,7 +357,7 @@ impl AuthProvider for AuthorizationDescriptor {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DriverStats {
     /// Number of `GET /statements/{handle}` requests, including the initial
-    /// GET for an existing handle and authentication retries.
+    /// GET for an existing handle, authentication retries, and transport retries.
     pub polls: u32,
     /// Number of non-inline partitions fetched.
     pub partitions_fetched: u32,
@@ -869,16 +894,16 @@ async fn check_statement_status<T: StatementTransport, A: AuthProvider>(
         if stats.polls >= poll_plan.max_polls {
             return SnowflakeOutcome::cancelled(CancelReason::poll_quota());
         }
-        stats.polls = stats.polls.saturating_add(1);
         let outcome = within_execution_bounds(
             cx,
             &mut bounds,
-            client.poll_statement(
+            client.poll_statement_with_quota(
                 cx,
                 PollHttpRequest {
                     auth: auth.clone(),
                     statement_handle: handle.clone(),
                 },
+                PollRequestQuota::new(&mut stats.polls, poll_plan.max_polls),
             ),
         )
         .await;
@@ -1762,6 +1787,23 @@ impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
         }
     }
 
+    async fn poll_statement_with_quota(
+        &self,
+        cx: &Cx,
+        request: PollHttpRequest,
+        quota: PollRequestQuota<'_>,
+    ) -> TransportOutcome<PollHttpResponse> {
+        let poll = self.inner.poll_statement_with_quota(cx, request, quota);
+        if self.owns_statement {
+            poll.await
+        } else {
+            match answered_before_cancel(cx, poll).await {
+                Some(outcome) => outcome,
+                None => TransportOutcome::cancelled(local_cancel_reason(cx)),
+            }
+        }
+    }
+
     async fn fetch_partition(
         &self,
         cx: &Cx,
@@ -2429,11 +2471,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         )
                         .await;
                 }
-                // Spend the quota before issuing another GET, not after a
-                // still-running response. `stats` belongs to the whole logical
-                // request, so reauthentication and multi-statement children
-                // cannot reset the allowance. A terminal answer from the last
-                // permitted GET still completes normally.
+                // Skip the poll interval and credential lookup when no GET
+                // remains. The transport charges the shared counter per send,
+                // including retries after transient HTTP or network errors.
                 if stats.polls >= poll_plan.max_polls {
                     return guard
                         .cancel_locally(cx, provider, &auth, &handle, CancelReason::poll_quota())
@@ -2458,7 +2498,6 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                         .cancel_locally(cx, provider, &auth, &handle, reason)
                         .await;
                 }
-                stats.polls = stats.polls.saturating_add(1);
                 // Normal polls refresh before expiry. The immediate 401 retry
                 // uses the descriptor just returned by reauthentication; a
                 // second derivation could read a rotating token source twice.
@@ -2476,12 +2515,13 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 let poll = within_execution_bounds(
                     cx,
                     &mut bounds,
-                    client.poll_statement(
+                    client.poll_statement_with_quota(
                         cx,
                         PollHttpRequest {
                             auth: auth.clone(),
                             statement_handle: handle.clone(),
                         },
+                        PollRequestQuota::new(&mut stats.polls, poll_plan.max_polls),
                     ),
                 )
                 .await;
@@ -6046,6 +6086,107 @@ mod tests {
                 assert!(transport.orphan_cancels.borrow().is_empty());
                 assert!(transport.dropped_cancels.borrow().is_empty());
             });
+        }
+    }
+
+    /// Exercise the production retry loop underneath both driver entry points.
+    /// Each transient response and the reauthenticated GET consume the same
+    /// counter; only owned statements issue a cleanup POST on exhaustion.
+    #[test]
+    fn poll_quota_counts_http_sends_across_backoff_and_reauthentication() {
+        use asupersync::http::{ClientError, Method, Response};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[derive(Clone, Default)]
+        struct PollHttp {
+            gets: Arc<AtomicU32>,
+            cancels: Arc<AtomicU32>,
+        }
+
+        impl RawHttp for PollHttp {
+            async fn send(
+                &self,
+                _cx: &Cx,
+                method: Method,
+                url: String,
+                _headers: Vec<(String, String)>,
+                _body: Vec<u8>,
+                _timeout: Option<Duration>,
+            ) -> Result<Response, ClientError> {
+                if method == Method::Post {
+                    if url.ends_with("/cancel") {
+                        self.cancels.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Response::new(200, "cancelled", b"{}".to_vec()));
+                    }
+                    return Ok(Response::new(202, "accepted", RESP_202.to_vec()));
+                }
+                assert_eq!(method, Method::Get);
+                assert!(url.ends_with(fixture_handle().as_str()));
+                let n = self.gets.fetch_add(1, Ordering::Relaxed);
+                let (status, body) = match n {
+                    0 => (429, Vec::new()),
+                    1 => (401, Vec::new()),
+                    2 => (503, Vec::new()),
+                    3 => return Err(ClientError::Io(std::io::Error::other("socket closed"))),
+                    4 => (200, response_for_handle(RESP_200_SINGLE, &fixture_handle())),
+                    _ => unreachable!("unexpected extra poll"),
+                };
+                Ok(Response::new(status, "poll", body))
+            }
+        }
+
+        for passive in [false, true] {
+            for limit in 0..=5 {
+                asupersync::test_utils::run_test(move || async move {
+                    let http = PollHttp::default();
+                    let mut config = cleanup_http_config(Duration::from_secs(5));
+                    config.retry.base_delay_ms = 0;
+                    config.retry.deterministic_jitter = false;
+                    config.retry.max_attempts = 5;
+                    let client = SnowflakeHttpClient::new(config, http.clone());
+                    let cx = Cx::for_testing();
+                    let mut auth = FakeAuth::resigning();
+                    let plan = fast_poll_plan(limit);
+                    let (outcome, stats) = if passive {
+                        let (result, stats) = check_statement_status_with_auth(
+                            &cx,
+                            &client,
+                            &mut auth,
+                            fixture_handle(),
+                            plan,
+                        )
+                        .await;
+                        (result.map(|_| ()), stats)
+                    } else {
+                        let (result, stats) = run_statement_with_auth(
+                            &cx,
+                            &client,
+                            &mut auth,
+                            SubmitStatementRequest::new("select 1"),
+                            SubmitQueryParams::default(),
+                            plan,
+                        )
+                        .await;
+                        (result.map(|_| ()), stats)
+                    };
+                    assert_eq!(http.gets.load(Ordering::Relaxed), limit);
+                    assert_eq!(stats.polls, limit);
+                    if limit == 5 {
+                        assert!(matches!(outcome, SnowflakeOutcome::Ok(())), "{outcome:?}");
+                    } else {
+                        assert!(
+                            matches!(outcome, SnowflakeOutcome::Cancelled(ref reason)
+                            if reason.kind == CancelKind::PollQuota),
+                            "{outcome:?}"
+                        );
+                    }
+                    assert_eq!(
+                        http.cancels.load(Ordering::Relaxed),
+                        u32::from(!passive && limit < 5)
+                    );
+                });
+            }
         }
     }
 
