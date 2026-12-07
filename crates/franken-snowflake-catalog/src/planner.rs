@@ -19,6 +19,10 @@ use crate::predicate::{
     validate_predicate,
 };
 
+#[path = "planner/summary.rs"]
+mod summary;
+pub use summary::{AggregateOp, DatasetMetric, DatasetSummary};
+
 const PLANNER_LOG_SCHEMA_VERSION: u16 = 1;
 const DATASET_STATEMENT_TIMEOUT_SECONDS: u32 = 60;
 const MAX_DATASET_STATEMENT_TIMEOUT_SECONDS: u32 = 86_400;
@@ -87,6 +91,9 @@ pub struct DatasetQueryRequest {
     /// Sort keys, from highest to lowest priority. Empty preserves unordered reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order_by: Vec<DatasetSortKey>,
+    /// Server-side aggregation of filtered rows. Mutually exclusive with select.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarize: Option<DatasetSummary>,
     /// Optional entity filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity: Option<String>,
@@ -410,7 +417,21 @@ fn plan_dataset_query_bounded(
         .iter()
         .map(|column| (*column).clone())
         .collect::<Vec<_>>();
-    let projection = resolve_projection(manifest, &dataset_columns, request, &mut refusals);
+    let summary = match &request.summarize {
+        Some(_) if !request.select.is_empty() => return Err(vec![summary::summary_refusal(
+            "select and summarize both define the output columns; choose one",
+        )]),
+        Some(summary) if !dataset_columns.is_empty() => {
+            Some(summary.compile(&dataset_columns).map_err(|error| vec![error])?)
+        }
+        _ => None,
+    };
+    let projection: Vec<String> = if let Some(summary) = &summary {
+        summary.projection.clone()
+    } else {
+        resolve_projection(manifest, &dataset_columns, request, &mut refusals)
+            .iter().map(|column| quote_identifier(&column.column)).collect()
+    };
     if projection.is_empty() && refusals.is_empty() {
         refusals.push(PlanRefusal {
             code: "FSNOW_COLUMN_UNKNOWN".to_owned(),
@@ -424,8 +445,18 @@ fn plan_dataset_query_bounded(
     let mut sort_terms = Vec::new();
     let mut ordered_columns = BTreeSet::new();
     for key in &request.order_by {
-        match find_column_in_refs(&key.column, &dataset_columns) {
-            Ok(column) if ordered_columns.insert(&column.column) => {
+        let term = if let Some(summary) = &summary {
+            summary.outputs.iter().position(|output| output == &key.column)
+                .map(|index| (index + 1).to_string())
+                .ok_or_else(|| summary::summary_refusal(format!(
+                    "summary order_by requires an exact group column or metric alias: {:?}", key.column
+                )))
+        } else {
+            find_column_in_refs(&key.column, &dataset_columns)
+                .map(|column| quote_identifier(&column.column))
+        };
+        match term {
+            Ok(term) if ordered_columns.insert(term.clone()) => {
                 let direction = match key.direction {
                     SortDirection::Asc => "ASC",
                     SortDirection::Desc => "DESC",
@@ -434,14 +465,11 @@ fn plan_dataset_query_bounded(
                     NullPlacement::First => "FIRST",
                     NullPlacement::Last => "LAST",
                 };
-                sort_terms.push(format!(
-                    "{} {direction} NULLS {nulls}",
-                    quote_identifier(&column.column)
-                ));
+                sort_terms.push(format!("{term} {direction} NULLS {nulls}"));
             }
-            Ok(column) => refusals.push(PlanRefusal {
+            Ok(_) => refusals.push(PlanRefusal {
                 code: "FSNOW_ORDER_DUPLICATE".to_owned(),
-                message: format!("order_by repeats catalog column {:?}", column.column),
+                message: format!("order_by repeats a column: {:?}", key.column),
                 did_you_mean: Vec::new(),
             }),
             Err(refusal) => refusals.push(refusal),
@@ -473,13 +501,7 @@ fn plan_dataset_query_bounded(
     let mut next_binding = 1usize;
     let mut sql = String::new();
     sql.push_str("SELECT ");
-    sql.push_str(
-        &projection
-            .iter()
-            .map(|column| quote_identifier(&column.column))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+    sql.push_str(&projection.join(", "));
     sql.push_str(" FROM ");
     sql.push_str(&quote_qualified_object(
         &manifest.database,
@@ -522,6 +544,10 @@ fn plan_dataset_query_bounded(
         sql.push_str(&where_clauses.join(" AND "));
     }
 
+    if let Some(summary) = &summary && !summary.groups.is_empty() {
+        sql.push_str(" GROUP BY ");
+        sql.push_str(&summary.groups.join(", "));
+    }
     if !sort_terms.is_empty() {
         sql.push_str(" ORDER BY ");
         sql.push_str(&sort_terms.join(", "));
@@ -1617,6 +1643,79 @@ mod tests {
                 .map(|b| (b.binding_type.as_str(), b.value.as_str())),
             Some(("BOOLEAN", "true"))
         );
+    }
+
+    #[test]
+    fn grouped_summary_filters_before_aggregating_and_orders_output_before_limit() -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let mut request = base_dataset_request(Some(2));
+        request.from = Some("2025-01-01".into());
+        let plan = |request: &DatasetQueryRequest| {
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), request)
+                .map_err(|errors| format!("{errors:?}"))
+        };
+        let row_plan = plan(&request)?;
+        request.summarize = Some(serde_json::from_value(json!({
+            "group_by": ["entity_id"],
+            "metrics": [
+                {"op":"count", "as":"rows"},
+                {"op":"sum","column":"value","as":"VALUE"},
+                {"op":"count_distinct","column":"EVENT_DATE","as":"distinct days"}
+            ]
+        })).map_err(|e| e.to_string())?);
+        request.order_by = serde_json::from_value(json!([{"column":"VALUE","direction":"desc"},{"column":"ENTITY_ID"}])).map_err(|e| e.to_string())?;
+        let grouped = plan(&request)?;
+        assert_eq!(grouped.sql, r#"SELECT "ENTITY_ID", COUNT(*) AS "rows", SUM("VALUE") AS "VALUE", COUNT(DISTINCT "EVENT_DATE") AS "distinct days" FROM "ANALYTICS"."PUBLIC"."EVENTS_DAILY" WHERE "EVENT_DATE" >= ? GROUP BY "ENTITY_ID" ORDER BY 3 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT ?"#);
+        assert_eq!(grouped.bindings, row_plan.bindings);
+        assert_ne!(grouped.plan_id, row_plan.plan_id);
+        assert_eq!(grouped.pushdown.projected_columns, 4);
+        assert_eq!(grouped.guardrails.result_row_cap, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn whole_selection_metrics_quote_aliases_and_preserve_null_aggregate_semantics() -> Result<(), String> {
+        let mut request = base_dataset_request(Some(1));
+        request.summarize = Some(serde_json::from_value(json!({"metrics":[
+            {"op":"count","as":"rows"},
+            {"op":"count","column":"VALUE","as":"non null"},
+            {"op":"avg","column":"VALUE","as":"average"},
+            {"op":"min","column":"EVENT_DATE","as":"earliest"},
+            {"op":"max","column":"VALUE","as":"top\"value"}
+        ]})).map_err(|e| e.to_string())?);
+        let plan = plan_dataset_query(&fixture_manifest("events_daily"), &fixture_columns("events_daily"), &built_in_operator_catalog(), &request)
+            .map_err(|errors| format!("{errors:?}"))?;
+        assert_eq!(plan.sql, r#"SELECT COUNT(*) AS "rows", COUNT("VALUE") AS "non null", AVG("VALUE") AS "average", MIN("EVENT_DATE") AS "earliest", MAX("VALUE") AS "top""value" FROM "ANALYTICS"."PUBLIC"."EVENTS_DAILY" LIMIT ?"#);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_summaries_fail_before_submission() -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let count = json!({"op":"count","as":"n"});
+        for (summary, select, order, code) in [
+            (json!({"metrics":[]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[count.clone()]}), "VALUE", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[count.clone()]}), "", "VALUE", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[count.clone(),count.clone()]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"group_by":["entity_id","ENTITY_ID"],"metrics":[count.clone()]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"group_by":["ENTITY_ID"],"metrics":[{"op":"count","as":"ENTITY_ID"}]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[{"op":"sum","column":"ENTITY_ID","as":"bad"}]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[{"op":"max","as":"bad"}]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[{"op":"count","as":""}]}), "", "", "FSNOW_DATASET_SUMMARY_INVALID"),
+            (json!({"metrics":[{"op":"sum","column":"MISSING","as":"x"}]}), "", "", "FSNOW_COLUMN_UNKNOWN"),
+        ] {
+            let mut request = base_dataset_request(Some(3));
+            request.summarize = Some(serde_json::from_value(summary).map_err(|e| e.to_string())?);
+            if !select.is_empty() { request.select.push(select.into()); }
+            if !order.is_empty() { request.order_by.push(DatasetSortKey { column: order.into(), direction: SortDirection::Desc, nulls: NullPlacement::Last }); }
+            let refusals = plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request).expect_err("invalid summary reached SQL");
+            assert_eq!(refusals[0].code, code);
+        }
+        assert!(serde_json::from_value::<DatasetSummary>(json!({"metrics":[{"op":"SUM(VALUE)","as":"total"}]})).is_err());
+        Ok(())
     }
 
     #[test]

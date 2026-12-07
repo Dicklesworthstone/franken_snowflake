@@ -1,5 +1,5 @@
 //! Dataset-mode queries: `query plan|run|submit --dataset <id> [--entity] [--from]
-//! [--to] [--as-of] [--select a,b] [--order-by <sort-keys-json>] [--filter <predicate-json>] [--limit N]`.
+//! [--to] [--as-of] [--select a,b | --summarize <json>] [--order-by <sort-keys-json>] [--filter <predicate-json>] [--limit N]`.
 //!
 //! The catalog crate's planner compiles a named dataset plus axis hints into
 //! pushed-down SQL with positional typed bindings (never interpolated values),
@@ -9,7 +9,7 @@
 //! plan for the envelope; the live module executes it with the same bindings.
 
 use franken_snowflake_catalog::planner::{
-    DatasetQueryRequest, DatasetQueryTagPolicy, DatasetSortKey, PlanRefusal, QueryPlan,
+    DatasetQueryRequest, DatasetQueryTagPolicy, DatasetSortKey, DatasetSummary, PlanRefusal, QueryPlan,
     plan_dataset_query_with_byte_cap,
 };
 use franken_snowflake_catalog::predicate::PredicateAst;
@@ -38,6 +38,8 @@ pub struct DatasetQuerySpec {
     pub select: Vec<String>,
     /// Ordered array of catalog sort keys encoded as JSON.
     pub order_by: Option<String>,
+    /// Server-side group keys and aggregate metrics encoded as JSON.
+    pub summarize: Option<String>,
     /// Predicate AST as JSON (`{"column":..,"op":..,"value":..}` or `{"and":[..]}`).
     pub filter: Option<String>,
     pub limit: Option<String>,
@@ -259,6 +261,11 @@ fn plan_dataset_for(
             }
         },
     };
+    let summarize = spec.summarize.as_deref().map(|raw| {
+        serde_json::from_str::<DatasetSummary>(raw).map_err(|error| {
+            usage(format!("--summarize requires a JSON object with metrics and optional group_by: {error}"))
+        })
+    }).transpose()?;
     let order_by = match spec.order_by.as_deref() {
         Some(raw) => {
             let keys: Vec<DatasetSortKey> = serde_json::from_str(raw).map_err(|err| {
@@ -362,6 +369,7 @@ fn plan_dataset_for(
         dataset_id: dataset.manifest.id.clone(),
         select: spec.select.clone(),
         order_by,
+        summarize,
         entity: spec.entity.clone(),
         from: spec.from.clone(),
         to: spec.to.clone(),
@@ -604,6 +612,7 @@ pub fn run_command_for(
         ("--to", &spec.to),
         ("--as-of", &spec.as_of),
         ("--order-by", &spec.order_by),
+        ("--summarize", &spec.summarize),
         ("--limit", &spec.limit),
         ("--role", &options.role),
         ("--warehouse", &options.warehouse),

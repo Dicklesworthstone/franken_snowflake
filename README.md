@@ -738,6 +738,21 @@ to `last`. Pass `"nulls":"first"` to override it. Include a unique final key
 when ties must have a reproducible order. A sort column may be outside the
 projection. MCP accepts the same JSON string in `order_by`.
 
+To get the largest groups by total value, aggregate the filtered dataset in Snowflake:
+
+```sh
+franken-snowflake query run --dataset events_daily \
+  --summarize '{"group_by":["ENTITY_ID"],"metrics":[{"op":"sum","column":"VALUE","as":"total"},{"op":"count","as":"rows"}]}' \
+  --order-by '[{"column":"total","direction":"desc"},{"column":"ENTITY_ID"}]' --limit 10 --json
+```
+
+Omit `group_by` to compute one summary for the whole selection. Metrics support
+`count`, `count_distinct`, `sum`, `avg`, `min` and `max`. A columnless `count`
+counts rows including NULLs. With a column it counts non-NULL values. Source
+filters apply before grouping, and the limit applies to output groups.
+Use exact group output names or metric aliases in `order_by`. The same
+`summarize` JSON string works for MCP query plan, run, submit, and local export.
+
 The MCP `query_submit` tool uses the same handler: choose `sql` or `dataset_id`.
 Dataset axes and `limit` use string parameters; `statement_timeout` is an integer.
 It returns an accepted handle as ordinary content, including when cancellation

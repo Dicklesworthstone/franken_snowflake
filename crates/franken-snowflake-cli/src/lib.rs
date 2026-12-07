@@ -599,7 +599,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.plan",
-        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--allow-multiple-statements] [--bindings-env <env-var>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--order-by <json>] [--filter <json>]) [--limit <n>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--query-tag <tag>] --json",
+        invocation: "franken-snowflake query plan --profile <profile> (--sql <sql> [--allow-multiple-statements] [--bindings-env <env-var>] | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b | --summarize <json>] [--order-by <json>] [--filter <json>]) [--limit <n>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--query-tag <tag>] --json",
         output_contract_id: "fsnow.query.plan.v1",
         description: "Validate and explain a read-only SQL plan or explicitly allowed batch without submitting it.",
         read_only: true,
@@ -609,7 +609,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.run",
-        invocation: "franken-snowflake query [run] --profile <profile> (--sql <sql> | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b] [--order-by <json>] [--filter <json>]) [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--raw-cells] [--allow-multiple-statements] --json",
+        invocation: "franken-snowflake query [run] --profile <profile> (--sql <sql> | --dataset <id> [--entity <v>] [--from <t>] [--to <t>] [--as-of <t>] [--select a,b | --summarize <json>] [--order-by <json>] [--filter <json>]) [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--raw-cells] [--allow-multiple-statements] --json",
         output_contract_id: "fsnow.query.run.v2",
         description: "Submit a SQL API statement; `query --sql` shorthand maps to this surface.",
         read_only: true,
@@ -619,7 +619,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.submit",
-        invocation: "franken-snowflake query submit [--profile <profile>] (--sql <sql> [--allow-multiple-statements] | --dataset <id>) [--entity <key>] [--from <date>] [--to <date>] [--as-of <instant>] [--select <columns>] [--order-by <json>] [--filter <json>] [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
+        invocation: "franken-snowflake query submit [--profile <profile>] (--sql <sql> [--allow-multiple-statements] | --dataset <id>) [--entity <key>] [--from <date>] [--to <date>] [--as-of <instant>] [--select <columns> | --summarize <json>] [--order-by <json>] [--filter <json>] [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
         output_contract_id: "fsnow.query.submit.v1",
         description: "Submit raw reads or a catalog dataset asynchronously and return its handle without polling or fetching results. Dataset mode preserves typed bindings, catalog provenance, server LIMIT and timeout. Success means accepted handoff; use query status/fetch/cancel or export fetch afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
         read_only: true,
@@ -1679,8 +1679,8 @@ fn dataset_spec(
     command_id: &'static str,
     output_contract_id: &'static str,
 ) -> Result<Option<dataset_mode::DatasetQuerySpec>, Outcome> {
-    const AXIS_FLAGS: [&str; 7] = [
-        "--entity", "--from", "--to", "--as-of", "--select", "--order-by", "--filter",
+    const AXIS_FLAGS: [&str; 8] = [
+        "--entity", "--from", "--to", "--as-of", "--select", "--order-by", "--summarize", "--filter",
     ];
     let dataset_id = value_after(args, "--dataset");
     let axis_present: Vec<&str> = AXIS_FLAGS
@@ -1743,6 +1743,10 @@ fn dataset_spec(
             vec![],
         ));
     }
+    if flag_present(args, "--select") && flag_present(args, "--summarize") {
+        return Err(usage_error(output, command_id, output_contract_id,
+            "--select and --summarize both define the output columns; choose one.", vec![], vec![]));
+    }
     Ok(Some(dataset_mode::DatasetQuerySpec {
         dataset_id,
         // A dataset already names its source. A global default profile must
@@ -1754,6 +1758,7 @@ fn dataset_spec(
         as_of: value_after(args, "--as-of"),
         select,
         order_by: raw_value_after(args, "--order-by"),
+        summarize: raw_value_after(args, "--summarize"),
         filter: raw_value_after(args, "--filter"),
         limit: value_after(args, "--limit"),
     }))
@@ -4139,6 +4144,12 @@ fn dataset_mode_inputs() -> Vec<InputSpec> {
             "string",
             false,
             "Dataset mode: comma-separated projection (--select)",
+        ),
+        input(
+            "summarize",
+            "string",
+            false,
+            "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min, max. Omit column for count(*) (--summarize).",
         ),
         input(
             "order_by",
@@ -7290,6 +7301,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--max-stage-refs"
             | "--name"
             | "--order-by"
+            | "--summarize"
             | "--out"
             | "--profile"
             | "--query-id"

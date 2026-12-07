@@ -1400,6 +1400,11 @@ mod fastmcp_surface {
                 false,
             ),
             ParamSpec::string(
+                "summarize",
+                "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
+                false,
+            ),
+            ParamSpec::string(
                 "order_by",
                 "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
                 false,
@@ -1483,6 +1488,7 @@ mod fastmcp_surface {
             ("to", "--to"),
             ("as_of", "--as-of"),
             ("select", "--select"),
+            ("summarize", "--summarize"),
             ("order_by", "--order-by"),
             ("filter", "--filter"),
             ("limit", "--limit"),
@@ -1566,6 +1572,11 @@ mod fastmcp_surface {
             ParamSpec::string(
                 "select",
                 "Dataset mode: comma-separated column list to project.",
+                false,
+            ),
+            ParamSpec::string(
+                "summarize",
+                "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
                 false,
             ),
             ParamSpec::string(
@@ -1670,6 +1681,7 @@ mod fastmcp_surface {
             ("to", "--to"),
             ("as_of", "--as-of"),
             ("select", "--select"),
+            ("summarize", "--summarize"),
             ("order_by", "--order-by"),
             ("filter", "--filter"),
             ("limit", "--limit"),
@@ -1856,6 +1868,11 @@ mod fastmcp_surface {
                 ParamSpec::string("as_of", "Dataset Time Travel timestamp.", false),
                 ParamSpec::string("select", "Comma-separated dataset projection columns.", false),
                 ParamSpec::string(
+                    "summarize",
+                    "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
+                    false,
+                ),
+                ParamSpec::string(
                     "order_by",
                     "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
                     false,
@@ -1965,6 +1982,7 @@ mod fastmcp_surface {
                 ("to", "--to"),
                 ("as_of", "--as-of"),
                 ("select", "--select"),
+                ("summarize", "--summarize"),
                 ("order_by", "--order-by"),
                 ("filter", "--filter"),
                 ("limit", "--limit"),
@@ -2967,6 +2985,7 @@ mod fastmcp_surface {
                 "as_of",
                 "select",
                 "order_by",
+                "summarize",
                 "filter",
                 "limit",
             ] {
@@ -3114,13 +3133,28 @@ mod fastmcp_surface {
                     .expect_err("invalid asynchronous source or options");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
             }
-            for key in ["entity", "from", "to", "as_of", "select", "order_by", "filter", "limit"] {
+            for key in ["entity", "from", "to", "as_of", "select", "order_by", "summarize", "filter", "limit"] {
                 let mut arguments = json!({"sql": "SELECT 1"});
                 arguments[key] = json!("10");
                 let error = ReadVerb::QuerySubmit
                     .cli_args(&arguments)
                     .expect_err("dataset options must not be silently ignored in raw mode");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn grouped_summary_arguments_reach_every_dataset_query_entry() -> Result<(), String> {
+            let summary = r#"{"group_by":["region"],"metrics":[{"op":"count","as":"n"}]}"#;
+            for verb in [ReadVerb::QueryPlan, ReadVerb::QueryRun, ReadVerb::QuerySubmit, ReadVerb::ExportRun] {
+                let mut args = json!({"dataset_id":"sales","summarize":summary});
+                if verb == ReadVerb::ExportRun {
+                    args["out"] = json!("totals.csv");
+                    args["format"] = json!("csv");
+                }
+                let cli = verb.cli_args(&args).map_err(|error| format!("{error:?}"))?;
+                assert!(cli.windows(2).any(|pair| pair == ["--summarize", summary]));
             }
             Ok(())
         }
