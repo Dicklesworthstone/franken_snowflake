@@ -37,7 +37,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub type CacheResult<T> = Result<T, CacheError>;
 
 /// The currently supported schema version for the repository contract.
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion(1);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion(2);
 
 /// Schema version tracked by explicit migrations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -618,7 +618,7 @@ pub trait CacheBackend {
 
     fn append_export(&self, record: ExportRecord) -> CacheResult<()>;
     fn exports_for_receipt(&self, receipt_id: &str) -> CacheResult<Vec<ExportRecord>>;
-    /// One export by its id (the id `export run` reports).
+    /// First recorded occurrence of the content id reported by `export run`.
     fn export(&self, export_id: &str) -> CacheResult<Option<ExportRecord>>;
 
     fn append_cost_history(&self, record: CostHistoryRecord) -> CacheResult<()>;
@@ -678,6 +678,14 @@ pub struct RetentionPolicy {
     pub max_snapshots_per_scope: Option<usize>,
 }
 
+/// The first receipt keeps its canonical content-id lookup. Other receipts retain
+/// their own destination, encoding, and timestamp for the same artifact bytes.
+#[derive(Debug)]
+struct ExportOccurrences {
+    first: ExportRecord,
+    others: BTreeMap<String, ExportRecord>,
+}
+
 /// Dependency-light in-memory backend for unit tests and offline harnesses.
 #[derive(Debug)]
 pub struct InMemoryCache {
@@ -688,7 +696,7 @@ pub struct InMemoryCache {
     query_plans: RefCell<BTreeMap<String, QueryPlanRecord>>,
     query_receipts: RefCell<BTreeMap<String, QueryReceiptRecord>>,
     partition_metadata: RefCell<BTreeMap<(String, u32), PartitionMetadataRecord>>,
-    exports: RefCell<BTreeMap<String, ExportRecord>>,
+    exports: RefCell<BTreeMap<String, ExportOccurrences>>,
     cost_history: RefCell<BTreeMap<String, CostHistoryRecord>>,
     replay_bundles: RefCell<BTreeMap<String, OfflineReplayBundleRecord>>,
     audit_events: RefCell<BTreeMap<String, AuditEventRecord>>,
@@ -1028,11 +1036,23 @@ impl CacheBackend for InMemoryCache {
         // that string is the destination, not the addressed content — and rejected
         // every real export while the SQLite backend accepted it.
         record.content_address.verify_well_formed("export_record")?;
-        // First-write-wins, mirroring the SQLite `INSERT OR IGNORE`.
-        self.exports
-            .borrow_mut()
-            .entry(record.export_id.clone())
-            .or_insert(record);
+        match self.exports.borrow_mut().entry(record.export_id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(ExportOccurrences {
+                    first: record,
+                    others: BTreeMap::new(),
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let occurrences = entry.get_mut();
+                if occurrences.first.receipt_id != record.receipt_id {
+                    occurrences
+                        .others
+                        .entry(record.receipt_id.clone())
+                        .or_insert(record);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1044,7 +1064,13 @@ impl CacheBackend for InMemoryCache {
             .exports
             .borrow()
             .values()
-            .filter(|export| export.receipt_id == receipt_id)
+            .filter_map(|occurrences| {
+                if occurrences.first.receipt_id == receipt_id {
+                    Some(&occurrences.first)
+                } else {
+                    occurrences.others.get(receipt_id)
+                }
+            })
             .cloned()
             .collect();
         exports.sort_by(|a, b| {
@@ -1056,7 +1082,11 @@ impl CacheBackend for InMemoryCache {
     }
 
     fn export(&self, export_id: &str) -> CacheResult<Option<ExportRecord>> {
-        Ok(self.exports.borrow().get(export_id).cloned())
+        Ok(self
+            .exports
+            .borrow()
+            .get(export_id)
+            .map(|occurrences| occurrences.first.clone()))
     }
 
     fn append_cost_history(&self, record: CostHistoryRecord) -> CacheResult<()> {
@@ -1159,23 +1189,28 @@ impl FrankenSqliteCache {
 
     /// Apply the current explicit migration set.
     pub fn migrate_up(&self) -> CacheResult<()> {
-        execute_batch(&self.conn, MIGRATION_1_UP)?;
-        let hash = blake3_hex(MIGRATION_1_UP.as_bytes());
-        self.conn.execute_sync(
-            "INSERT OR IGNORE INTO schema_migrations \
-             (version, name, applied_at_ms, content_hash) VALUES (?1, ?2, ?3, ?4)",
-            &[
-                Value::BigInt(i64::from(CURRENT_SCHEMA_VERSION.0)),
-                Value::Text("initial_cache_repository".to_owned()),
-                Value::BigInt(0),
-                Value::Text(hash),
-            ],
-        )?;
+        for (version, name, sql) in [
+            (1, "initial_cache_repository", MIGRATION_1_UP),
+            (2, "export_receipt_occurrences", MIGRATION_2_UP),
+        ] {
+            execute_batch(&self.conn, sql)?;
+            self.conn.execute_sync(
+                "INSERT OR IGNORE INTO schema_migrations \
+                 (version, name, applied_at_ms, content_hash) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    Value::BigInt(version),
+                    Value::Text(name.to_owned()),
+                    Value::BigInt(0),
+                    Value::Text(blake3_hex(sql.as_bytes())),
+                ],
+            )?;
+        }
         Ok(())
     }
 
     /// Roll back the current migration set. Intended for no-account tests.
     pub fn migrate_down(&self) -> CacheResult<()> {
+        execute_batch(&self.conn, "DROP TABLE IF EXISTS export_occurrences")?;
         execute_batch(&self.conn, MIGRATION_1_DOWN)
     }
 
@@ -1542,20 +1577,31 @@ impl CacheBackend for FrankenSqliteCache {
         // exported bytes live at an external target, so the digest is not
         // recomputable here) and fail closed on a malformed address.
         record.content_address.verify_well_formed("export_record")?;
+        let params = [
+            Value::Text(record.export_id),
+            Value::Text(record.receipt_id),
+            Value::Text(export_kind_to_str(&record.export_kind).to_owned()),
+            Value::Text(record.target_uri_redacted),
+            Value::Text(record.content_address.digest_hex),
+            u64_value("byte_len", record.content_address.byte_len)?,
+            opt_u64("row_count", record.row_count)?,
+            u64_value("created_at_ms", record.created_at_ms)?,
+        ];
+        // Keep the v1 table as the canonical first occurrence. A retry never
+        // changes its metadata, even if a second receipt wrote the same bytes.
         self.execute(
             "INSERT OR IGNORE INTO exports \
              (export_id, receipt_id, export_kind, target_uri_redacted, content_hash, byte_len, \
               row_count, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            &[
-                Value::Text(record.export_id),
-                Value::Text(record.receipt_id),
-                Value::Text(export_kind_to_str(&record.export_kind).to_owned()),
-                Value::Text(record.target_uri_redacted),
-                Value::Text(record.content_address.digest_hex),
-                u64_value("byte_len", record.content_address.byte_len)?,
-                opt_u64("row_count", record.row_count)?,
-                u64_value("created_at_ms", record.created_at_ms)?,
-            ],
+            &params,
+        )?;
+        self.execute(
+            "INSERT OR IGNORE INTO export_occurrences \
+             (export_id, receipt_id, export_kind, target_uri_redacted, content_hash, byte_len, \
+              row_count, created_at_ms) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM exports \
+             WHERE export_id = ?1 AND receipt_id <> ?2",
+            &params,
         )
     }
 
@@ -1563,7 +1609,11 @@ impl CacheBackend for FrankenSqliteCache {
         self.query(
             "SELECT export_id, receipt_id, export_kind, target_uri_redacted, content_hash, \
                     byte_len, row_count, created_at_ms \
-             FROM exports WHERE receipt_id = ?1 ORDER BY created_at_ms DESC, export_id ASC",
+             FROM exports WHERE receipt_id = ?1 UNION ALL \
+             SELECT export_id, receipt_id, export_kind, target_uri_redacted, content_hash, \
+                    byte_len, row_count, created_at_ms \
+             FROM export_occurrences WHERE receipt_id = ?1 \
+             ORDER BY created_at_ms DESC, export_id ASC",
             &[Value::Text(receipt_id.to_owned())],
         )?
         .iter()
@@ -2370,6 +2420,21 @@ CREATE INDEX IF NOT EXISTS idx_query_audit_log_command
 "#;
 
 #[cfg(feature = "frankensqlite")]
+const MIGRATION_2_UP: &str = r#"
+CREATE TABLE IF NOT EXISTS export_occurrences (
+  export_id TEXT NOT NULL,
+  receipt_id TEXT NOT NULL,
+  export_kind TEXT NOT NULL,
+  target_uri_redacted TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  byte_len INTEGER NOT NULL,
+  row_count INTEGER,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (receipt_id, export_id)
+);
+"#;
+
+#[cfg(feature = "frankensqlite")]
 const MIGRATION_1_DOWN: &str = r#"
 DROP TABLE IF EXISTS query_audit_log;
 DROP TABLE IF EXISTS offline_replay_bundles;
@@ -2509,6 +2574,54 @@ mod tests {
             tampered.verify("unit", payload),
             Err(CacheError::HashMismatch { .. })
         ));
+    }
+
+    pub(super) fn same_content_exports() -> (ExportRecord, ExportRecord) {
+        let address = ContentAddress::blake3(b"same artifact bytes");
+        let first = ExportRecord {
+            export_id: format!("fsnow-export-{}", address.digest_hex),
+            receipt_id: "receipt-a".to_owned(),
+            export_kind: ExportKind::LocalJsonl,
+            target_uri_redacted: "first.jsonl".to_owned(),
+            content_address: address,
+            row_count: Some(1),
+            created_at_ms: 10,
+        };
+        let second = ExportRecord {
+            receipt_id: "receipt-b".to_owned(),
+            target_uri_redacted: "second.jsonl".to_owned(),
+            created_at_ms: 20,
+            ..first.clone()
+        };
+        (first, second)
+    }
+
+    pub(super) fn assert_export_occurrences(cache: &dyn CacheBackend) -> CacheResult<()> {
+        let (first, second) = same_content_exports();
+        assert_eq!(cache.export(&first.export_id)?, Some(first.clone()));
+        assert_eq!(cache.exports_for_receipt("receipt-a")?, vec![first]);
+        assert_eq!(cache.exports_for_receipt("receipt-b")?, vec![second]);
+        assert!(cache.exports_for_receipt("unrelated")?.is_empty());
+        Ok(())
+    }
+
+    pub(super) fn append_export_occurrences(cache: &dyn CacheBackend) -> CacheResult<()> {
+        let (first, second) = same_content_exports();
+        cache.append_export(first.clone())?;
+        cache.append_export(second.clone())?;
+        for record in [first, second] {
+            cache.append_export(ExportRecord {
+                target_uri_redacted: "retry.jsonl".to_owned(),
+                created_at_ms: 30,
+                ..record
+            })?;
+        }
+        assert_export_occurrences(cache)
+    }
+
+    #[test]
+    fn identical_export_bytes_retain_each_receipt() -> CacheResult<()> {
+        append_export_occurrences(&InMemoryCache::new())
     }
 
     #[test]
@@ -3063,6 +3176,29 @@ mod frankensqlite_tests {
             vec!["snap-new", "snap-other", "snap-mid", "snap-old"]
         );
         Ok(())
+    }
+
+    #[test]
+    fn sqlite_upgrades_v1_exports_and_preserves_each_receipt() -> CacheResult<()> {
+        let cache = FrankenSqliteCache::open_memory()?;
+        cache.migrate_down()?;
+        execute_batch(&cache.conn, MIGRATION_1_UP)?;
+        let (first, _) = super::tests::same_content_exports();
+        cache.execute(
+            "INSERT INTO exports (export_id, receipt_id, export_kind, target_uri_redacted, \
+             content_hash, byte_len, row_count, created_at_ms) \
+             VALUES (?1, 'receipt-a', 'local_jsonl', 'first.jsonl', ?2, ?3, 1, 10)",
+            &[
+                Value::Text(first.export_id.clone()),
+                Value::Text(first.content_address.digest_hex.clone()),
+                u64_value("byte_len", first.content_address.byte_len)?,
+            ],
+        )?;
+        cache.migrate_up()?;
+        assert_eq!(cache.export(&first.export_id)?, Some(first.clone()));
+        super::tests::append_export_occurrences(&cache)?;
+        cache.migrate_up()?;
+        super::tests::assert_export_occurrences(&cache)
     }
 
     #[test]

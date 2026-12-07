@@ -3332,6 +3332,19 @@ pub fn receipt_show_outcome(
         .cache
         .partitions_for_receipt(&record.receipt_id)
         .unwrap_or_default();
+    let exports = match store.cache.exports_for_receipt(&record.receipt_id) {
+        Ok(exports) => exports,
+        Err(error) => {
+            return cache_error(
+                format,
+                "receipt.show",
+                "fsnow.receipt.show.v1",
+                request_id,
+                Some(record.profile_id),
+                &error,
+            );
+        }
+    };
     let audit_events: Vec<Json> = store
         .cache
         .audit_events()
@@ -3384,6 +3397,10 @@ pub fn receipt_show_outcome(
             (
                 "partitions",
                 json_array(partitions.iter().map(Json::from_value).collect()),
+            ),
+            (
+                "exports",
+                json_array(exports.iter().map(Json::from_value).collect()),
             ),
             ("audit_events", json_array(audit_events)),
             (

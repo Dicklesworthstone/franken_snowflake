@@ -1039,6 +1039,18 @@ mod tests {
     }
 
     #[test]
+    fn reopening_existing_export_lines_recovers_each_receipt() -> CacheResult<()> {
+        let dir = temp_dir("export-occurrences");
+        let cache = FileCache::open(&dir)?;
+        crate::tests::append_export_occurrences(&cache)?;
+        drop(cache);
+        let reopened = FileCache::open(&dir)?;
+        crate::tests::assert_export_occurrences(&reopened)?;
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
     fn file_cache_persists_across_reopen_and_keeps_first_write() -> CacheResult<()> {
         let dir = temp_dir("reopen");
         {
