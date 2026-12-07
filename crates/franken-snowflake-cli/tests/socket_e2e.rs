@@ -3186,6 +3186,64 @@ fn an_unreadable_ca_bundle_is_a_profile_error() {
     assert!(server.seen().is_empty(), "{:?}", server.seen());
 }
 
+#[test]
+fn exhausted_poll_receipts_include_http_retries_for_owned_and_existing_handles() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f216";
+    for verb in ["run", "fetch", "status"] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, |request, _| {
+            if request.is_submit() {
+                running(HANDLE)
+            } else if request.is_poll_of(HANDLE) {
+                scenarios::rate_limited()
+            } else if request.path().ends_with("/cancel") {
+                scenarios::cancel()
+            } else {
+                not_found()
+            }
+        });
+        let h = Harness::new(&format!("poll-receipt-{verb}"), &cert);
+        let mut args = vec!["query", verb];
+        if verb == "run" {
+            args.extend(["--sql", "select 1"]);
+        } else {
+            args.push(HANDLE);
+        }
+        args.extend(["--profile", "sock", "--json"]);
+        let run = h.finish(
+            &args,
+            h.command(server.port, &args)
+                .env("FRANKEN_SNOWFLAKE_SOCK_MAX_POLLS", "2")
+                .output()
+                .expect("query"),
+        );
+        assert_eq!(run.exit, 5, "{}", run.context());
+        assert_eq!(run.envelope["error"]["code"], "FSNOW-5004");
+        let seen = server.seen();
+        let gets = seen.iter().filter(|r| r.is_poll_of(HANDLE)).count();
+        assert_eq!(gets, 2, "{seen:?}");
+        if verb == "run" {
+            assert_eq!(
+                seen.iter()
+                    .filter(|r| r.path().ends_with("/cancel"))
+                    .count(),
+                1
+            );
+        } else {
+            assert_passive_wire(&seen);
+        }
+        let hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("terminal receipt");
+        let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+        assert_eq!(shown.exit, 0, "{}", shown.context());
+        assert_eq!(
+            shown.envelope["data"]["receipt"]["budget_consumed"]["polls"],
+            gets
+        );
+    }
+}
+
 /// A 408 from a poll is the typed statement timeout (the server already
 /// cancelled the statement), never a transport error.
 #[test]

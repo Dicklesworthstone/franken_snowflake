@@ -615,11 +615,7 @@ fn execute_batch(
             })
         })?;
     LAST_RUN.with(|slot| {
-        *slot.borrow_mut() = RunFacts {
-            result_bytes: stats.result_bytes,
-            result_byte_cap: stats.result_byte_cap,
-            ..facts
-        };
+        *slot.borrow_mut() = RunFacts { stats, ..facts };
     });
     let result = outcome_into_result(outcome, "the statements", true)?;
     let statements: Vec<LiveRows> = result
@@ -3283,11 +3279,7 @@ fn execute_streaming<S: RowSink + 'static>(
             })
         })?;
     LAST_RUN.with(|slot| {
-        *slot.borrow_mut() = RunFacts {
-            result_bytes: stats.result_bytes,
-            result_byte_cap: stats.result_byte_cap,
-            ..facts
-        };
+        *slot.borrow_mut() = RunFacts { stats, ..facts };
     });
     let done = outcome_into_result(outcome, "the statement", true)?;
     let mut live = into_rows(done, stats, sql_api_request_id);
@@ -4591,8 +4583,7 @@ struct RunFacts {
     query_tag: Option<String>,
     statement_handle: Option<String>,
     remote_cancel: Option<(bool, String)>,
-    result_bytes: u64,
-    result_byte_cap: Option<u64>,
+    stats: DriverStats,
 }
 
 thread_local! {
@@ -4863,11 +4854,7 @@ fn drive_request(
             })
         })?;
     LAST_RUN.with(|slot| {
-        *slot.borrow_mut() = RunFacts {
-            result_bytes: stats.result_bytes,
-            result_byte_cap: stats.result_byte_cap,
-            ..facts
-        };
+        *slot.borrow_mut() = RunFacts { stats, ..facts };
     });
     outcome_into_result(outcome, "the statement", true).map(|completed| ExecutedRequest {
         completed,
@@ -5014,11 +5001,7 @@ fn execute_authorized_write(
             })
         })?;
     LAST_RUN.with(|slot| {
-        *slot.borrow_mut() = RunFacts {
-            result_bytes: stats.result_bytes,
-            result_byte_cap: stats.result_byte_cap,
-            ..facts
-        };
+        *slot.borrow_mut() = RunFacts { stats, ..facts };
     });
     let done = outcome_into_result(outcome, "the statement", true)?;
     let mut rows = into_rows(done, stats, sql_api_request_id);
@@ -5225,7 +5208,7 @@ fn with_terminal_receipt_context(
         schema: conn.schema.as_deref(),
         role: conn.role.as_deref(),
         statement_timeout_seconds: conn.statement_timeout_seconds,
-        polls: 0,
+        polls: u64::from(run.stats.polls),
         event_kind: "statement_terminal",
         extra,
         result_completeness: None,
@@ -5299,8 +5282,8 @@ fn terminal_run_json(run: &RunFacts) -> serde_json::Value {
     let mut extra = serde_json::json!({
         "accepted_by_snowflake": accepted,
         "submission_status": status,
-        "result_bytes": run.result_bytes,
-        "result_byte_cap": run.result_byte_cap,
+        "result_bytes": run.stats.result_bytes,
+        "result_byte_cap": run.stats.result_byte_cap,
         "sql_api_request_id": run.sql_api_request_id,
     });
     if let (Some((acknowledged, detail)), Some(body)) = (&run.remote_cancel, extra.as_object_mut())
@@ -6267,7 +6250,10 @@ mod test_support {
             LAST_RUN.with(|slot| {
                 *slot.borrow_mut() = RunFacts {
                     sql_api_request_id: params.request_id.clone(),
-                    result_byte_cap: poll_plan.result_byte_cap,
+                    stats: DriverStats {
+                        result_byte_cap: poll_plan.result_byte_cap,
+                        ..DriverStats::default()
+                    },
                     ..RunFacts::default()
                 };
             });

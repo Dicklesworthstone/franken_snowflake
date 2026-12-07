@@ -298,11 +298,7 @@ fn submit_request(
             })
         })?;
     LAST_RUN.with(|slot| {
-        *slot.borrow_mut() = RunFacts {
-            result_bytes: stats.result_bytes,
-            result_byte_cap: stats.result_byte_cap,
-            ..facts
-        };
+        *slot.borrow_mut() = RunFacts { stats, ..facts };
     });
     outcome_into_result(outcome, "the submission", true).map(|submission| SubmittedQuery {
         submission,
