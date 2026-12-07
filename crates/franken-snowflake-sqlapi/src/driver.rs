@@ -689,6 +689,66 @@ pub async fn fetch_statement_hooked<T: StatementTransport, A: AuthProvider>(
     poll_plan: PollPlan,
     hooks: StatementHooks<'_>,
 ) -> (StatementOutcome, DriverStats) {
+    fetch_single_observation(cx, client, auth, statement_handle, poll_plan, hooks, None).await
+}
+
+/// Fetch just the partitions intersecting a zero-based row range on an existing
+/// single statement. The same GET-only lifecycle enforces the deadline, poll
+/// quota, byte cap, credential refresh and cancellation. A batch parent must be
+/// addressed by one of its child handles.
+pub async fn fetch_statement_page<T: StatementTransport, A: AuthProvider>(
+    cx: &Cx,
+    client: &T,
+    auth: &mut A,
+    statement_handle: StatementHandle,
+    poll_plan: PollPlan,
+    page: crate::lifecycle::RowPage,
+    observer: Option<&mut dyn DriverObserver>,
+) -> (SnowflakeOutcome<crate::lifecycle::StatementPage>, DriverStats) {
+    if poll_plan.row_cap.is_some_and(|cap| page.limit.get() > cap) {
+        return (
+            SnowflakeOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::RowCapExceeded,
+                "requested page exceeds the configured row cap",
+            )),
+            stats_for_plan(poll_plan),
+        );
+    }
+    let hooks = StatementHooks { sink: None, observer };
+    let (outcome, stats) = fetch_single_observation(
+        cx,
+        client,
+        auth,
+        statement_handle,
+        poll_plan.with_row_cap(None),
+        hooks,
+        Some(page),
+    )
+    .await;
+    let outcome = match outcome {
+        SnowflakeOutcome::Ok(done) if done.result_set.is_multi_statement() => {
+            SnowflakeOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                "a row offset addresses one result; use query status to list the batch's child handles and fetch a child",
+            ))
+        }
+        SnowflakeOutcome::Ok(done) => SnowflakeOutcome::ok(page.take(done)),
+        SnowflakeOutcome::Err(error) => SnowflakeOutcome::err(error),
+        SnowflakeOutcome::Cancelled(reason) => SnowflakeOutcome::cancelled(reason),
+        SnowflakeOutcome::Panicked(payload) => SnowflakeOutcome::panicked(payload),
+    };
+    (outcome, stats)
+}
+
+async fn fetch_single_observation<T: StatementTransport, A: AuthProvider>(
+    cx: &Cx,
+    client: &T,
+    auth: &mut A,
+    statement_handle: StatementHandle,
+    poll_plan: PollPlan,
+    hooks: StatementHooks<'_>,
+    page: Option<crate::lifecycle::RowPage>,
+) -> (StatementOutcome, DriverStats) {
     let poll_plan = observation_plan(poll_plan);
     let mut stats = stats_for_plan(poll_plan);
     if let Err(error) = validate_existing_handle(&statement_handle) {
@@ -704,6 +764,7 @@ pub async fn fetch_statement_hooked<T: StatementTransport, A: AuthProvider>(
             client,
             auth,
             Start::Observe {
+                page,
                 handle: statement_handle,
                 started,
             },
@@ -1433,6 +1494,7 @@ pub async fn fetch_statement_results_hooked<T: StatementTransport, A: AuthProvid
             client,
             auth,
             Start::Observe {
+                page: None,
                 handle: statement_handle,
                 started,
             },
@@ -1568,6 +1630,7 @@ enum Start {
     /// Observe an existing handle, which may still be running. This does not
     /// grant authority to submit SQL or cancel the remote statement.
     Observe {
+        page: Option<crate::lifecycle::RowPage>,
         handle: StatementHandle,
         started: asupersync::Time,
     },
@@ -2324,10 +2387,15 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
     let mut poll_auth_ready = false;
     let mut submit_interruption = None;
     let mut submit_body_bytes = None;
+    let page = match &start {
+        Start::Observe { page, .. } => *page,
+        _ => None,
+    };
     let mut progress = match start {
         Start::Observe { handle, .. } | Start::CompletedChild { handle, .. } => {
             machine = match StatementMachine::from_handle(poll_plan, handle.clone()) {
                 Ok(machine) => machine
+                    .with_page(page)
                     .with_raw_row_buffers(raw_row_buffers)
                     .with_prior_result_bytes(prior_result_bytes),
                 Err(error) => return SnowflakeOutcome::err(error.into_snowflake_error()),
@@ -4384,6 +4452,40 @@ mod tests {
                 assert_eq!(stats.polls, 1);
                 assert_no_statement_mutation(&transport);
             }
+        });
+    }
+
+    #[test]
+    fn page_fetch_observes_one_handle_and_gets_only_its_intersecting_partitions() {
+        asupersync::test_utils::run_test(|| async {
+            let handle = "01b2c3d4-0000-0000-0000-000000000002";
+            let body = multi_partition_body(2, &[3, 2, 2]);
+            let transport = passive_transport(vec![Scripted::Ok(StatusClass::Completed, body)]);
+            transport.script_partition(2, partition_body(2, 2));
+            transport.script_partition(3, partition_body(3, 2));
+            let page = crate::lifecycle::RowPage {
+                offset: 6,
+                limit: std::num::NonZeroUsize::new(2).unwrap(),
+            };
+            let (outcome, stats) = fetch_statement_page(
+                &Cx::for_testing(),
+                &transport,
+                &mut fake_auth(),
+                StatementHandle::new(handle),
+                fast_poll_plan(1).with_row_cap(Some(2)).with_partition_concurrency(1),
+                page,
+                None,
+            ).await;
+            let SnowflakeOutcome::Ok(result) = outcome else {
+                panic!("page failed: {outcome:?}")
+            };
+            assert_eq!(result.rows, vec![vec![Some("p2".to_owned())], vec![Some("p3".to_owned())]]);
+            assert_eq!(result.fetched_rows, 6);
+            assert_eq!(result.fetched_partitions, 3);
+            assert_eq!(stats.polls, 1);
+            assert_eq!(stats.partitions_fetched, 2);
+            assert_eq!(transport.events(), ["start2", "done2", "start3", "done3"]);
+            assert_no_statement_mutation(&transport);
         });
     }
 

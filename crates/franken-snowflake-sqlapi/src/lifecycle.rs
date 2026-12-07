@@ -14,6 +14,9 @@
 //! decompressed by the transport, so the machine always receives **decoded**
 //! partition bytes.
 
+mod page;
+pub use page::{RowPage, StatementPage};
+
 use std::io::Read;
 use std::time::Duration;
 
@@ -406,6 +409,9 @@ enum Phase {
 #[derive(Clone, Debug)]
 pub struct StatementMachine {
     poll_plan: PollPlan,
+    page: Option<RowPage>,
+    /// First non-inline partition requested for this result.
+    first_external: u32,
     polls_done: u32,
     phase: Phase,
     /// A statement keeps the same identity throughout its status and result
@@ -433,6 +439,8 @@ impl StatementMachine {
     pub fn new(poll_plan: PollPlan) -> Self {
         Self {
             poll_plan,
+            page: None,
+            first_external: 1,
             polls_done: 0,
             phase: Phase::Pending,
             expected_handle: None,
@@ -441,6 +449,11 @@ impl StatementMachine {
             raw_row_buffers: false,
             result_bytes: 0,
         }
+    }
+
+    pub(crate) fn with_page(mut self, page: Option<RowPage>) -> Self {
+        self.page = page;
+        self
     }
 
     pub(crate) fn with_raw_row_buffers(mut self, enabled: bool) -> Self {
@@ -805,17 +818,20 @@ impl StatementMachine {
         raw_partitions.push(raw_slice.to_vec());
         let upcoming = next.saturating_add(1);
         if upcoming >= total {
-            validate_total_row_count(
-                self.drained_rows.saturating_add(self.buffered_row_count),
-                result_set.result_set_meta_data.num_rows,
-            )?;
+            if self.page.is_none() {
+                validate_total_row_count(
+                    self.drained_rows.saturating_add(self.buffered_row_count),
+                    result_set.result_set_meta_data.num_rows,
+                )?;
+            }
+            let total_partitions = partition_total(&result_set);
             Ok(Progress::Complete(CompletedStatement {
                 statement_handle: handle,
                 result_set,
                 rows,
                 raw_partitions,
-                fetched_partitions: total,
-                total_partitions: total,
+                fetched_partitions: 1 + (total - self.first_external),
+                total_partitions,
             }))
         } else {
             let resume = handle.clone();
@@ -995,32 +1011,36 @@ impl StatementMachine {
         let raw_partitions = vec![inline_raw_partition];
         let total = partition_total(&result_set);
         let rows = result_set.data.clone();
-        if total <= 1 {
+        let range = page::assembly_range(&result_set, self.page);
+        self.first_external = range.start;
+        if range.is_empty() {
             self.phase = Phase::Done;
             // Apply the same aggregate integrity check as the multi-partition path:
             // for a single inline partition, `data` must hold exactly `numRows`.
-            validate_total_row_count(inline_rows, result_set.result_set_meta_data.num_rows)?;
+            if total == 1 {
+                validate_total_row_count(inline_rows, result_set.result_set_meta_data.num_rows)?;
+            }
             Ok(Progress::Complete(CompletedStatement {
                 statement_handle: handle,
                 result_set,
                 rows,
                 raw_partitions,
                 fetched_partitions: 1,
-                total_partitions: 1,
+                total_partitions: total,
             }))
         } else {
             let resume = handle.clone();
             self.phase = Phase::Assembling {
                 result_set,
                 handle,
-                total,
-                next: 1,
+                total: range.end,
+                next: range.start,
                 rows,
                 raw_partitions,
             };
             Ok(Progress::FetchPartition {
                 handle: resume,
-                partition: 1,
+                partition: range.start,
             })
         }
     }
@@ -2142,6 +2162,59 @@ mod tests {
             "statementHandle": "h"
         }))
         .unwrap_or_default()
+    }
+
+    #[test]
+    fn passive_pages_skip_unneeded_gets_and_preserve_partition_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let body = integrity_result_body(
+            8,
+            Some(&[2, 2, 0, 3, 1]),
+            1,
+            serde_json::json!([["0"], ["1"]]),
+        );
+        for (offset, limit, indices, expected) in [
+            (0, 1, vec![], vec!["0"]),
+            (1, 2, vec![1], vec!["1", "2"]),
+            (4, 2, vec![3], vec!["4", "5"]),
+            (6, 2, vec![3, 4], vec!["6", "7"]),
+            (7, 5, vec![4], vec!["7"]),
+            (8, 2, vec![], vec![]),
+            (u64::MAX, 1, vec![], vec![]),
+        ] {
+            let page = RowPage {
+                offset,
+                limit: std::num::NonZeroUsize::new(limit).ok_or("zero page size")?,
+            };
+            let mut machine = StatementMachine::new(PollPlan::default()).with_page(Some(page));
+            let mut progress = machine.on_poll(ResponseClass::Completed, &body)?;
+            let mut gets = Vec::new();
+            while let Progress::FetchPartition { partition, .. } = progress {
+                gets.push(partition);
+                let rows: &[u8] = match partition {
+                    1 => br#"[["2"],["3"]]"#,
+                    3 => br#"[["4"],["5"],["6"]]"#,
+                    4 => br#"[["7"]]"#,
+                    _ => return Err(format!("unexpected GET for {partition}").into()),
+                };
+                progress = machine.on_partition(ResponseClass::Completed, partition, rows)?;
+            }
+            let Progress::Complete(done) = progress else {
+                return Err("expected a completed page".into());
+            };
+            assert_eq!(gets, indices);
+            let result = page.take(done);
+            assert_eq!(result.fetched_partitions as usize, 1 + gets.len());
+            assert_eq!(result.result_set.total_rows(), 8);
+            assert!(result.result_set.data.is_empty());
+            assert_eq!(
+                result.rows.iter()
+                    .map(|r| r[0].as_deref().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+        Ok(())
     }
 
     #[test]
