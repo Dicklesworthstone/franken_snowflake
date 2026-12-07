@@ -253,6 +253,13 @@ pub fn build_snapshot_from_information_schema(
                     .all(|object| columns_by_object.contains_key(object)),
         ),
     });
+    snapshot.dataset_kinds_complete = snapshot
+        .discovery_scope
+        .as_ref()
+        .is_some_and(|scope| scope.tables_complete)
+        && table_rows
+            .iter()
+            .all(|row| dataset_kind(row.get("TABLE_TYPE")).is_some());
     snapshot.operators = built_in_operator_catalog();
 
     for table in &table_rows {
@@ -260,7 +267,7 @@ pub fn build_snapshot_from_information_schema(
             continue;
         };
         let dataset_id = dataset_id(&input.profile_id, database, schema, object);
-        let kind = dataset_kind(table.get("TABLE_TYPE"));
+        let kind = dataset_kind(table.get("TABLE_TYPE")).unwrap_or(DatasetKind::Table);
         let description = table
             .get("COMMENT")
             .filter(|comment| !comment.is_empty())
@@ -618,12 +625,15 @@ fn slug_part(value: &str) -> String {
     }
 }
 
-fn dataset_kind(table_type: Option<&str>) -> DatasetKind {
-    match table_type.unwrap_or_default().to_ascii_uppercase().as_str() {
-        "VIEW" => DatasetKind::View,
-        "MATERIALIZED VIEW" => DatasetKind::MaterializedView,
-        "EXTERNAL TABLE" => DatasetKind::ExternalTable,
-        _ => DatasetKind::Table,
+// TABLE_TYPE values documented at https://docs.snowflake.com/en/sql-reference/info-schema/tables
+// (consulted 2026-12-06). The caller retains the historical fallback for display.
+fn dataset_kind(table_type: Option<&str>) -> Option<DatasetKind> {
+    match table_type?.to_ascii_uppercase().as_str() {
+        "BASE TABLE" | "TEMPORARY TABLE" | "EVENT TABLE" => Some(DatasetKind::Table),
+        "VIEW" => Some(DatasetKind::View),
+        "MATERIALIZED VIEW" => Some(DatasetKind::MaterializedView),
+        "EXTERNAL TABLE" => Some(DatasetKind::ExternalTable),
+        _ => None,
     }
 }
 
@@ -945,6 +955,22 @@ mod tests {
                     .map(|field| field.column.as_str()),
                 Some("EVENT_DATE")
             );
+        }
+    }
+
+    #[test]
+    fn missing_or_unknown_table_type_cannot_prove_a_replacement() {
+        let input = fixture_input();
+        let base = build_snapshot_from_information_schema(&input, &fixture_tables());
+        assert!(base.dataset_kinds_complete);
+        for kind in [Some("FUTURE KIND"), Some(""), None] {
+            let mut tables = fixture_tables();
+            tables.tables.rows[0][3] = kind.map(str::to_owned);
+            let target = build_snapshot_from_information_schema(&input, &tables);
+            assert!(!target.dataset_kinds_complete);
+            let diff = target.diff_from(&base);
+            assert_eq!(diff.summary.unverified_differences, 1);
+            assert!(!diff.has_changes() && !diff.is_breaking());
         }
     }
 

@@ -544,6 +544,7 @@ pub fn apply_relation_results(
                     || gap.source.eq_ignore_ascii_case("relations")
             })
     };
+    snapshot.primary_key_inventory_complete = inventory_proved(RelationSource::PrimaryKeys);
     snapshot.stage_inventory_complete = inventory_proved(RelationSource::Stages);
     snapshot.file_format_inventory_complete = inventory_proved(RelationSource::FileFormats);
     snapshot.gaps = gaps;
@@ -1654,6 +1655,7 @@ mod tests {
         }
         apply_relation_results(&mut snapshot, plan.gaps, outcomes);
         assert!(snapshot.primary_keys.is_empty());
+        assert!(!snapshot.primary_key_inventory_complete);
         assert!(!snapshot.relations.iter().any(|edge| matches!(
             edge,
             CatalogRelation::ForeignKey { .. } | CatalogRelation::UsesStage { .. }
@@ -2331,6 +2333,7 @@ mod tests {
         assert!(snapshot.relations_discovered);
         assert!(snapshot.stage_inventory_complete);
         assert!(snapshot.file_format_inventory_complete);
+        assert!(snapshot.primary_key_inventory_complete);
         let customers = ObjectRef::new("DB", "PUBLIC", "CUSTOMERS");
         let orders = ObjectRef::new("DB", "PUBLIC", "ORDERS");
         let v_orders = ObjectRef::new("DB", "PUBLIC", "V_ORDERS");

@@ -38,6 +38,14 @@ pub struct CatalogSnapshot {
     /// means "not looked for", not "none".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relations_discovered: bool,
+    /// Every table in a complete listing had a recognized TABLE_TYPE.
+    /// Earlier scans may carry an inferred fallback type.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dataset_kinds_complete: bool,
+    /// A complete SHOW PRIMARY KEYS result with validated identities and
+    /// contiguous column positions. Older scans lack this evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_key_inventory_complete: bool,
     /// Every STAGES partition and row arrived with an unambiguous object
     /// identity. Legacy snapshots omit this proof and cannot establish absence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -84,6 +92,8 @@ impl CatalogSnapshot {
             columns: Vec::new(),
             operators: Vec::new(),
             relations_discovered: false,
+            dataset_kinds_complete: false,
+            primary_key_inventory_complete: false,
             stage_inventory_complete: false,
             file_format_inventory_complete: false,
             stage_formats_checked: Vec::new(),

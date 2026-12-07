@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
-    CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetManifest, DtypeClass, RightsClass,
+    CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetKind, DatasetManifest, DtypeClass,
+    ObjectRef, PrimaryKey, RightsClass,
 };
 
 /// Contract version for catalog diff JSON outputs.
@@ -72,6 +73,12 @@ pub struct DatasetDiff {
     pub object: String,
     /// True if this dataset change contains breaking schema changes.
     pub is_breaking: bool,
+    /// A replacement of the object at this name, such as a table becoming a view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ValueChange<DatasetKind>>,
+    /// Changes to the declared key, including ordered columns and constraint name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key: Option<ValueChange<Option<PrimaryKey>>>,
     /// Approximate row count change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx_row_count: Option<MetricChange<u64>>,
@@ -485,6 +492,14 @@ fn column_type_change_is_breaking(old: &ColumnCatalogEntry, new: &ColumnCatalogE
     }
 }
 
+fn primary_key_index(snapshot: &CatalogSnapshot) -> BTreeMap<&ObjectRef, &PrimaryKey> {
+    snapshot
+        .primary_keys
+        .iter()
+        .map(|key| (&key.object, key))
+        .collect()
+}
+
 /// Diff two catalog snapshots and produce a structured drift report.
 #[must_use]
 pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> CatalogDiff {
@@ -493,6 +508,8 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
     let target_datasets: BTreeMap<&str, &DatasetManifest> =
         target.datasets.iter().map(|d| (d.id.as_str(), d)).collect();
 
+    let base_keys = primary_key_index(base);
+    let target_keys = primary_key_index(target);
     let mut datasets_added = Vec::new();
     let mut datasets_removed = Vec::new();
     let mut datasets_modified = Vec::new();
@@ -705,7 +722,51 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                 None
             };
 
-            let has_dataset_changes = !cols_added.is_empty()
+            let kind = if base_manifest.kind == target_manifest.kind {
+                None
+            } else if base.dataset_kinds_complete && target.dataset_kinds_complete {
+                Some(ValueChange {
+                    old: base_manifest.kind,
+                    new: target_manifest.kind,
+                })
+            } else {
+                unverified_differences += 1;
+                None
+            };
+            let object = ObjectRef::new(
+                &target_manifest.database,
+                &target_manifest.schema,
+                &target_manifest.object,
+            );
+            let old_key = base_keys.get(&object).copied();
+            let new_key = target_keys.get(&object).copied();
+            let mut primary_key = None;
+            if old_key != new_key {
+                // A missing or truncated SHOW response can hide a whole key
+                // or a trailing part of a composite key. Only compare keys
+                // once both scans established their coverage of this table.
+                let verified = [base, target].iter().all(|snapshot| {
+                    snapshot.primary_key_inventory_complete
+                        && snapshot.discovery_scope.is_some()
+                        && covers(snapshot, &object.database, &object.schema, &object.name)
+                });
+                let name_unobserved = old_key.zip(new_key).is_some_and(|(old, new)| {
+                    old.columns == new.columns
+                        && (old.constraint.is_none() || new.constraint.is_none())
+                });
+                if verified && !name_unobserved {
+                    primary_key = Some(ValueChange {
+                        old: old_key.cloned(),
+                        new: new_key.cloned(),
+                    });
+                } else {
+                    unverified_differences += 1;
+                }
+            }
+
+            let has_dataset_changes = kind.is_some()
+                || primary_key.is_some()
+                || !cols_added.is_empty()
                 || !cols_removed.is_empty()
                 || !cols_modified.is_empty()
                 || approx_row_count.is_some()
@@ -714,8 +775,15 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                 || rights_class.is_some();
 
             if has_dataset_changes {
-                let is_breaking =
-                    !cols_removed.is_empty() || cols_modified.iter().any(|c| c.is_breaking);
+                // A newly declared key or a rename retains the old column contract.
+                // Dropping or changing the ordered key can invalidate joins and cursors.
+                let key_breaks = primary_key.is_some()
+                    && old_key
+                        .is_some_and(|old| new_key.is_none_or(|new| new.columns != old.columns));
+                let is_breaking = kind.is_some()
+                    || key_breaks
+                    || !cols_removed.is_empty()
+                    || cols_modified.iter().any(|c| c.is_breaking);
                 total_columns_added += cols_added.len();
                 total_columns_removed += cols_removed.len();
                 total_columns_modified += cols_modified.len();
@@ -726,6 +794,8 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                     schema: target_manifest.schema.clone(),
                     object: target_manifest.object.clone(),
                     is_breaking,
+                    kind,
+                    primary_key,
                     approx_row_count,
                     bytes,
                     description,
@@ -1369,6 +1439,92 @@ mod tests {
                 new: Some(1500)
             })
         );
+    }
+
+    #[test]
+    fn replacing_an_object_kind_is_breaking_even_when_its_columns_match() {
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        base.dataset_kinds_complete = true;
+        let mut target = base.clone();
+        target.datasets[0].kind = DatasetKind::View;
+        let diff = target.diff_from(&base);
+        assert!(diff.is_breaking());
+        assert_eq!(diff.summary.datasets_modified, 1);
+        assert_eq!(
+            diff.datasets_modified[0].kind,
+            Some(ValueChange {
+                old: DatasetKind::Table,
+                new: DatasetKind::View,
+            })
+        );
+    }
+
+    #[test]
+    fn composite_key_drift_preserves_order_and_requires_source_coverage() {
+        use crate::model::CatalogDiscoveryScope;
+
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        base.discovery_scope = Some(CatalogDiscoveryScope {
+            database: Some("ANALYTICS".to_owned()),
+            schema: Some("PUBLIC".to_owned()),
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        base.relations_discovered = true;
+        base.primary_key_inventory_complete = true;
+        let key = PrimaryKey {
+            object: ObjectRef::new("ANALYTICS", "PUBLIC", "ORDERS"),
+            columns: vec!["tenant".into(), "ID".into()],
+            constraint: Some("PK".into()),
+        };
+        let mut keyed = base.clone();
+        keyed.primary_keys.push(key.clone());
+        let added = keyed.diff_from(&base);
+        assert!(added.has_changes() && !added.is_breaking());
+        assert_eq!(
+            added.datasets_modified[0].primary_key,
+            Some(ValueChange {
+                old: None,
+                new: Some(key.clone()),
+            })
+        );
+        assert!(base.diff_from(&keyed).is_breaking());
+
+        let mut reordered = keyed.clone();
+        reordered.primary_keys[0].columns.reverse();
+        let changed = reordered.diff_from(&keyed);
+        assert!(changed.is_breaking());
+        assert_eq!(
+            changed.datasets_modified[0].primary_key,
+            Some(ValueChange {
+                old: Some(key),
+                new: Some(reordered.primary_keys[0].clone()),
+            })
+        );
+        let mut renamed = keyed.clone();
+        renamed.primary_keys[0].constraint = Some("pk_new".into());
+        let diff = renamed.diff_from(&keyed);
+        assert!(diff.has_changes() && !diff.is_breaking());
+
+        let mut unnamed = keyed.clone();
+        unnamed.primary_keys[0].constraint = None;
+        let unknown_name = unnamed.diff_from(&keyed);
+        assert_eq!(unknown_name.summary.unverified_differences, 1);
+        assert!(!unknown_name.has_changes());
+        let mut partial = base.clone();
+        partial.primary_key_inventory_complete = false;
+        let mut elsewhere = base.clone();
+        elsewhere.discovery_scope.as_mut().expect("scope").schema = Some("other".into());
+        for unknown in [partial, elsewhere] {
+            for diff in [keyed.diff_from(&unknown), unknown.diff_from(&keyed)] {
+                assert_eq!(diff.summary.unverified_differences, 1);
+                assert!(diff.datasets_modified.is_empty());
+                assert!(!diff.has_changes() && !diff.is_breaking() && !diff.summary.is_identical);
+            }
+        }
     }
 
     #[test]
