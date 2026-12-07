@@ -720,6 +720,21 @@ Raw mode accepts one side-effect-free read, including typed bindings through
 `--bindings-env`. Dataset mode supplies bindings from the planner and refuses
 raw binding options. Batches, `--raw-cells`, and `--wait-timeout` are refused;
 apply result-consumption options when calling `query fetch`.
+To retrieve the latest matching rows, pass ordered catalog columns to dataset
+queries or exports. Snowflake sorts the filtered rows before applying the limit.
+
+```bash
+fsnow query run --dataset "$DATASET_ID" \
+  --select EVENT_DATE,ENTITY_ID,VALUE \
+  --order-by '[{"column":"EVENT_DATE","direction":"desc"},{"column":"ENTITY_ID"}]' \
+  --limit 10 --json
+```
+
+Keys are applied left to right. Direction defaults to `asc` and null placement
+to `last`. Pass `"nulls":"first"` to override it. Include a unique final key
+when ties must have a reproducible order. A sort column may be outside the
+projection. MCP accepts the same JSON string in `order_by`.
+
 The MCP `query_submit` tool uses the same handler: choose `sql` or `dataset_id`.
 Dataset axes and `limit` use string parameters; `statement_timeout` is an integer.
 It returns an accepted handle as ordinary content, including when cancellation

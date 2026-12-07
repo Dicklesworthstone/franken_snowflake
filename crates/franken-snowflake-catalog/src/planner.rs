@@ -1,6 +1,6 @@
 //! Dataset-mode query planner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use franken_snowflake_cache::ContentAddress;
 use franken_snowflake_core::error::SnowflakeErrorCode;
@@ -38,6 +38,43 @@ pub enum DatasetQueryTagPolicy {
     Off,
 }
 
+/// One catalog column in a dataset ORDER BY. Directions and NULL placement are
+/// closed enums. The SQL compiler obtains identifiers from catalog resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatasetSortKey {
+    /// Column name as recorded in the dataset's column catalog.
+    pub column: String,
+    /// Sort direction. Ascending when omitted.
+    #[serde(default)]
+    pub direction: SortDirection,
+    /// Explicit NULL placement, independent of the Snowflake session default.
+    #[serde(default)]
+    pub nulls: NullPlacement,
+}
+
+/// Direction for one dataset sort key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortDirection {
+    /// Smallest first.
+    #[default]
+    Asc,
+    /// Largest first.
+    Desc,
+}
+
+/// NULL placement for one dataset sort key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NullPlacement {
+    /// NULL values precede non-NULL values.
+    First,
+    /// NULL values follow non-NULL values.
+    #[default]
+    Last,
+}
+
 /// Dataset query mode. The caller supplies catalog artifacts; this planner
 /// never discovers metadata or contacts Snowflake.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -47,6 +84,9 @@ pub struct DatasetQueryRequest {
     /// Projection. Empty means manifest safe default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub select: Vec<String>,
+    /// Sort keys, from highest to lowest priority. Empty preserves unordered reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<DatasetSortKey>,
     /// Optional entity filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity: Option<String>,
@@ -381,6 +421,32 @@ fn plan_dataset_query_bounded(
             did_you_mean: Vec::new(),
         });
     }
+    let mut sort_terms = Vec::new();
+    let mut ordered_columns = BTreeSet::new();
+    for key in &request.order_by {
+        match find_column_in_refs(&key.column, &dataset_columns) {
+            Ok(column) if ordered_columns.insert(&column.column) => {
+                let direction = match key.direction {
+                    SortDirection::Asc => "ASC",
+                    SortDirection::Desc => "DESC",
+                };
+                let nulls = match key.nulls {
+                    NullPlacement::First => "FIRST",
+                    NullPlacement::Last => "LAST",
+                };
+                sort_terms.push(format!(
+                    "{} {direction} NULLS {nulls}",
+                    quote_identifier(&column.column)
+                ));
+            }
+            Ok(column) => refusals.push(PlanRefusal {
+                code: "FSNOW_ORDER_DUPLICATE".to_owned(),
+                message: format!("order_by repeats catalog column {:?}", column.column),
+                did_you_mean: Vec::new(),
+            }),
+            Err(refusal) => refusals.push(refusal),
+        }
+    }
     validate_axes(manifest, &dataset_columns, request, &mut refusals);
 
     if let Some(predicate) = &request.filter
@@ -456,6 +522,10 @@ fn plan_dataset_query_bounded(
         sql.push_str(&where_clauses.join(" AND "));
     }
 
+    if !sort_terms.is_empty() {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&sort_terms.join(", "));
+    }
     sql.push_str(" LIMIT ");
     sql.push_str(&push_binding(
         &mut bindings,
@@ -1547,6 +1617,73 @@ mod tests {
                 .map(|b| (b.binding_type.as_str(), b.value.as_str())),
             Some(("BOOLEAN", "true"))
         );
+    }
+
+    #[test]
+    fn ordered_dataset_limits_use_resolved_columns_and_change_plan_identity() -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let mut columns = fixture_columns("events_daily");
+        let mut quoted = columns[0].clone();
+        quoted.column = r#"Price, "USD""#.to_owned();
+        columns.push(quoted);
+        let mut request = base_dataset_request(Some(2));
+        request.select = vec!["ENTITY_ID".into()];
+        request.entity = Some("abc".into());
+        let plan_for = |request: &DatasetQueryRequest| {
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), request)
+                .map_err(|refusals| format!("{refusals:?}"))
+        };
+        let unordered = plan_for(&request)?;
+        let keys = json!([
+            {"column":"Price, \"USD\"", "direction":"desc", "nulls":"first"},
+            {"column":"entity_id"}
+        ]);
+        request.order_by = serde_json::from_value(keys).map_err(|error| error.to_string())?;
+        let top_two = plan_for(&request)?;
+        assert!(top_two.sql.starts_with(r#"SELECT "ENTITY_ID" FROM "#));
+        assert!(
+            top_two.sql.ends_with(
+                r#"WHERE "ENTITY_ID" = ? ORDER BY "Price, ""USD""" DESC NULLS FIRST, "ENTITY_ID" ASC NULLS LAST LIMIT ?"#
+            ),
+            "{}",
+            top_two.sql
+        );
+        assert_eq!(top_two.bindings, unordered.bindings);
+        assert_ne!(top_two.plan_id, unordered.plan_id);
+        request.order_by.reverse();
+        assert_ne!(top_two.plan_id, plan_for(&request)?.plan_id);
+        Ok(())
+    }
+
+    #[test]
+    fn sorting_refuses_missing_ambiguous_or_repeated_catalog_columns() {
+        let mut columns = fixture_columns("events_daily");
+        let mut other = columns[0].clone();
+        other.column = "ENTITYID".to_owned();
+        columns.push(other);
+        for (names, expected_code) in [
+            (vec!["missing"], "FSNOW_COLUMN_UNKNOWN"),
+            (vec!["entityid"], "FSNOW_COLUMN_AMBIGUOUS"),
+            (vec!["VALUE", "value"], "FSNOW_ORDER_DUPLICATE"),
+        ] {
+            let mut request = base_dataset_request(Some(5));
+            request.order_by = names.into_iter().map(|column| DatasetSortKey {
+                column: column.to_owned(),
+                direction: SortDirection::Asc,
+                nulls: NullPlacement::Last,
+            }).collect();
+            let errors = plan_dataset_query(
+                &fixture_manifest("events_daily"), &columns, &built_in_operator_catalog(), &request,
+            ).expect_err("invalid sort column");
+            assert!(errors.iter().any(|error| error.code == expected_code), "{errors:?}");
+        }
+        for invalid in [
+            json!({"column":"VALUE","direction":"desc limit 100"}),
+            json!({"column":"VALUE","nulls":"auto"}),
+            json!({"column":"VALUE","desc":true}),
+        ] {
+            assert!(serde_json::from_value::<DatasetSortKey>(invalid).is_err());
+        }
     }
 
     #[test]

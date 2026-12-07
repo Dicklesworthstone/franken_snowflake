@@ -1,5 +1,5 @@
 //! Dataset-mode queries: `query plan|run|submit --dataset <id> [--entity] [--from]
-//! [--to] [--as-of] [--select a,b] [--filter <predicate-json>] [--limit N]`.
+//! [--to] [--as-of] [--select a,b] [--order-by <sort-keys-json>] [--filter <predicate-json>] [--limit N]`.
 //!
 //! The catalog crate's planner compiles a named dataset plus axis hints into
 //! pushed-down SQL with positional typed bindings (never interpolated values),
@@ -9,7 +9,7 @@
 //! plan for the envelope; the live module executes it with the same bindings.
 
 use franken_snowflake_catalog::planner::{
-    DatasetQueryRequest, DatasetQueryTagPolicy, PlanRefusal, QueryPlan,
+    DatasetQueryRequest, DatasetQueryTagPolicy, DatasetSortKey, PlanRefusal, QueryPlan,
     plan_dataset_query_with_byte_cap,
 };
 use franken_snowflake_catalog::predicate::PredicateAst;
@@ -36,6 +36,8 @@ pub struct DatasetQuerySpec {
     pub to: Option<String>,
     pub as_of: Option<String>,
     pub select: Vec<String>,
+    /// Ordered array of catalog sort keys encoded as JSON.
+    pub order_by: Option<String>,
     /// Predicate AST as JSON (`{"column":..,"op":..,"value":..}` or `{"and":[..]}`).
     pub filter: Option<String>,
     pub limit: Option<String>,
@@ -257,6 +259,18 @@ fn plan_dataset_for(
             }
         },
     };
+    let order_by = match spec.order_by.as_deref() {
+        Some(raw) => {
+            let keys: Vec<DatasetSortKey> = serde_json::from_str(raw).map_err(|err| {
+                usage(format!("--order-by requires a JSON array of sort keys with a column, optional direction (asc/desc), and optional nulls (first/last): {err}"))
+            })?;
+            if keys.is_empty() {
+                return Err(usage("--order-by must name at least one sort column".to_owned()));
+            }
+            keys
+        }
+        None => Vec::new(),
+    };
     let filter = match spec.filter.as_deref() {
         None => None,
         Some(raw) => match serde_json::from_str::<PredicateAst>(raw) {
@@ -347,6 +361,7 @@ fn plan_dataset_for(
     let request = DatasetQueryRequest {
         dataset_id: dataset.manifest.id.clone(),
         select: spec.select.clone(),
+        order_by,
         entity: spec.entity.clone(),
         from: spec.from.clone(),
         to: spec.to.clone(),
@@ -588,6 +603,7 @@ pub fn run_command_for(
         ("--from", &spec.from),
         ("--to", &spec.to),
         ("--as-of", &spec.as_of),
+        ("--order-by", &spec.order_by),
         ("--limit", &spec.limit),
         ("--role", &options.role),
         ("--warehouse", &options.warehouse),
@@ -722,6 +738,7 @@ mod tests {
             let profile = format!("profile {value}");
             let dataset_id = format!("dataset {value}");
             let projection = format!("VALUE,{value}");
+            let order_by = serde_json::json!([{"column":value,"direction":"desc"}]).to_string();
             let filter = serde_json::json!({
                 "column": "VALUE",
                 "op": "eq",
@@ -735,6 +752,7 @@ mod tests {
                 to: Some(value.to_owned()),
                 as_of: Some(value.to_owned()),
                 select: vec!["VALUE".to_owned(), value.to_owned()],
+                order_by: Some(order_by.clone()),
                 filter: Some(filter.clone()),
                 limit: Some("10".to_owned()),
                 ..DatasetQuerySpec::default()
@@ -758,6 +776,8 @@ mod tests {
                     value,
                     "--as-of",
                     value,
+                    "--order-by",
+                    order_by.as_str(),
                     "--limit",
                     "10",
                     "--select",

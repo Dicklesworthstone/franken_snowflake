@@ -1385,6 +1385,11 @@ mod fastmcp_surface {
                 false,
             ),
             ParamSpec::string(
+                "order_by",
+                "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
+                false,
+            ),
+            ParamSpec::string(
                 "filter",
                 "Dataset mode: predicate AST as JSON ({\"column\":..,\"op\":..,\"value\":..} or {\"and\":[..]}).",
                 false,
@@ -1449,6 +1454,7 @@ mod fastmcp_surface {
             ("to", "--to"),
             ("as_of", "--as-of"),
             ("select", "--select"),
+            ("order_by", "--order-by"),
             ("filter", "--filter"),
             ("limit", "--limit"),
         ] {
@@ -1531,6 +1537,11 @@ mod fastmcp_surface {
             ParamSpec::string(
                 "select",
                 "Dataset mode: comma-separated column list to project.",
+                false,
+            ),
+            ParamSpec::string(
+                "order_by",
+                "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
                 false,
             ),
             ParamSpec::string(
@@ -1630,6 +1641,7 @@ mod fastmcp_surface {
             ("to", "--to"),
             ("as_of", "--as-of"),
             ("select", "--select"),
+            ("order_by", "--order-by"),
             ("filter", "--filter"),
             ("limit", "--limit"),
         ] {
@@ -1815,6 +1827,11 @@ mod fastmcp_surface {
                 ParamSpec::string("as_of", "Dataset Time Travel timestamp.", false),
                 ParamSpec::string("select", "Comma-separated dataset projection columns.", false),
                 ParamSpec::string(
+                    "order_by",
+                    "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
+                    false,
+                ),
+                ParamSpec::string(
                     "filter",
                     "Dataset predicate AST as a JSON string; values become typed bindings.",
                     false,
@@ -1919,6 +1936,7 @@ mod fastmcp_surface {
                 ("to", "--to"),
                 ("as_of", "--as-of"),
                 ("select", "--select"),
+                ("order_by", "--order-by"),
                 ("filter", "--filter"),
                 ("limit", "--limit"),
             ] {
@@ -2920,6 +2938,7 @@ mod fastmcp_surface {
                 "to",
                 "as_of",
                 "select",
+                "order_by",
                 "filter",
                 "limit",
             ] {
@@ -2956,6 +2975,7 @@ mod fastmcp_surface {
                     "to": "2025-02-01",
                     "as_of": "2025-02-02T00:00:00Z",
                     "select": "ORDER_ID,TOTAL",
+                    "order_by": r#"[{"column":"TOTAL","direction":"desc"}]"#,
                     "filter": "{\"column\":\"TOTAL\",\"op\":\"gt\",\"value\":100}",
                     "limit": "25",
                     "warehouse": "ASYNC_WH",
@@ -2971,6 +2991,7 @@ mod fastmcp_surface {
                 ("--to", "2025-02-01"),
                 ("--as-of", "2025-02-02T00:00:00Z"),
                 ("--select", "ORDER_ID,TOTAL"),
+                ("--order-by", r#"[{"column":"TOTAL","direction":"desc"}]"#),
                 (
                     "--filter",
                     "{\"column\":\"TOTAL\",\"op\":\"gt\",\"value\":100}",
@@ -3065,7 +3086,7 @@ mod fastmcp_surface {
                     .expect_err("invalid asynchronous source or options");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
             }
-            for key in ["entity", "from", "to", "as_of", "select", "filter", "limit"] {
+            for key in ["entity", "from", "to", "as_of", "select", "order_by", "filter", "limit"] {
                 let mut arguments = json!({"sql": "SELECT 1"});
                 arguments[key] = json!("10");
                 let error = ReadVerb::QuerySubmit
