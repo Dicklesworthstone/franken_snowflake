@@ -267,7 +267,17 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
             })?
             .source_handle
         } else {
-            format!("{prefix}_{secret_key}")
+            let lane = match auth_lane {
+                AuthLaneContract::ProgrammaticAccessToken => "pat",
+                AuthLaneContract::OAuthBearer => "oauth",
+                _ => "",
+            };
+            let handle =
+                crate::bearer_profile::resolve(&prefix, lane, |name| self.handle(name).is_some())?;
+            format!(
+                "{prefix}_{}",
+                handle.map_or(secret_key, |handle| handle.key)
+            )
         };
         if self.handle(&credential_handle).is_none() {
             missing.push(credential_handle.clone());

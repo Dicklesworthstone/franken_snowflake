@@ -4092,7 +4092,12 @@ impl LiveConn {
         let secret_env = wif_config
             .as_ref()
             .map(|config| config.source_handle.clone())
-            .or_else(|| secret_env_for_lane(&prefix, &lane));
+            .or(crate::bearer_profile::from_env(&prefix, &lane)?
+                .map(|handle| name(&prefix, handle.key)))
+            .or_else(|| {
+                matches!(lane.as_str(), "key_pair_jwt" | "jwt")
+                    .then(|| name(&prefix, "PRIVATE_KEY_PEM"))
+            });
         if let Some(secret_env) = &secret_env
             && env_value(secret_env).is_none()
         {
@@ -4250,7 +4255,7 @@ impl AuthProvider for MechanismAuth {
 
     fn on_unauthorized(&mut self) -> Result<bool, SnowflakeError> {
         match self.mechanism.on_unauthorized_mid_poll(now_unix_seconds()) {
-            ReauthDecision::ResignJwt { .. } => Ok(true),
+            ReauthDecision::ResignJwt { .. } | ReauthDecision::BearerRotated => Ok(true),
             ReauthDecision::ReauthRequired { .. } | ReauthDecision::NotRequired => Ok(false),
         }
     }
@@ -5566,29 +5571,26 @@ fn transcript_recorder(conn: &LiveConn) -> Option<Arc<TranscriptRecorder>> {
     }
 }
 
-/// The secret env-var name a given auth lane requires, or `None` for an
-/// unknown/unsupported lane.
-fn secret_env_for_lane(prefix: &str, lane: &str) -> Option<String> {
-    match lane {
-        "pat" | "programmatic_access_token" => Some(name(prefix, "PAT")),
-        "oauth" | "oauth_bearer" | "oauth_bearer_token" => Some(name(prefix, "OAUTH_BEARER")),
-        "key_pair_jwt" | "jwt" => Some(name(prefix, "PRIVATE_KEY_PEM")),
-        _ => None,
-    }
-}
-
 fn build_auth_profile(prefix: &str, lane: &str) -> Result<AuthProfile, SnowflakeError> {
     let credential =
         |detail: String| SnowflakeError::new(SnowflakeErrorCode::CredentialMissing, detail);
+    if let Some(handle) = crate::bearer_profile::from_env(prefix, lane)? {
+        let key = name(prefix, handle.key);
+        let source = if handle.is_file {
+            let path = env_value(&key)
+                .ok_or_else(|| credential(format!("{key} must name a bearer token file")))?;
+            SecretSource::token_file(path)
+        } else {
+            SecretSource::env_var(key)
+        }
+        .map_err(|error| credential(error.to_string()))?;
+        return Ok(if matches!(lane, "pat" | "programmatic_access_token") {
+            AuthProfile::pat(source)
+        } else {
+            AuthProfile::oauth_bearer(source)
+        });
+    }
     match lane {
-        "pat" | "programmatic_access_token" => Ok(AuthProfile::pat(
-            SecretSource::env_var(name(prefix, "PAT"))
-                .map_err(|error| credential(error.to_string()))?,
-        )),
-        "oauth" | "oauth_bearer" | "oauth_bearer_token" => Ok(AuthProfile::oauth_bearer(
-            SecretSource::env_var(name(prefix, "OAUTH_BEARER"))
-                .map_err(|error| credential(error.to_string()))?,
-        )),
         "key_pair_jwt" | "jwt" => Ok(AuthProfile::key_pair_jwt(
             SecretSource::env_var(name(prefix, "PRIVATE_KEY_PEM"))
                 .map_err(|error| credential(error.to_string()))?,

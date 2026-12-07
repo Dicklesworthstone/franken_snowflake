@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod redaction_policy;
+mod token_file;
 pub use redaction_policy::{
     CREDENTIAL_FIELD_MARKERS, NON_SECRET_CREDENTIAL_FIELD_MARKERS, REDACTED,
     SECRET_VALUE_NEEDLE_PREFIXES,
@@ -146,6 +147,10 @@ pub enum AuthError {
         status_code: u16,
         reason: String,
     },
+    TokenFile {
+        handle: String,
+        reason: &'static str,
+    },
     OidcAssertionIo {
         path: String,
         reason: String,
@@ -161,6 +166,7 @@ impl AuthError {
             | Self::MissingEnvVar { .. }
             | Self::OidcAssertionMalformed { .. }
             | Self::OidcTokenExchangeFailed { .. }
+            | Self::TokenFile { .. }
             | Self::OidcAssertionIo { .. } => "FSNOW-2003",
             _ => "FSNOW-2002",
         }
@@ -242,6 +248,9 @@ impl fmt::Display for AuthError {
                     "FSNOW-2003: OIDC token exchange failed (HTTP {status_code}): {reason}"
                 )
             }
+            Self::TokenFile { handle, reason } => {
+                write!(f, "FSNOW-2003: cannot use bearer token file {handle}: {reason}")
+            }
             Self::OidcAssertionIo { path, reason } => {
                 write!(
                     f,
@@ -296,6 +305,10 @@ pub enum SecretSource {
         #[serde(skip_serializing)]
         name: String,
     },
+    TokenFile {
+        #[serde(skip_serializing)]
+        path: String,
+    },
     SecretProvider {
         handle: String,
     },
@@ -305,6 +318,7 @@ pub enum SecretSource {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SecretSourceWire {
     EnvVar { name: String },
+    TokenFile { path: String },
     SecretProvider { handle: String },
 }
 
@@ -316,6 +330,9 @@ impl<'de> Deserialize<'de> for SecretSource {
         match SecretSourceWire::deserialize(deserializer)? {
             SecretSourceWire::EnvVar { name } => {
                 Self::env_var(name).map_err(serde::de::Error::custom)
+            }
+            SecretSourceWire::TokenFile { path } => {
+                Self::token_file(path).map_err(serde::de::Error::custom)
             }
             SecretSourceWire::SecretProvider { handle } => {
                 Self::secret_provider(handle).map_err(serde::de::Error::custom)
@@ -331,6 +348,20 @@ impl SecretSource {
         Ok(Self::EnvVar { name })
     }
 
+    /// A mounted file containing one PAT or OAuth bearer token.
+    pub fn token_file(path: impl Into<String>) -> Result<Self, AuthError> {
+        let path = path.into();
+        validate_secret_source_handle("bearer token file", &path)?;
+        Ok(Self::TokenFile { path })
+    }
+
+    fn token_file_path(&self) -> Option<String> {
+        match self {
+            Self::TokenFile { path } => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     pub fn secret_provider(handle: impl Into<String>) -> Result<Self, AuthError> {
         let handle = handle.into();
         validate_secret_source_handle("secret provider", &handle)?;
@@ -341,6 +372,7 @@ impl SecretSource {
     pub fn kind(&self) -> SecretSourceKind {
         match self {
             Self::EnvVar { .. } => SecretSourceKind::EnvVar,
+            Self::TokenFile { .. } => SecretSourceKind::File,
             Self::SecretProvider { .. } => SecretSourceKind::SecretProvider,
         }
     }
@@ -349,6 +381,7 @@ impl SecretSource {
     pub fn credential_handle(&self) -> String {
         match self {
             Self::EnvVar { name } => opaque_credential_handle("env", name),
+            Self::TokenFile { path } => opaque_credential_handle("file", path),
             Self::SecretProvider { handle } => opaque_credential_handle("provider", handle),
         }
     }
@@ -367,6 +400,15 @@ impl SecretSource {
                     presence,
                 }
             }
+            Self::TokenFile { path } => SecretSourceStatus {
+                source_kind: SecretSourceKind::File,
+                credential_handle: self.credential_handle(),
+                presence: if std::path::Path::new(path).is_file() {
+                    SecretPresence::Present
+                } else {
+                    SecretPresence::Missing
+                },
+            },
             Self::SecretProvider { .. } => SecretSourceStatus {
                 source_kind: SecretSourceKind::SecretProvider,
                 credential_handle: self.credential_handle(),
@@ -378,6 +420,7 @@ impl SecretSource {
     pub fn resolve<R: SecretResolver>(&self, resolver: &R) -> Result<SecretValue, AuthError> {
         match self {
             Self::EnvVar { name } => resolver.read_env_secret(name),
+            Self::TokenFile { path } => token_file::bearer(path),
             Self::SecretProvider { handle } => resolver.read_provider_secret(handle),
         }
     }
@@ -1286,6 +1329,8 @@ impl fmt::Debug for AuthProfile {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ReauthDecision {
     NotRequired,
+    /// A mounted PAT or OAuth file supplied a different bearer for the bounded retry.
+    BearerRotated,
     ReauthRequired {
         lane: AuthLane,
         credential_handle: Option<String>,
@@ -1419,6 +1464,7 @@ impl fmt::Debug for AuthMechanism {
 #[derive(Clone)]
 pub struct ProgrammaticAccessTokenAuth {
     credential: SecretValue,
+    token_file: Option<String>,
     credential_handle: Option<String>,
     lifetime: CredentialLifetime,
 }
@@ -1431,6 +1477,7 @@ impl ProgrammaticAccessTokenAuth {
     ) -> Result<Self, AuthError> {
         Ok(Self {
             credential: SecretValue::new(token)?,
+            token_file: None,
             credential_handle: None,
             lifetime: pat_lifetime(issued_at_unix_seconds, expires_at_unix_seconds),
         })
@@ -1444,6 +1491,7 @@ impl ProgrammaticAccessTokenAuth {
     ) -> Result<Self, AuthError> {
         Ok(Self {
             credential: source.resolve(resolver)?,
+            token_file: source.token_file_path(),
             credential_handle: Some(source.credential_handle()),
             lifetime: pat_lifetime(issued_at_unix_seconds, expires_at_unix_seconds),
         })
@@ -1469,6 +1517,21 @@ impl SnowflakeAuth for ProgrammaticAccessTokenAuth {
     fn lifetime(&self) -> CredentialLifetime {
         self.lifetime.clone()
     }
+
+    fn on_unauthorized_mid_poll(&mut self, _now_unix_seconds: i64) -> ReauthDecision {
+        let Some(path) = &self.token_file else {
+            return ReauthDecision::NotRequired;
+        };
+        let decision = token_file::reload(
+            path,
+            &mut self.credential,
+            AuthLane::ProgrammaticAccessToken,
+        );
+        if decision == ReauthDecision::BearerRotated {
+            self.lifetime = pat_lifetime(None, None);
+        }
+        decision
+    }
 }
 
 impl fmt::Debug for ProgrammaticAccessTokenAuth {
@@ -1491,6 +1554,7 @@ impl fmt::Display for ProgrammaticAccessTokenAuth {
 #[derive(Clone)]
 pub struct OAuthBearerAuth {
     credential: SecretValue,
+    token_file: Option<String>,
     credential_handle: Option<String>,
     lifetime: CredentialLifetime,
 }
@@ -1505,6 +1569,7 @@ impl OAuthBearerAuth {
         let expires_at = expires_at_unix_seconds.or_else(|| jwt_exp(credential.expose_secret()));
         Ok(Self {
             credential,
+            token_file: None,
             credential_handle: None,
             lifetime: oauth_lifetime(issued_at_unix_seconds, expires_at),
         })
@@ -1520,6 +1585,7 @@ impl OAuthBearerAuth {
         let expires_at = expires_at_unix_seconds.or_else(|| jwt_exp(credential.expose_secret()));
         Ok(Self {
             credential,
+            token_file: source.token_file_path(),
             credential_handle: Some(source.credential_handle()),
             lifetime: oauth_lifetime(issued_at_unix_seconds, expires_at),
         })
@@ -1547,6 +1613,13 @@ impl SnowflakeAuth for OAuthBearerAuth {
     }
 
     fn on_unauthorized_mid_poll(&mut self, _now_unix_seconds: i64) -> ReauthDecision {
+        if let Some(path) = &self.token_file {
+            let decision = token_file::reload(path, &mut self.credential, AuthLane::OAuthBearer);
+            if decision == ReauthDecision::BearerRotated {
+                self.lifetime = oauth_lifetime(None, jwt_exp(self.credential.expose_secret()));
+            }
+            return decision;
+        }
         ReauthDecision::ReauthRequired {
             lane: AuthLane::OAuthBearer,
             credential_handle: self.credential_handle.clone(),

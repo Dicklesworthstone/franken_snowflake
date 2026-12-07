@@ -4079,6 +4079,68 @@ fn a_completed_write_stops_fetching_after_the_report_prefix() {
     assert_eq!(receipt["extra"]["rows_affected"], 1_004);
 }
 
+#[test]
+fn mounted_bearers_retry_the_same_request_with_the_replacement_token() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f118";
+    const ROTATED: &str = "second-mounted-bearer";
+    for (lane, suffix, kind) in [
+        ("pat", "PAT_FILE", "PROGRAMMATIC_ACCESS_TOKEN"),
+        ("oauth_bearer", "OAUTH_BEARER_FILE", "OAUTH"),
+    ] {
+        let cert = TestCert::mint();
+        let h = Harness::new("mounted-bearer", &cert);
+        let token = h.dir.join("projected-token");
+        fs::write(&token, CANARY_PAT).expect("initial token");
+        let mounted = token.clone();
+        let server = MockServer::start(&cert, move |request, before| {
+            if !request.is_submit() {
+                return not_found();
+            }
+            if before.iter().any(Seen::is_submit) {
+                return completed_single(HANDLE);
+            }
+            fs::write(&mounted, ROTATED).expect("rotated token");
+            json(
+                401,
+                &serde_json::json!({"code":"390144","message":"Expired token"}),
+            )
+        });
+        let args = [
+            "query",
+            "run",
+            "--profile",
+            "sock",
+            "--sql",
+            "select 1",
+            "--json",
+        ];
+        let mut command = h.command(server.port, &args);
+        command
+            .env("FRANKEN_SNOWFLAKE_SOCK_AUTH", lane)
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_PAT")
+            .env(format!("FRANKEN_SNOWFLAKE_SOCK_{suffix}"), &token);
+        let run = h.finish(&args, command.output().expect("spawn"));
+        assert_eq!(run.exit, 0, "{}", run.context());
+        let seen = server.seen();
+        let submits: Vec<_> = seen.iter().filter(|r| r.is_submit()).collect();
+        assert_eq!(submits.len(), 2);
+        assert_eq!(
+            submits[0].header("Authorization"),
+            Some(format!("Bearer {CANARY_PAT}").as_str())
+        );
+        assert_eq!(
+            submits[1].header("Authorization"),
+            Some(format!("Bearer {ROTATED}").as_str())
+        );
+        assert_eq!(
+            submits[1].header("X-Snowflake-Authorization-Token-Type"),
+            Some(kind)
+        );
+        assert_eq!(submits[0].query("requestId"), submits[1].query("requestId"));
+        assert!(!run.envelope.to_string().contains(ROTATED) && !run.stderr.contains(ROTATED));
+    }
+}
+
 /// Key-pair JWT: a 401 on submit re-signs once and resubmits with the same
 /// requestId; the token type header says KEYPAIR_JWT.
 #[test]

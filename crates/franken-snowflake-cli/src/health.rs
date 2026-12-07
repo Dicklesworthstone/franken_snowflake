@@ -908,17 +908,24 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
         .as_deref()
         .filter(|lane| crate::wif_profile::is_wif_lane(lane))
         .map(|_| crate::wif_profile::from_env(&prefix));
+    let bearer = crate::bearer_profile::from_env(&prefix, auth_lane.as_deref().unwrap_or(""));
     let auth_config_error = wif_config
         .as_ref()
         .and_then(|result| result.as_ref().err())
+        .or_else(|| bearer.as_ref().err())
         .map(|error| error.message.clone());
     let wif_source = wif_config
         .as_ref()
         .and_then(|result| result.as_ref().ok())
         .and_then(|config| config.source_handle.strip_prefix(&format!("{prefix}_")));
     let secret_key = match auth_lane.as_deref() {
-        Some("pat" | "programmatic_access_token") => Some("PAT"),
-        Some("oauth" | "oauth_bearer" | "oauth_bearer_token") => Some("OAUTH_BEARER"),
+        Some(
+            "pat" | "programmatic_access_token" | "oauth" | "oauth_bearer" | "oauth_bearer_token",
+        ) => bearer
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|handle| handle.key),
         Some("key_pair_jwt" | "jwt") => Some("PRIVATE_KEY_PEM"),
         Some("workload_identity" | "workload_identity_federation" | "oidc") => wif_source,
         _ => None,
@@ -971,7 +978,9 @@ pub fn profile_handle_presence(profile: &str) -> HandlePresence {
         None => {
             for key in [
                 "PAT",
+                "PAT_FILE",
                 "OAUTH_BEARER",
+                "OAUTH_BEARER_FILE",
                 "PRIVATE_KEY_PEM",
                 "WIF_TOKEN",
                 "WIF_TOKEN_FILE",

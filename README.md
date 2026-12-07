@@ -1198,10 +1198,12 @@ is never stored in config and never read into a diagnostic message.
 
 | Auth lane (`<PREFIX>_AUTH`) | Secret handle(s) |
 |---|---|
-| `pat` (programmatic access token) | `<PREFIX>_PAT` |
-| `oauth_bearer` | `<PREFIX>_OAUTH_BEARER` |
+| `pat` (programmatic access token) | Exactly one of `<PREFIX>_PAT` or `<PREFIX>_PAT_FILE` |
+| `oauth_bearer` | Exactly one of `<PREFIX>_OAUTH_BEARER` or `<PREFIX>_OAUTH_BEARER_FILE` |
 | `key_pair_jwt` | `<PREFIX>_PRIVATE_KEY_PEM`, optional `<PREFIX>_PRIVATE_KEY_PASSPHRASE`, optional `<PREFIX>_JWT_VALIDITY_SECONDS` |
 | `workload_identity` | `<PREFIX>_WIF_PROVIDER`, exactly one of `<PREFIX>_WIF_TOKEN` or `<PREFIX>_WIF_TOKEN_FILE`, optional `<PREFIX>_WIF_REFRESH_BEFORE_EXPIRY_SECONDS` |
+
+For a mounted PAT or OAuth bearer, set the `_FILE` handle to a regular UTF-8 file containing one token (up to 64 KiB). A trailing newline is accepted. On a 401, the client reopens the configured path and retries within the existing request budget if the token changed. This supports secret volumes that rotate by replacing a symlink. Offline profile checks inspect the configuration without opening the file.
 
 Authentication supports programmatic access tokens, key-pair JWT, OAuth bearer
 tokens, and direct workload identity federation. The workload identity path uses

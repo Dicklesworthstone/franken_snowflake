@@ -11,7 +11,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io::Read;
 use std::path::Path;
 
 use asupersync::Cx;
@@ -77,7 +76,7 @@ impl OidcHttpExchange for AsupersyncHttpClient {
 }
 
 /// Bound credential-file reads before allocating from an untrusted source.
-const MAX_PROVIDER_ASSERTION_BYTES: usize = 64 * 1024;
+const MAX_PROVIDER_ASSERTION_BYTES: usize = crate::token_file::MAX_BYTES;
 
 /// A non-secret pointer to an OIDC token assertion. Serialized diagnostics and
 /// formatting expose only opaque handles, including for projected token files.
@@ -160,29 +159,20 @@ impl OidcTokenSource {
                 .read_env_secret(name)
                 .map_err(|error| self.opaque_resolver_error(error))?,
             Self::File { path } => {
-                let io_error = |error: std::io::Error| AuthError::OidcAssertionIo {
-                    path: self.credential_handle(),
-                    reason: error.to_string(),
-                };
-                let metadata = std::fs::metadata(path).map_err(io_error)?;
-                if !metadata.is_file() {
-                    return Err(AuthError::OidcAssertionIo {
-                        path: self.credential_handle(),
-                        reason: "credential source is not a regular file".to_owned(),
-                    });
-                }
-                let file = std::fs::File::open(path).map_err(io_error)?;
-                let mut bytes = Vec::new();
-                file.take(MAX_PROVIDER_ASSERTION_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(io_error)?;
-                if bytes.len() > MAX_PROVIDER_ASSERTION_BYTES {
-                    return Err(assertion_too_large());
-                }
                 let content =
-                    String::from_utf8(bytes).map_err(|_| AuthError::OidcAssertionMalformed {
-                        reason: "provider token file is not UTF-8".to_owned(),
-                        remediation: "supply a file containing one provider-issued JWT".to_owned(),
+                    crate::token_file::read(Path::new(path)).map_err(|error| match error {
+                        crate::token_file::ReadError::TooLarge => assertion_too_large(),
+                        crate::token_file::ReadError::InvalidUtf8 => {
+                            AuthError::OidcAssertionMalformed {
+                                reason: "provider token file is not UTF-8".to_owned(),
+                                remediation: "supply a file containing one provider-issued JWT"
+                                    .to_owned(),
+                            }
+                        }
+                        other => AuthError::OidcAssertionIo {
+                            path: self.credential_handle(),
+                            reason: other.reason().to_owned(),
+                        },
                     })?;
                 SecretValue::new(content.trim())?
             }

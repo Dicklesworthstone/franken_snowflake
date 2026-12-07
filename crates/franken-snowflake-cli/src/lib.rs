@@ -4780,6 +4780,10 @@ fn profile_env_handle_sets(env_prefix: &str) -> Vec<Json> {
         json_object(vec![
             ("auth_lane", json_string("pat")),
             ("env_vars", string_array(base("PAT"))),
+            (
+                "alternative_token_file_env",
+                json_string(format!("{env_prefix}_PAT_FILE")),
+            ),
         ]),
         json_object(vec![
             ("auth_lane", json_string("key_pair_jwt")),
@@ -4795,6 +4799,10 @@ fn profile_env_handle_sets(env_prefix: &str) -> Vec<Json> {
         json_object(vec![
             ("auth_lane", json_string("oauth_bearer")),
             ("env_vars", string_array(base("OAUTH_BEARER"))),
+            (
+                "alternative_token_file_env",
+                json_string(format!("{env_prefix}_OAUTH_BEARER_FILE")),
+            ),
         ]),
         json_object(vec![
             ("auth_lane", json_string("workload_identity")),
@@ -7721,6 +7729,7 @@ mod live;
 mod export_path;
 
 pub mod adapter;
+mod bearer_profile;
 mod catalog_navigation;
 mod catalog_surface;
 mod dataset_mode;
