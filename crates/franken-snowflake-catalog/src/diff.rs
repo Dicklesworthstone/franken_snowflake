@@ -500,6 +500,31 @@ fn primary_key_index(snapshot: &CatalogSnapshot) -> BTreeMap<&ObjectRef, &Primar
         .collect()
 }
 
+fn columns_by_dataset<'a>(
+    snapshot: &'a CatalogSnapshot,
+    common_ids: impl Iterator<Item = &'a str>,
+) -> BTreeMap<&'a str, Vec<&'a ColumnCatalogEntry>> {
+    let mut groups: BTreeMap<_, Vec<_>> = common_ids.map(|id| (id, Vec::new())).collect();
+    if groups.is_empty() {
+        return groups;
+    }
+    // Scans typically store a dataset's columns together. Extend the same
+    // group on later runs as well, so interleaved historical rows still work.
+    for run in snapshot
+        .columns
+        .chunk_by(|a, b| a.dataset_id == b.dataset_id)
+    {
+        if let Some(group) = groups.get_mut(run[0].dataset_id.as_str()) {
+            group.extend(run);
+        }
+    }
+    for columns in groups.values_mut() {
+        // Match columns_for_dataset, including input order for tied ordinals.
+        columns.sort_by_key(|column| column.ordinal);
+    }
+    groups
+}
+
 /// Diff two catalog snapshots and produce a structured drift report.
 #[must_use]
 pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> CatalogDiff {
@@ -542,19 +567,36 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
     let mut total_columns_removed = 0;
     let mut total_columns_modified = 0;
 
+    let common_ids = base_datasets
+        .keys()
+        .copied()
+        .filter(|id| target_datasets.contains_key(id));
+    let base_columns = columns_by_dataset(base, common_ids.clone());
+    let target_columns = columns_by_dataset(target, common_ids);
+
     // Common datasets
     for (id, base_manifest) in &base_datasets {
         if let Some(target_manifest) = target_datasets.get(*id) {
-            let base_cols = base.columns_for_dataset(id);
-            let target_cols = target.columns_for_dataset(id);
+            let base_cols = base_columns.get(*id).map(Vec::as_slice).unwrap_or_default();
+            let target_cols = target_columns
+                .get(*id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let base_names: BTreeSet<_> = base_cols.iter().map(|col| col.column.as_str()).collect();
+            let mut target_by_name = BTreeMap::new();
+            for &col in target_cols {
+                // Historical or partial inputs may repeat names. Compare to the
+                // first target occurrence in ordinal order, as before.
+                target_by_name.entry(col.column.as_str()).or_insert(col);
+            }
 
             let mut cols_added = Vec::new();
             let mut cols_removed = Vec::new();
             let mut cols_modified = Vec::new();
 
             // Find added columns
-            for t_col in &target_cols {
-                if !base_cols.iter().any(|b_col| b_col.column == t_col.column) {
+            for t_col in target_cols {
+                if !base_names.contains(t_col.column.as_str()) {
                     if base
                         .discovery_scope
                         .as_ref()
@@ -568,8 +610,8 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             }
 
             // Find removed columns
-            for b_col in &base_cols {
-                if !target_cols.iter().any(|t_col| t_col.column == b_col.column) {
+            for b_col in base_cols {
+                if !target_by_name.contains_key(b_col.column.as_str()) {
                     if target
                         .discovery_scope
                         .as_ref()
@@ -583,8 +625,8 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
             }
 
             // Find modified columns
-            for b_col in &base_cols {
-                if let Some(t_col) = target_cols.iter().find(|t| t.column == b_col.column) {
+            for b_col in base_cols {
+                if let Some(t_col) = target_by_name.get(b_col.column.as_str()) {
                     let mut is_breaking = column_type_change_is_breaking(b_col, t_col);
                     let dtype_class = if b_col.dtype_class != t_col.dtype_class {
                         is_breaking = true;
@@ -1525,6 +1567,54 @@ mod tests {
                 assert!(!diff.has_changes() && !diff.is_breaking() && !diff.summary.is_identical);
             }
         }
+    }
+
+    #[test]
+    fn column_diff_preserves_ordinal_order_and_first_duplicate_match() {
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        let column = |name: &str, ordinal, length| {
+            let mut col = dummy_column("orders", name, "TEXT", DtypeClass::String, true);
+            col.ordinal = ordinal;
+            col.length = Some(length);
+            col
+        };
+        base.columns = vec![column("A", 2, 1), column("a", 1, 5), column("absent", 4, 9)];
+        let mut target = base.clone();
+        target.columns = vec![
+            column("A", 3, 99),
+            column("Z", 4, 8),
+            column("A", 1, 10),
+            column("a", 1, 5),
+            column("Y", 4, 8),
+        ];
+        // A historical payload can interleave datasets. Consecutive runs of
+        // orders must accumulate across the unrelated column.
+        let other = dummy_column("other", "A", "TEXT", DtypeClass::String, false);
+        base.datasets.push(dummy_dataset("other", None));
+        target.datasets.push(dummy_dataset("other", None));
+        base.columns.insert(1, other.clone());
+        target.columns.insert(1, other);
+        let diff = target.diff_from(&base);
+        let dataset = &diff.datasets_modified[0];
+        assert_eq!(dataset.columns_modified.len(), 1);
+        assert_eq!(dataset.columns_modified[0].column, "A");
+        assert_eq!(
+            dataset.columns_modified[0].length,
+            Some(ValueChange {
+                old: Some(1),
+                new: Some(10),
+            })
+        );
+        assert_eq!(
+            dataset
+                .columns_added
+                .iter()
+                .map(|c| c.column.as_str())
+                .collect::<Vec<_>>(),
+            ["Z", "Y"]
+        );
+        assert_eq!(dataset.columns_removed[0].column, "absent");
     }
 
     #[test]
