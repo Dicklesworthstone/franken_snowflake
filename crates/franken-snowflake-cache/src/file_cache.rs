@@ -563,6 +563,15 @@ impl ReceiptHistory for FileCache {
     }
 }
 
+impl crate::ReceiptTraceLookup for FileCache {
+    fn receipt_ids_for_trace(&self, trace_id: &str) -> CacheResult<Vec<String>> {
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::QueryReceipts)?;
+            self.inner.receipt_ids_for_trace(trace_id)
+        })
+    }
+}
+
 impl CacheBackend for FileCache {
     fn schema_version(&self) -> SchemaVersion {
         self.inner.schema_version()
@@ -1046,6 +1055,22 @@ mod tests {
         drop(cache);
         let reopened = FileCache::open(&dir)?;
         crate::tests::assert_export_occurrences(&reopened)?;
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_cache_recovers_receipts_from_the_trace_without_an_audit_event() -> CacheResult<()> {
+        use crate::ReceiptTraceLookup;
+        let dir = temp_dir("trace-recovery");
+        let cache = FileCache::open(&dir)?;
+        let mut record = receipt("recovered", "plan", "error", 10);
+        record.trace_id = "Trace-id".to_owned();
+        cache.append_query_receipt(record)?;
+        drop(cache);
+        let reopened = FileCache::open(&dir)?;
+        assert_eq!(reopened.receipt_ids_for_trace("Trace-id")?, ["recovered"]);
+        assert!(reopened.receipt_ids_for_trace("trace-id")?.is_empty());
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

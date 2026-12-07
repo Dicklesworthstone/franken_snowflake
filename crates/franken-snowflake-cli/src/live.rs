@@ -7380,7 +7380,7 @@ mod tests {
         let shown = envelope(catalog_surface::receipt_show_outcome(
             OutputFormat::Json,
             "req-receipt-1".to_owned(),
-            hash,
+            crate::ReceiptSelector::Hash(hash),
         ));
         assert_eq!(shown["ok"], true, "{shown}");
         assert_eq!(shown["data_source"], "cache");

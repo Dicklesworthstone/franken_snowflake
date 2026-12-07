@@ -795,14 +795,13 @@ mod fastmcp_surface {
                 },
                 Self::ReceiptShow => ToolSpec {
                     name: "receipt_show",
-                    description: "Look up a content-addressed query receipt through the CLI receipt show handler.",
+                    description: "Recover a local query receipt by its content hash or exact crashpack trace id.",
                     open_world_hint: false,
                     read_only: true,
-                    params: vec![ParamSpec::string(
-                        "receipt_hash",
-                        "Content-addressed receipt hash to look up.",
-                        true,
-                    )],
+                    params: vec![
+                        ParamSpec::string("receipt_hash", "Receipt hash. Supply one of receipt_hash and trace_id.", false),
+                        ParamSpec::string("trace_id", "Exact crashpack trace id. Shared traces return candidate receipt hashes.", false),
+                    ],
                     tags: &["receipt", "offline"],
                 },
                 Self::ReceiptRefetch => ToolSpec {
@@ -1184,10 +1183,17 @@ mod fastmcp_surface {
                     args.push("--json".to_owned());
                     Ok(args)
                 }
-                Self::ReceiptShow => Ok(json_args_with(
-                    &["receipt", "show"],
-                    vec![required_string(arguments, "receipt_hash")?],
-                )),
+                Self::ReceiptShow => {
+                    let selector = match (
+                        optional_string(arguments, "receipt_hash")?,
+                        optional_string(arguments, "trace_id")?,
+                    ) {
+                        (Some(hash), None) if !hash.starts_with('-') => hash,
+                        (None, Some(trace)) => format!("--trace-id={trace}"),
+                        _ => return Err(invalid_params("Supply one receipt hash or trace id.", None)),
+                    };
+                    Ok(json_args_with(&["receipt", "show"], vec![selector]))
+                }
                 Self::ReceiptRefetch => {
                     let mut args = vec![
                         "receipt".to_string(),
@@ -3652,6 +3658,22 @@ mod fastmcp_surface {
                     .iter()
                     .any(|param| param.name == "dataset_id")
             );
+            Ok(())
+        }
+
+        #[test]
+        fn receipt_show_accepts_a_single_selector() -> Result<(), String> {
+            let args = ReadVerb::ReceiptShow
+                .cli_args(&serde_json::json!({"trace_id": "my-trace"}))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(args, ["receipt", "show", "--trace-id=my-trace", "--json"]);
+            for invalid in [
+                serde_json::json!({}),
+                serde_json::json!({"trace_id":"x","receipt_hash":"a"}),
+                serde_json::json!({"receipt_hash":"--help"}),
+            ] {
+                assert!(ReadVerb::ReceiptShow.cli_args(&invalid).is_err());
+            }
             Ok(())
         }
 

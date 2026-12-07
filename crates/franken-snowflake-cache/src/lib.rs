@@ -657,6 +657,13 @@ pub trait ReceiptHistory: CacheBackend {
     ) -> CacheResult<Vec<ReceiptSummary>>;
 }
 
+/// Exact lookup of receipts retained under a failure crashpack's trace id.
+pub trait ReceiptTraceLookup: ReceiptHistory {
+    /// A trace can cover several receipts. Return all matching content ids,
+    /// ordered by id so ambiguity is reported consistently across backends.
+    fn receipt_ids_for_trace(&self, trace_id: &str) -> CacheResult<Vec<String>>;
+}
+
 /// Summary of an on-disk store compaction pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -833,6 +840,18 @@ impl ReceiptHistory for InMemoryCache {
             .into_values()
             .rev()
             .map(ReceiptSummary::from)
+            .collect())
+    }
+}
+
+impl ReceiptTraceLookup for InMemoryCache {
+    fn receipt_ids_for_trace(&self, trace_id: &str) -> CacheResult<Vec<String>> {
+        Ok(self
+            .query_receipts
+            .borrow()
+            .values()
+            .filter(|record| record.trace_id == trace_id)
+            .map(|record| record.receipt_id.clone())
             .collect())
     }
 }
@@ -1252,6 +1271,19 @@ impl ReceiptHistory for FrankenSqliteCache {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(feature = "frankensqlite")]
+impl ReceiptTraceLookup for FrankenSqliteCache {
+    fn receipt_ids_for_trace(&self, trace_id: &str) -> CacheResult<Vec<String>> {
+        self.query(
+            "SELECT receipt_id FROM query_receipts WHERE trace_id = ?1 ORDER BY receipt_id",
+            &[Value::Text(trace_id.to_owned())],
+        )?
+        .iter()
+        .map(|row| row_text(row, 0, "receipt_id"))
+        .collect()
     }
 }
 
@@ -2774,7 +2806,7 @@ mod tests {
         }
     }
 
-    fn check_receipt_history(cache: &dyn ReceiptHistory) -> CacheResult<()> {
+    fn check_receipt_history(cache: &dyn ReceiptTraceLookup) -> CacheResult<()> {
         for (id, profile, command, time) in [
             ("old", "alpha", "query.submit", 1),
             ("x", "alpha", "query.submit", 2),
@@ -2785,8 +2817,12 @@ mod tests {
             let mut record = sample_receipt(id, "plan", time, "ok");
             record.profile_id = profile.to_owned();
             record.command_id = command.to_owned();
+            record.trace_id = if id == "old" || id == "private" { "shared" } else { id }.to_owned();
             cache.append_query_receipt(record)?;
         }
+        assert_eq!(cache.receipt_ids_for_trace("x")?, ["x"]);
+        assert_eq!(cache.receipt_ids_for_trace("shared")?, ["old", "private"]);
+        assert!(cache.receipt_ids_for_trace("SHARED")?.is_empty());
         let submitted = cache.recent_receipts("alpha", Some("query.submit"), 2)?;
         assert_eq!(
             submitted

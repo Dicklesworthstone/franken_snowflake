@@ -3266,16 +3266,11 @@ pub(crate) fn receipt_list_outcome(
 
 /// `receipt show <hash>`: the content-addressed receipt, its partition evidence,
 /// and the audit events that reference it, from the local store.
-pub fn receipt_show_outcome(
+pub(super) fn receipt_show_outcome(
     format: OutputFormat,
     request_id: String,
-    receipt_hash: String,
+    selector: crate::ReceiptSelector,
 ) -> Outcome {
-    let receipt_id = receipt_hash
-        .trim()
-        .strip_prefix("blake3:")
-        .unwrap_or(receipt_hash.trim())
-        .to_ascii_lowercase();
     let store = match local_store::open_store() {
         Ok(store) => store,
         Err(error) => {
@@ -3287,6 +3282,60 @@ pub fn receipt_show_outcome(
                 None,
                 &error,
             );
+        }
+    };
+    let receipt_id = match selector {
+        crate::ReceiptSelector::Hash(hash) => {
+            let hash = hash.trim();
+            hash.strip_prefix("blake3:")
+                .unwrap_or(hash)
+                .to_ascii_lowercase()
+        }
+        crate::ReceiptSelector::Trace(trace_id) => {
+            let ids = match store.cache.receipt_ids_for_trace(&trace_id) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    return cache_error(
+                        format,
+                        "receipt.show",
+                        "fsnow.receipt.show.v1",
+                        request_id,
+                        None,
+                        &error,
+                    );
+                }
+            };
+            let [id] = ids.as_slice() else {
+                let message = if ids.is_empty() {
+                    "No retained receipt matches that trace id."
+                } else {
+                    "Several receipts share that trace id. Select one by its receipt hash."
+                };
+                return typed_error(
+                    format,
+                    "receipt.show",
+                    "fsnow.receipt.show.v1",
+                    request_id,
+                    None,
+                    SnowflakeErrorCode::MetadataError,
+                    message.to_owned(),
+                    vec![json_object(vec![
+                        ("trace_id", json_string(trace_id)),
+                        ("receipt_ids", Json::from_value(&ids)),
+                    ])],
+                    ids.iter()
+                        .map(|id| {
+                            format!(
+                                "franken-snowflake receipt show {} --json",
+                                crate::shell_argument(id)
+                            )
+                        })
+                        .collect(),
+                    vec![],
+                    vec![],
+                );
+            };
+            id.clone()
         }
     };
     let record = match store.cache.query_receipt(&receipt_id) {
@@ -3328,27 +3377,29 @@ pub fn receipt_show_outcome(
             |_| json_string(record.receipt.canonical.clone()),
             Json::from_serde,
         );
-    let partitions = store
-        .cache
-        .partitions_for_receipt(&record.receipt_id)
-        .unwrap_or_default();
-    let exports = match store.cache.exports_for_receipt(&record.receipt_id) {
-        Ok(exports) => exports,
-        Err(error) => {
-            return cache_error(
-                format,
-                "receipt.show",
-                "fsnow.receipt.show.v1",
-                request_id,
-                Some(record.profile_id),
-                &error,
-            );
-        }
+    let evidence_error = |error: &franken_snowflake_cache::CacheError| {
+        cache_error(
+            format,
+            "receipt.show",
+            "fsnow.receipt.show.v1",
+            request_id.clone(),
+            Some(record.profile_id.clone()),
+            error,
+        )
     };
-    let audit_events: Vec<Json> = store
-        .cache
-        .audit_events()
-        .unwrap_or_default()
+    let partitions = match store.cache.partitions_for_receipt(&record.receipt_id) {
+        Ok(items) => items,
+        Err(error) => return evidence_error(&error),
+    };
+    let exports = match store.cache.exports_for_receipt(&record.receipt_id) {
+        Ok(items) => items,
+        Err(error) => return evidence_error(&error),
+    };
+    let events = match store.cache.audit_events() {
+        Ok(items) => items,
+        Err(error) => return evidence_error(&error),
+    };
+    let audit_events: Vec<Json> = events
         .into_iter()
         .filter(|event| event.receipt_id.as_deref() == Some(record.receipt_id.as_str()))
         .map(|event| Json::from_value(&event))

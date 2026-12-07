@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(not(test))]
 use franken_snowflake_cache::default_data_dir;
 use franken_snowflake_cache::{
-    AuditEventRecord, CacheError, ContentAddress, DATA_DIR_ENV, FileCache, ReceiptHistory,
+    AuditEventRecord, CacheError, ContentAddress, DATA_DIR_ENV, FileCache, ReceiptTraceLookup,
 };
 
 /// `FRANKEN_SNOWFLAKE_STORE`: the local store backend, `file` (the default:
@@ -92,7 +92,7 @@ impl StoreBackend {
 /// An opened local store plus the directory it lives in.
 pub struct Store {
     /// The store: the same repository contract whichever backend it is.
-    pub cache: Box<dyn ReceiptHistory>,
+    pub cache: Box<dyn ReceiptTraceLookup>,
     /// Which backend is open.
     pub backend: StoreBackend,
     /// Cached skipped-line count if pre-computed (prefer [`Store::skipped_lines`]).

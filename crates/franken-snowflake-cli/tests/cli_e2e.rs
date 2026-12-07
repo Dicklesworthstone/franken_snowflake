@@ -1180,6 +1180,37 @@ fn receipt_list_recovers_a_submitted_handle_without_its_receipt_hash() {
         shown["safe_next_commands"][0],
         "franken-snowflake query status accepted-handle --profile history --json"
     );
+    for args in [
+        vec!["receipt", "show", "--trace-id=trace"],
+        vec!["receipt", "show", "--trace-id", "trace"],
+    ] {
+        let replayed = h.run(&args);
+        assert_eq!(replayed.exit, 0, "{}", replayed.stdout);
+        assert_eq!(replayed.json()["data"], shown["data"]);
+    }
+    assert_ne!(h.run(&["receipt", "show", "--trace-id=missing"]).exit, 0);
+    assert_ne!(
+        h.run(&["receipt", "show", &receipt_id, "--trace-id=trace"])
+            .exit,
+        0
+    );
+    let mut other = cache.query_receipt(&receipt_id).unwrap().unwrap();
+    let canonical = r#"{"second":true}"#.to_owned();
+    other.receipt = VerifiedPayload {
+        address: ContentAddress::blake3(canonical.as_bytes()),
+        canonical,
+    };
+    other.receipt_id = other.receipt.address.digest_hex.clone();
+    let second_hash = other.receipt_id.clone();
+    cache.append_query_receipt(other).unwrap();
+    let ambiguous = h.run(&["receipt", "show", "--trace-id=trace"]);
+    assert_ne!(ambiguous.exit, 0);
+    let mut candidates = vec![receipt_id.clone(), second_hash];
+    candidates.sort();
+    assert_eq!(
+        ambiguous.json()["error"]["evidence"][0]["receipt_ids"],
+        serde_json::json!(candidates)
+    );
     let empty = h.run(&["receipt", "list", "--profile", "other"]);
     assert_eq!(empty.exit, 0);
     assert_eq!(empty.json()["data"]["receipts"], serde_json::json!([]));

@@ -74,8 +74,13 @@ enum GraphOutput {
 }
 
 #[derive(Debug)]
-enum Command {
-    Help,
+enum ReceiptSelector {
+    Hash(String),
+    Trace(String),
+}
+
+#[derive(Debug)]
+enum Command {    Help,
     Onboard,
     Capabilities {
         /// Also report the SHA-256 of the running executable.
@@ -196,7 +201,7 @@ enum Command {
         limit: u8,
     },
     ReceiptShow {
-        receipt_hash: String,
+        selector: ReceiptSelector,
     },
     ExportVerify {
         export_id: String,
@@ -712,9 +717,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "receipt.show",
-        invocation: "franken-snowflake receipt show <receipt-hash> --json",
+        invocation: "franken-snowflake receipt show (<receipt-hash> | --trace-id <trace-id>) --json",
         output_contract_id: "fsnow.receipt.show.v1",
-        description: "Look up a content-addressed query receipt, its partition evidence, and audit events in the local store.",
+        description: "Recover a query receipt and its evidence by content hash or crashpack trace id.",
         read_only: true,
         provider_network: false,
         mutates_local_state: false,
@@ -1617,19 +1622,30 @@ fn parse_receipt(args: &[String], output: OutputFormat) -> Result<Command, Outco
         ));
     }
 
-    match args.get(2) {
-        Some(receipt_hash) => Ok(Command::ReceiptShow {
-            receipt_hash: receipt_hash.clone(),
-        }),
-        None => Err(usage_error(
-            output,
-            "receipt.show",
-            "fsnow.receipt.show.v1",
-            "Missing receipt hash for `receipt show`.",
-            vec!["franken-snowflake receipt show <receipt-hash> --json".to_string()],
-            vec![],
-        )),
-    }
+    let selector = match &args[2..] {
+        [hash] if !hash.starts_with('-') && !hash.is_empty() => ReceiptSelector::Hash(hash.clone()),
+        [arg] => arg
+            .strip_prefix("--trace-id=")
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| ReceiptSelector::Trace(id.to_owned()))
+            .ok_or_else(|| receipt_selector_error(output))?,
+        [flag, id] if flag == "--trace-id" && !id.trim().is_empty() => {
+            ReceiptSelector::Trace(id.clone())
+        }
+        _ => return Err(receipt_selector_error(output)),
+    };
+    Ok(Command::ReceiptShow { selector })
+}
+
+fn receipt_selector_error(output: OutputFormat) -> Outcome {
+    usage_error(
+        output,
+        "receipt.show",
+        "fsnow.receipt.show.v1",
+        "Specify exactly one receipt hash or --trace-id <id>.",
+        vec!["franken-snowflake receipt show --trace-id <trace-id> --json".to_owned()],
+        vec![],
+    )
 }
 
 /// Dataset mode is selected by `--dataset <id>`; the axis flags (`--entity`,
@@ -2198,8 +2214,8 @@ fn dispatch(invocation: Invocation) -> Outcome {
             command_id,
             limit,
         ),
-        Command::ReceiptShow { receipt_hash } => {
-            catalog_surface::receipt_show_outcome(invocation.output, request_id, receipt_hash)
+        Command::ReceiptShow { selector } => {
+            catalog_surface::receipt_show_outcome(invocation.output, request_id, selector)
         }
         Command::CatalogSearch {
             profile,
@@ -3641,8 +3657,14 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             input(
                 "receipt_hash",
                 "string",
-                true,
-                "positional: BLAKE3 receipt hash from an envelope",
+                false,
+                "positional: BLAKE3 receipt hash (exclusive with trace_id)",
+            ),
+            input(
+                "trace_id",
+                "string",
+                false,
+                "Exact trace id from a failure crashpack (--trace-id; exclusive with receipt_hash)",
             ),
             OUTPUT_INPUT,
         ],
@@ -7195,6 +7217,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--bindings-env"
             | "--column"
             | "--command-id"
+            | "--trace-id"
             | "--compression"
             | "--confirm"
             | "--database"
