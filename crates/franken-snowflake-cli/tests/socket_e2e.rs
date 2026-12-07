@@ -3962,6 +3962,65 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
     );
 }
 
+/// A completed COPY may have a large per-file report. Keep its affected-row
+/// total and return the displayed prefix without downloading more partitions.
+#[test]
+fn a_completed_write_stops_fetching_after_the_report_prefix() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f118";
+    let cert = TestCert::mint();
+    let h = Harness::new("write-result-cap", &cert);
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_submit() {
+            let reports = vec![["1"]; 1_000];
+            return json(
+                200,
+                &serde_json::json!({
+                    "resultSetMetaData": {
+                        "numRows": 1_001, "format": "jsonv2",
+                        "rowType": [{"name":"rows_loaded", "type":"fixed", "nullable":false}],
+                        "partitionInfo": [{"rowCount":1_000}, {"rowCount":1}]
+                    },
+                    "data": reports, "code": "090001", "statementHandle": HANDLE,
+                    "stats": {"numRowsInserted": 1_004}
+                }),
+            );
+        }
+        not_found()
+    });
+    let args = [
+        "query",
+        "write",
+        "--profile",
+        "sock",
+        "--sql",
+        "copy into t from @input_stage",
+        "--json",
+    ];
+    let output = h
+        .command(server.port, &args)
+        .env("FRANKEN_SNOWFLAKE_SOCK_WRITE_ENABLED", "true")
+        .output()
+        .expect("spawn");
+    let run = h.finish(&args, output);
+    assert_eq!(run.exit, 0, "{}", run.context());
+    assert_eq!(server.seen().len(), 1, "only the write was needed");
+    assert_eq!(run.envelope["outcome_kind"], "partial_success");
+    let data = &run.envelope["data"];
+    assert_eq!(data["result_row_count"], 1_001);
+    assert_eq!(data["rows_affected"], 1_004);
+    assert_eq!(data["returned_rows"], 1_000);
+    assert_eq!(data["partitions_fetched"], 1);
+    assert_eq!(data["truncated"], true);
+    let hash = run.envelope["receipt_hash"]
+        .as_str()
+        .expect("write receipt");
+    let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+    let receipt = &shown.envelope["data"]["receipt"];
+    assert_eq!(receipt["outcome_kind"], "partial_success");
+    assert_eq!(receipt["result_completeness"]["truncated"], true);
+    assert_eq!(receipt["extra"]["rows_affected"], 1_004);
+}
+
 /// Key-pair JWT: a 401 on submit re-signs once and resubmits with the same
 /// requestId; the token type header says KEYPAIR_JWT.
 #[test]

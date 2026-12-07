@@ -1196,11 +1196,12 @@ pub fn run_write_outcome(
     let options = QueryRequestOptions {
         sql_api_request_id: Some(write.idempotency_request_id.clone()),
         bindings: write.bindings.clone(),
+        row_cap: Some(ROW_EMIT_CAP),
         ..QueryRequestOptions::default()
     };
     match execute_authorized_write(&conn, write.grant, write.sql, options) {
         Ok(rows) => {
-            let (receipt_hash, mut warnings) = record_receipt(
+            let (receipt_hash, mut warnings) = record_receipt_with_result(
                 "query.write",
                 &conn,
                 &request_id,
@@ -1213,6 +1214,7 @@ pub fn run_write_outcome(
                     "idempotency_request_id": write.idempotency_request_id,
                     "rows_affected": rows.completed.result_set.affected_rows(write.grant.plan().statement_kind, &rows.rows),
                 }),
+                Some(rows.completeness(ROW_EMIT_CAP)),
             );
             // The confirmation is single-use once its write completed.
             if let Some(confirm_id) = &write.confirmed_request_id {
@@ -1271,7 +1273,8 @@ fn write_success(
     mut warnings: Vec<Json>,
 ) -> crate::Outcome {
     let returned = rows.rows.len().min(ROW_EMIT_CAP);
-    let truncated = rows.rows.len() > ROW_EMIT_CAP;
+    let completeness = rows.completeness(ROW_EMIT_CAP);
+    let truncated = completeness.truncated;
     let rows_affected = rows
         .completed
         .result_set
@@ -1281,7 +1284,7 @@ fn write_success(
 
     let mut envelope = base_envelope(
         true,
-        "success",
+        completeness.outcome_kind(),
         "query.write",
         "fsnow.query.write.v1",
         request_id,
@@ -1311,6 +1314,10 @@ fn write_success(
             ("result_row_count", Json::Number(rows.total_rows)),
             ("returned_rows", Json::Number(returned as i64)),
             ("partition_count", Json::Number(rows.partition_count as i64)),
+            (
+                "partitions_fetched",
+                Json::Number(i64::from(rows.fetched_partitions)),
+            ),
             ("row_emit_cap", Json::Number(ROW_EMIT_CAP as i64)),
             ("truncated", Json::Bool(truncated)),
             (
@@ -1325,9 +1332,16 @@ fn write_success(
         format!("franken-snowflake query run --profile {profile} --sql <select-to-verify> --json"),
     ];
     if truncated {
+        let handle = crate::shell_argument(&rows.statement_handle);
+        let profile = crate::shell_argument(&profile);
+        envelope.safe_next_commands.insert(
+            0,
+            format!(
+                "franken-snowflake query fetch {handle} --profile {profile} --limit {MAX_ROW_EMIT_CAP} --json"
+            ),
+        );
         warnings.push(json_string(format!(
-            "write result truncated to {ROW_EMIT_CAP} rows in this envelope; {} total rows were \
-             returned",
+            "The write completed. Showing {returned} of {} result rows. Fetch the existing statement handle to read more.",
             rows.total_rows
         )));
     }
