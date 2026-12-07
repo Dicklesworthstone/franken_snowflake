@@ -354,6 +354,7 @@ pub fn run_query_outcome(
         )
     };
     let mut request_options = match query_request_options(
+        sql,
         options.bindings_env.as_deref(),
         options.bindings_json.as_deref(),
         options.query_tag.as_deref(),
@@ -457,11 +458,11 @@ pub fn run_batch_query_outcome(
             error,
         )
     };
-    let mut request_options = match query_request_options(None, None, options.query_tag.as_deref())
-    {
-        Ok(request_options) => request_options,
-        Err(error) => return fail(&error, profile),
-    };
+    let mut request_options =
+        match query_request_options(sql, None, None, options.query_tag.as_deref()) {
+            Ok(request_options) => request_options,
+            Err(error) => return fail(&error, profile),
+        };
     let emit_cap = match parse_limit(options.limit.as_deref()) {
         Ok(cap) => cap,
         Err(error) => return fail(&error, profile),
@@ -5701,13 +5702,17 @@ fn apply_query_request_options(request: &mut SubmitStatementRequest, options: Qu
 }
 
 fn query_request_options(
+    sql: &str,
     bindings_env: Option<&str>,
     bindings_json: Option<&str>,
     query_tag: Option<&str>,
 ) -> Result<QueryRequestOptions, SnowflakeError> {
-    let bindings = crate::query_options::resolve_bindings(bindings_env, bindings_json, &|name| {
-        std::env::var(name).ok()
-    })?
+    let bindings = crate::query_options::resolve_statement_bindings(
+        sql,
+        bindings_env,
+        bindings_json,
+        &|name| std::env::var(name).ok(),
+    )?
     .map(|bindings| {
         bindings
             .into_iter()

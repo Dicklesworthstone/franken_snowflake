@@ -120,6 +120,55 @@ impl<'a> SqlLex<'a> {
         count
     }
 
+    /// Count the SQL API's positional `?` markers when their meaning is
+    /// unambiguous. Strings, comments, quoted identifiers and `$1` stage
+    /// columns contribute no markers. Snowflake interprets row patterns,
+    /// scripting binds and unquoted stage paths with additional grammar.
+    /// Leave those to the server when a lexical count could reject valid SQL.
+    #[must_use]
+    pub fn positional_bind_count(&self) -> Option<usize> {
+        if self.is_unreliable() {
+            return None;
+        }
+        let mut count = 0;
+        let mut stage_location = false;
+        let mut after_colon = false;
+        for token in &self.tokens {
+            if token.is_trivia() {
+                stage_location = false;
+                continue;
+            }
+            if token.kind == SqlTokenKind::Word
+                && [
+                    "MATCH_RECOGNIZE",
+                    "EXECUTE",
+                    "DECLARE",
+                    "BEGIN",
+                    "PROCEDURE",
+                    "FUNCTION",
+                ]
+                .iter()
+                .any(|keyword| token.text.eq_ignore_ascii_case(keyword))
+            {
+                return None;
+            }
+            if after_colon && token.kind == SqlTokenKind::Number {
+                // Numeric `:1` bind references may repeat.
+                return None;
+            }
+            after_colon = token.kind == SqlTokenKind::Symbol && token.text == ":";
+            if token.kind == SqlTokenKind::Symbol {
+                match token.text {
+                    "@" => stage_location = true,
+                    "?" if stage_location => return None,
+                    "?" => count += 1,
+                    _ => {}
+                }
+            }
+        }
+        Some(count)
+    }
+
     /// True when a `;` closes a statement with nothing in it (`;;`, a leading
     /// `;`); one trailing `;` after the last statement is not an empty one.
     #[must_use]
@@ -527,6 +576,31 @@ pub fn is_side_effect_free_read(sql: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_binds_follow_sql_api_code_context() {
+        let sql = r#"SELECT ?, '?' AS "?", $$?$$, 'it''s ?', $1 /* ? */ FROM @my_stage/file.csv
+                     WHERE id = ?::NUMBER -- ?
+                     AND note != 'escaped\'?' // ?
+                     "#;
+        assert_eq!(lex(sql).positional_bind_count(), Some(2));
+        assert_eq!(lex("SELECT '?' /* ? */").positional_bind_count(), Some(0));
+        assert_eq!(
+            lex("INSERT INTO t VALUES (?, ?)").positional_bind_count(),
+            Some(2)
+        );
+        for sql in [
+            "SELECT :1 + :1",
+            "SELECT $1 FROM @stage/path?.csv",
+            "SELECT $1 FROM @stage/part(2),file?.csv",
+            "SELECT * FROM t MATCH_RECOGNIZE (PATTERN (a? b+))",
+            "EXECUTE IMMEDIATE $$ SELECT ? $$",
+            "BEGIN LET x := :1; END",
+            "SELECT 'unfinished ?",
+        ] {
+            assert_eq!(lex(sql).positional_bind_count(), None, "{sql}");
+        }
+    }
 
     /// Reality-check bead L1: a batch splits at top-level `;` only, and empty
     /// statements are detectable.

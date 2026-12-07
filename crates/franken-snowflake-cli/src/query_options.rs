@@ -431,6 +431,31 @@ pub(crate) fn parse_bindings_payload(
     Ok(bindings)
 }
 
+/// Match the validated values to the actual SQL before resolving credentials,
+/// submitting a read, or authorizing a write.
+pub(crate) fn resolve_statement_bindings(
+    sql: &str,
+    env_name: Option<&str>,
+    inline: Option<&str>,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<BTreeMap<String, QueryBinding>>, SnowflakeError> {
+    let bindings = resolve_bindings(env_name, inline, lookup)?;
+    let provided = bindings.as_ref().map_or(0, BTreeMap::len);
+    // Most statements have no bind values or question marks.
+    if (provided != 0 || sql.contains('?'))
+        && let Some(expected) = franken_snowflake_core::sql_lexer::lex(sql).positional_bind_count()
+        && expected != provided
+    {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            format!(
+                "SQL has {expected} positional bind placeholders but {provided} binding values were supplied"
+            ),
+        ));
+    }
+    Ok(bindings)
+}
+
 pub(crate) fn resolve_bindings(
     env_name: Option<&str>,
     inline: Option<&str>,
@@ -542,7 +567,8 @@ pub(crate) fn raw_execution_plan(
     // comments and dollar-quoted bodies never inflate MULTI_STATEMENT_COUNT.
     let statements = franken_snowflake_core::sql_lexer::split_statements(sql);
     let statement_count = statements.len().max(1);
-    let bindings = resolve_bindings(
+    let bindings = resolve_statement_bindings(
+        sql,
         options.bindings_env.as_deref(),
         options.bindings_json.as_deref(),
         lookup,
@@ -859,6 +885,37 @@ mod tests {
         assert_eq!(defaults["session"]["warehouse"], "PROFILE_WH");
         assert_eq!(defaults["query_tag"]["value"], "profile-tag");
         Ok(())
+    }
+
+    #[test]
+    fn raw_plan_refuses_missing_or_surplus_bindings_without_disclosing_sql_or_values() {
+        let secret = "private binding canary";
+        let one = Some(json!({"1":{"type":"TEXT","value":secret}}).to_string());
+        for (sql, bindings, expected, supplied) in [
+            ("SELECT ? + ?", one.clone(), 2, 1),
+            ("SELECT 'private SQL canary ?'", one.clone(), 0, 1),
+            ("SELECT ?", None, 1, 0),
+        ] {
+            let options = QueryRunOptions {
+                bindings_json: bindings,
+                ..QueryRunOptions::default()
+            };
+            let err = raw_execution_plan("demo", sql, &options, &|_| panic!("provider access"))
+                .expect_err("mismatched bindings");
+            assert_eq!(err.code, SnowflakeErrorCode::UsageError);
+            assert!(
+                err.message
+                    .contains(&format!("{expected} positional bind placeholders"))
+            );
+            assert!(err.message.contains(&format!("{supplied} binding values")));
+            assert!(!err.message.contains(secret));
+            assert!(!err.message.contains("private SQL canary"));
+        }
+        let options = QueryRunOptions {
+            bindings_json: one,
+            ..QueryRunOptions::default()
+        };
+        assert!(raw_execution_plan("demo", "SELECT $$?$$, ?", &options, &|_| None).is_ok());
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub(crate) fn submit_query_outcome(
         ));
     }
     let request_options = match query_request_options(
+        sql,
         options.bindings_env.as_deref(),
         options.bindings_json.as_deref(),
         options.query_tag.as_deref(),
@@ -996,6 +997,7 @@ mod tests {
         let script = install("submit_refused", None, None, Vec::new());
         for (sql, options) in [
             ("DELETE FROM EVENTS", QueryRunOptions::default()),
+            ("SELECT ?", QueryRunOptions::default()),
             ("SELECT SEQ.NEXTVAL", QueryRunOptions::default()),
             ("SELECT 1; SELECT 2", QueryRunOptions::default()),
             ("SELECT 1;;", QueryRunOptions::default()),

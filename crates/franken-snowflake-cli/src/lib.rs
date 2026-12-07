@@ -5368,9 +5368,12 @@ fn query_write_outcome(
     // Resolve parameter values once. A disabled profile retains its policy
     // refusal without reading a potentially sensitive environment payload.
     let bindings = if policy.enabled {
-        match query_options::resolve_bindings(bindings_env.as_deref(), None, &|name| {
-            env::var(name).ok()
-        }) {
+        match query_options::resolve_statement_bindings(
+            &sql_text,
+            bindings_env.as_deref(),
+            None,
+            &|name| env::var(name).ok(),
+        ) {
             Ok(bindings) => bindings,
             Err(error) => {
                 return refusal(
