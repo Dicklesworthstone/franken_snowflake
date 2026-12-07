@@ -30,9 +30,45 @@ fn stable(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+/// Seed competing receipts so dropping any one of the three tool arguments
+/// changes the result or its size.
+fn seed_receipt_history(dir: &std::path::Path) {
+    use franken_snowflake_cache::{
+        CacheBackend, ContentAddress, FileCache, QueryReceiptRecord, VerifiedPayload,
+    };
+    let cache = FileCache::open(dir).expect("receipt store");
+    for (profile, command, handle, date) in [
+        ("history", "query.submit", "old-handle", 1),
+        ("history", "query.submit", "recover-me", 2),
+        ("history", "query.status", "newer-observation", 3),
+        ("other", "query.submit", "other-account", 4),
+    ] {
+        let canonical = serde_json::json!({"statement_handle": handle}).to_string();
+        let address = ContentAddress::blake3(canonical.as_bytes());
+        cache
+            .append_query_receipt(QueryReceiptRecord {
+                receipt_id: address.digest_hex.clone(),
+                plan_id: "plan".to_owned(),
+                profile_id: profile.to_owned(),
+                command_id: command.to_owned(),
+                trace_id: format!("trace-{handle}"),
+                outcome_kind: "ok".to_owned(),
+                receipt_state: "submitted".to_owned(),
+                statement_handle: Some(handle.to_owned()),
+                snowflake_query_id: Some(handle.to_owned()),
+                request_id: None,
+                row_count: None,
+                receipt: VerifiedPayload { canonical, address },
+                created_at_ms: date,
+            })
+            .expect("seed receipt");
+    }
+}
+
 #[test]
 fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     let data_dir = temp_dir("stdio");
+    seed_receipt_history(&data_dir);
     let mut child = Command::new(BIN)
         .args(["mcp", "serve", "--stdio"])
         .env_clear()
@@ -97,6 +133,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","filter":"{broken"}}}"#,
         r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","select":","}}}"#,
         r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","statement_timeout":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"receipt_list","arguments":{"profile":"history","command_id":"query.submit","limit":1}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -109,7 +146,9 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
 
     let mut responses = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while responses.len() < 32 && std::time::Instant::now() < deadline {
+    // The initialized notification is the sole message without a response.
+    let expected_responses = requests.len() - 1;
+    while responses.len() < expected_responses && std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(line) => {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
@@ -124,13 +163,47 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    let receipt_cli = Command::new(BIN)
+        .args([
+            "receipt",
+            "list",
+            "--profile",
+            "history",
+            "--command-id",
+            "query.submit",
+            "--limit",
+            "1",
+            "--json",
+        ])
+        .env_clear()
+        .env("HOME", &data_dir)
+        .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("cli receipt list");
     let _ = std::fs::remove_dir_all(&data_dir);
 
     assert_eq!(
         responses.len(),
-        32,
-        "expected 32 responses, got {responses:?}"
+        expected_responses,
+        "response inventory: {responses:?}"
     );
+
+    let history = responses[&33]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("receipt list envelope");
+    let via_mcp: serde_json::Value = serde_json::from_str(history).expect("receipt list JSON");
+    assert_eq!(via_mcp["ok"], true);
+    assert_eq!(via_mcp["command_id"], "receipt.list");
+    assert_eq!(via_mcp["profile_id"], "history");
+    assert_eq!(via_mcp["data_source"], "cache");
+    assert_eq!(via_mcp["data"]["command_id_filter"], "query.submit");
+    assert_eq!(via_mcp["data"]["limit"], 1);
+    let receipts = via_mcp["data"]["receipts"].as_array().expect("receipts");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["statement_handle"], "recover-me");
+    assert!(receipt_cli.status.success(), "{receipt_cli:?}");
+    let via_cli = serde_json::from_slice(&receipt_cli.stdout).expect("cli receipt list JSON");
+    assert_eq!(stable(via_mcp), stable(via_cli));
 
     let init = &responses[&1]["result"];
     assert_eq!(
@@ -150,8 +223,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 34, "{names:?}");
-    for expected in [
+    let expected_names = [
         "capabilities",
         "onboard",
         "doctor",
@@ -187,7 +259,9 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "profile_doctor",
         "text_index",
         "text_search",
-    ] {
+    ];
+    assert_eq!(tools.len(), expected_names.len(), "{names:?}");
+    for expected in expected_names {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
 
