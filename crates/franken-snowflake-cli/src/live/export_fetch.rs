@@ -204,14 +204,17 @@ pub(crate) fn export_fetch_outcome(
                     "out": target_label,
                 }),
             );
-            context.stamp(&mut outcome, "unknown", receipt, warnings, 0);
+            let status = context.failure_status(&error);
+            context.stamp(&mut outcome, status, receipt, warnings, 0);
             if let Body::Envelope { envelope, .. } = &mut outcome.body {
                 if let Json::Object(data) = &mut envelope.data {
                     data.push(("artifact_published".to_owned(), Json::Bool(false)));
                     data.push(("format".to_owned(), json_string(export_format)));
                     data.push(("out".to_owned(), json_string(target_label)));
                 }
-                envelope.warnings.push(json_string("No export artifact was published. This observation did not cancel the remote statement; inspect its handle or retry the export."));
+                if status == "unknown" {
+                    envelope.warnings.push(json_string("No export artifact was published. This observation did not cancel the remote statement; inspect its handle or retry the export."));
+                }
             }
             return outcome;
         }

@@ -780,10 +780,15 @@ warehouse rate, submit `RESULT_SCAN`, or change the original statement timeout.
 Stopping the wait, cancelling the local request, or encountering an error leaves
 the remote statement untouched. Use `query status` or `query fetch` again with
 the same handle to continue, or explicitly run `query cancel` to request remote
-cancellation. Observation receipts record zero submitted statements and use
-`running`, `observed_completed`, or `observation_failed` states. They are not
-eligible for `receipt refetch`'s execution-age check; their timestamp records
-when the result was observed, not when it originally ran.
+cancellation. Observation receipts record zero submitted statements. Snowflake
+SQL failures report `data.provider_failure` with the statement handle, six-digit
+provider code, and SQLSTATE when available. A confirmed failure or server timeout
+of the requested handle produces `observed_failed` or `observed_timed_out`.
+A local error leaves the remote state unknown and produces `observation_failed`.
+A child failure identifies that child separately from its batch parent.
+Running and completed observations retain their `running` and
+`observed_completed` states. The observation timestamp is when the client
+checked the handle, so it cannot establish execution age for `receipt refetch`.
 
 Existing-handle recovery validates the profile's credentials and transport
 without depending on execution-only settings such as query tags or credit-rate

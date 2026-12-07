@@ -681,6 +681,41 @@ fn completed_handle_batch(parent: &str, children: &[&str]) -> MockHttpResponse {
 }
 
 #[test]
+fn passive_status_distinguishes_provider_terminal_failure_from_lost_observation() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000ee30";
+    for (http, code, sql_state, status, receipt_state) in [
+        (408, "000630", "57014", "timed_out", "observed_timed_out"),
+        (422, "001003", "42000", "failed", "observed_failed"),
+    ] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            assert!(request.is_poll_of(HANDLE));
+            json(
+                http,
+                &serde_json::json!({"code":code,"sqlState":sql_state,
+                "message":"bad argument sfpat_secretFailure001"}),
+            )
+        });
+        let h = Harness::new(status, &cert);
+        let run = h.run(
+            server.port,
+            &["query", "status", HANDLE, "--profile", "sock", "--json"],
+        );
+        assert_ne!(run.exit, 0, "{}", run.context());
+        assert_eq!(run.envelope["data"]["status"], status);
+        let provider = &run.envelope["data"]["provider_failure"];
+        assert_eq!(provider["statement_handle"], HANDLE);
+        assert_eq!(provider["sql_state"], sql_state);
+        assert_eq!(provider["provider_code"], code);
+        assert!(!run.envelope.to_string().contains("sfpat_secretFailure001"));
+        let receipt =
+            assert_observation_receipt(&h, server.port, &run, HANDLE, receipt_state, status);
+        assert_eq!(receipt["error"]["provider_failure"], *provider);
+        assert_eq!(server.seen().len(), 1);
+    }
+}
+
+#[test]
 fn query_status_observes_running_or_completed_metadata_with_one_get() {
     const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f210";
     for pending in [true, false] {

@@ -418,6 +418,8 @@ impl ResultCompleteness {
 #[cfg(feature = "live")]
 #[derive(Clone, Copy)]
 pub struct TerminalFailure<'a> {
+    /// The SQL API's confirmed failure, separate from a local observation error.
+    pub provider: Option<&'a franken_snowflake_core::error::ProviderStatementFailure>,
     /// Envelope vocabulary: `error`, `cancelled`, or `timeout`.
     pub outcome_kind: &'a str,
     /// Stable `FSNOW-*` code.
@@ -606,8 +608,15 @@ fn record_execution_with_origin(
     } else {
         facts.sql_api_request_id
     };
-    let statement_status = if facts.terminal_failure.is_some() {
-        "unknown"
+    let statement_status = if let Some(failure) = facts.terminal_failure {
+        failure
+            .provider
+            .and_then(|provider| match facts.statement_handle {
+                Some(handle) => provider.status_for_handle(handle),
+                None if !passive => Some(provider.status.as_str()),
+                None => None,
+            })
+            .unwrap_or("unknown")
     } else if running {
         "running"
     } else {
@@ -619,6 +628,8 @@ fn record_execution_with_origin(
             // Observing a completed handle now does not establish the original
             // execution time used by RESULT_SCAN's freshness checks.
             "completed" => "observed_completed",
+            "failed" => "observed_failed",
+            "timed_out" => "observed_timed_out",
             _ => "observation_failed",
         }
     } else {
@@ -850,6 +861,9 @@ fn record_execution_with_origin(
             "cancel_kind": failure.cancel_kind,
             "crashpack": &pointer,
         });
+        if let Some(provider) = failure.provider {
+            error["provider_failure"] = serde_json::json!(provider);
+        }
         if passive {
             error["scope"] = serde_json::json!("observation");
         }
@@ -1461,6 +1475,7 @@ mod tests {
             },
             ExecutionFacts {
                 terminal_failure: Some(TerminalFailure {
+                    provider: None,
                     outcome_kind: "timeout",
                     error_code: "FSNOW-5004",
                     message: "submission deadline expired",
@@ -1690,6 +1705,7 @@ mod tests {
             trace_id: "observation-timeout",
             event_kind: "observation_failed",
             terminal_failure: Some(TerminalFailure {
+                provider: None,
                 outcome_kind: "timeout",
                 error_code: "FSNOW-5004",
                 message: "local observation deadline expired",
@@ -1825,6 +1841,7 @@ mod tests {
             event_kind: "statement_terminal",
             extra: serde_json::json!({}),
             terminal_failure: Some(TerminalFailure {
+                provider: None,
                 outcome_kind: "timeout",
                 error_code: "FSNOW-5004",
                 message: "the statement was cancelled before completion",

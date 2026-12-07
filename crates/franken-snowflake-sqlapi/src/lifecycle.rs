@@ -856,6 +856,11 @@ impl StatementMachine {
     /// Snowflake's status/results contract, consulted 2026-11-30:
     /// <https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses>
     /// <https://docs.snowflake.com/en/developer-guide/sql-api/reference>
+    /// Validated statement identity, including an existing handle used to start polling.
+    pub(crate) fn expected_handle(&self) -> Option<&StatementHandle> {
+        self.expected_handle.as_ref()
+    }
+
     fn observe_handle(&mut self, handle: &StatementHandle) -> Result<(), LifecycleError> {
         let message = if handle.as_str().is_empty() {
             Some("SQL API response contains an empty statementHandle")

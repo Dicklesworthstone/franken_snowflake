@@ -5188,8 +5188,13 @@ fn with_terminal_receipt_context(
     let cancel_kind = error.cancel_kind.map(|kind| format!("{kind:?}"));
     let message = redact(&error.message);
     let preview = crate::compact_sql(&redact(sql));
-    let run = LAST_RUN.with(RefCell::take);
-    let mut extra = terminal_run_json(&run);
+    let mut run = LAST_RUN.with(RefCell::take);
+    let submission = terminal_submission(&mut run, error);
+    let provider = error.provider_failure.as_deref().filter(|_| run.sql_api_request_id.is_some());
+    let mut extra = submission.clone();
+    if provider.is_none() && let Some(prerequisite) = &error.provider_failure {
+        extra["prerequisite_failure"] = serde_json::json!(prerequisite);
+    }
     if let (Some(dataset), Some(fields)) = (dataset, extra.as_object_mut()) {
         fields.insert("dataset".to_owned(), dataset.clone());
     }
@@ -5216,6 +5221,7 @@ fn with_terminal_receipt_context(
         result_completeness: None,
         terminal_failure: Some(local_store::TerminalFailure {
             outcome_kind,
+            provider,
             error_code: error.stable_code(),
             message: &message,
             cancel_kind: cancel_kind.as_deref(),
@@ -5228,10 +5234,7 @@ fn with_terminal_receipt_context(
         });
     if let crate::Body::Envelope { envelope, .. } = &mut outcome.body {
         if let Json::Object(data) = &mut envelope.data {
-            data.push((
-                "submission".to_owned(),
-                Json::from_value(&terminal_run_json(&run)),
-            ));
+            data.push(("submission".to_owned(), Json::from_value(&submission)));
             if let Some(dataset) = dataset {
                 data.push(("dataset".to_owned(), Json::from_value(dataset)));
             }
@@ -5266,6 +5269,23 @@ fn with_terminal_receipt_context(
         }
     }
     outcome
+}
+
+/// Apply a terminal provider response only once this request entered the driver.
+fn terminal_submission(run: &mut RunFacts, error: &SnowflakeError) -> serde_json::Value {
+    let Some(provider) = error.provider_failure.as_ref().filter(|_| run.sql_api_request_id.is_some())
+    else { return terminal_run_json(run); };
+    if run.statement_handle.is_none() {
+        run.statement_handle.clone_from(&provider.statement_handle);
+    }
+    let mut evidence = terminal_run_json(run);
+    if run.statement_handle.is_none() {
+        // A terminal response establishes delivery even when Snowflake did
+        // not assign a handle to a rejected request.
+        evidence["submission_status"] = serde_json::json!("terminal_response");
+        evidence["accepted_by_snowflake"] = serde_json::Value::Null;
+    }
+    evidence
 }
 
 /// A missing handle is not evidence that Snowflake rejected a submission. The
@@ -6100,7 +6120,13 @@ fn failure_outcome(
         command_id,
         output_contract_id,
         request_id,
-        json_object(vec![]),
+        json_object(
+            error
+                .provider_failure
+                .as_ref()
+                .map(|failure| vec![("provider_failure", Json::from_value(failure))])
+                .unwrap_or_default(),
+        ),
     );
     envelope.profile_id = Some(profile);
     envelope.error = Some(error_info(error.code, error.message.clone(), evidence));
@@ -11519,6 +11545,27 @@ mod tests {
         assert_eq!(extra["submission_status"], "unconfirmed");
         assert_eq!(extra["sql_api_request_id"], "original-request-id");
         assert!(extra.get("remote_cancel").is_none());
+    }
+
+    #[test]
+    fn only_the_entered_submission_can_claim_a_terminal_provider_handle() {
+        use franken_snowflake_core::error::{ProviderStatementFailure, ProviderFailureStatus};
+        let mut error = SnowflakeError::new(SnowflakeErrorCode::StatementFailed, "compilation failed");
+        error.provider_failure = Some(Box::new(ProviderStatementFailure {
+            status: ProviderFailureStatus::Failed, provider_code: Some("001003".into()),
+            sql_state: Some("42000".into()), statement_handle: Some("validated".into()),
+        }));
+        let mut run = RunFacts::default();
+        assert_eq!(terminal_submission(&mut run, &error)["submission_status"], "not_started");
+        assert!(run.statement_handle.is_none());
+        run.sql_api_request_id = Some("submitted-request".into());
+        assert_eq!(terminal_submission(&mut run, &error)["submission_status"], "accepted");
+        assert_eq!(run.statement_handle.as_deref(), Some("validated"));
+        error.provider_failure.as_mut().unwrap().statement_handle = None;
+        run.statement_handle = None;
+        assert_eq!(terminal_submission(&mut run, &error)["submission_status"], "terminal_response");
+        let unknown = SnowflakeError::new(SnowflakeErrorCode::StatementFailed, "transport error");
+        assert_eq!(terminal_submission(&mut run, &unknown)["submission_status"], "unconfirmed");
     }
 
     #[test]

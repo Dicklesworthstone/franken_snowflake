@@ -956,10 +956,12 @@ async fn check_statement_status<T: StatementTransport, A: AuthProvider>(
             Ok(Progress::TimedOut(failure)) => SnowflakeOutcome::err(terminal_failure_error(
                 SnowflakeErrorCode::StatementTimeout,
                 failure,
+                machine.expected_handle(),
             )),
             Ok(Progress::Failed(failure)) => SnowflakeOutcome::err(terminal_failure_error(
                 SnowflakeErrorCode::StatementFailed,
                 failure,
+                machine.expected_handle(),
             )),
             Err(error) => SnowflakeOutcome::err(error.into_snowflake_error()),
         };
@@ -1258,12 +1260,14 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
             return SnowflakeOutcome::err(terminal_failure_error(
                 SnowflakeErrorCode::StatementTimeout,
                 failure,
+                machine.expected_handle(),
             ));
         }
         Progress::Failed(failure) => {
             return SnowflakeOutcome::err(terminal_failure_error(
                 SnowflakeErrorCode::StatementFailed,
                 failure,
+                machine.expected_handle(),
             ));
         }
     };
@@ -2459,6 +2463,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 return SnowflakeOutcome::err(terminal_failure_error(
                     SnowflakeErrorCode::StatementTimeout,
                     failure,
+                    machine.expected_handle(),
                 ));
             }
             Progress::Failed(failure) => {
@@ -2466,6 +2471,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 return SnowflakeOutcome::err(terminal_failure_error(
                     SnowflakeErrorCode::StatementFailed,
                     failure,
+                    machine.expected_handle(),
                 ));
             }
             Progress::PollAgain(handle) => {
@@ -3249,8 +3255,43 @@ fn failed_submit_outcome<T>(
 fn terminal_failure_error(
     code: SnowflakeErrorCode,
     failure: crate::response::QueryFailureStatus,
+    expected_handle: Option<&StatementHandle>,
 ) -> SnowflakeError {
-    SnowflakeError::new(code, redact(&failure.message).into_owned())
+    use franken_snowflake_core::error::{ProviderFailureStatus, ProviderStatementFailure};
+
+    if let (Some(expected), Some(reported)) = (expected_handle, failure.statement_handle.as_ref())
+        && expected != reported
+    {
+        return SnowflakeError::new(
+            SnowflakeErrorCode::UpstreamError,
+            "SQL API failure identifies a different statement than the requested handle",
+        );
+    }
+    let mut error = SnowflakeError::new(code, redact(&failure.message).into_owned());
+    let handle = failure
+        .statement_handle
+        .as_ref()
+        .or(expected_handle)
+        .filter(|h| valid_statement_handle(h) && redact(h.as_str()).as_ref() == h.as_str());
+    error.provider_failure = Some(Box::new(ProviderStatementFailure {
+        status: if code == SnowflakeErrorCode::StatementTimeout {
+            ProviderFailureStatus::TimedOut
+        } else {
+            ProviderFailureStatus::Failed
+        },
+        // These fields are identifiers, not free-form provider message text.
+        provider_code: (failure.code.len() == 6
+            && failure.code.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(failure.code),
+        sql_state: failure.sql_state.filter(|state| {
+            state.len() == 5
+                && state
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }),
+        statement_handle: handle.map(|h| h.as_str().to_owned()),
+    }));
+    error
 }
 
 /// Wall time since `started`.
@@ -11658,7 +11699,8 @@ mod tests {
             message: "Statement reached its statement timeout and was canceled.".to_owned(),
             statement_handle: Some(StatementHandle::new("timeout-handle")),
         };
-        let timeout_error = terminal_failure_error(SnowflakeErrorCode::StatementTimeout, timeout);
+        let timeout_error =
+            terminal_failure_error(SnowflakeErrorCode::StatementTimeout, timeout, None);
         let timeout_outcome: StatementOutcome = SnowflakeOutcome::err(timeout_error.clone());
         assert_eq!(timeout_error.code, SnowflakeErrorCode::StatementTimeout);
         assert_eq!(timeout_outcome.outcome_kind(), OutcomeKind::Timeout);
@@ -11669,7 +11711,8 @@ mod tests {
             message: "SQL compilation error.".to_owned(),
             statement_handle: Some(StatementHandle::new("failed-handle")),
         };
-        let failure_error = terminal_failure_error(SnowflakeErrorCode::StatementFailed, failure);
+        let failure_error =
+            terminal_failure_error(SnowflakeErrorCode::StatementFailed, failure, None);
         let failure_outcome: StatementOutcome = SnowflakeOutcome::err(failure_error.clone());
         assert_eq!(failure_error.code, SnowflakeErrorCode::StatementFailed);
         assert_eq!(failure_outcome.outcome_kind(), OutcomeKind::Error);
@@ -11685,11 +11728,54 @@ mod tests {
             statement_handle: Some(StatementHandle::new("failed-handle")),
         };
 
-        let error = terminal_failure_error(SnowflakeErrorCode::StatementFailed, failure);
+        let error = terminal_failure_error(SnowflakeErrorCode::StatementFailed, failure, None);
 
         assert_eq!(error.code, SnowflakeErrorCode::StatementFailed);
+        let details = error.provider_failure.as_ref().unwrap();
+        assert_eq!(details.status.as_str(), "failed");
+        assert_eq!(details.provider_code.as_deref(), Some("001003"));
+        assert_eq!(details.sql_state.as_deref(), Some("42000"));
+        assert_eq!(details.status_for_handle("failed-handle"), Some("failed"));
+        assert_eq!(details.status_for_handle("other-handle"), None);
         assert!(error.message.contains("[REDACTED]"));
         assert!(!error.message.contains(raw_token));
+    }
+
+    #[test]
+    fn provider_failure_uses_checked_route_and_discards_invalid_identifiers() {
+        let handle = StatementHandle::new("observed-query");
+        let failure = QueryFailureStatus {
+            code: "sfpat_private_wrong_field".to_owned(),
+            sql_state: Some("unexpected details".to_owned()),
+            message: "Timed out".to_owned(),
+            statement_handle: None,
+        };
+        let error =
+            terminal_failure_error(SnowflakeErrorCode::StatementTimeout, failure, Some(&handle));
+        let details = error.provider_failure.unwrap();
+        assert_eq!(
+            details.status_for_handle("observed-query"),
+            Some("timed_out")
+        );
+        assert!(details.provider_code.is_none());
+        assert!(details.sql_state.is_none());
+    }
+
+    #[test]
+    fn mismatched_terminal_failure_never_claims_either_handle() {
+        let failure = QueryFailureStatus {
+            code: "001003".to_owned(),
+            sql_state: Some("42000".to_owned()),
+            message: "other statement".to_owned(),
+            statement_handle: Some(StatementHandle::new("other")),
+        };
+        let error = terminal_failure_error(
+            SnowflakeErrorCode::StatementFailed,
+            failure,
+            Some(&StatementHandle::new("requested")),
+        );
+        assert_eq!(error.code, SnowflakeErrorCode::UpstreamError);
+        assert!(error.provider_failure.is_none());
     }
 
     #[test]

@@ -521,6 +521,48 @@ impl<'de> Deserialize<'de> for SnowflakeErrorCode {
     }
 }
 
+/// Terminal state established by an authenticated SQL API failure response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFailureStatus {
+    /// Snowflake reported a SQL compilation or execution failure.
+    Failed,
+    /// Snowflake reported its statement timeout.
+    TimedOut,
+}
+
+impl ProviderFailureStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+/// Structured diagnostics from a decoded terminal SQL API response. The handle
+/// is reported by the server or identified by the validated poll route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatementFailure {
+    /// Reported terminal state of the statement.
+    pub status: ProviderFailureStatus,
+    /// Six-digit Snowflake error code, preserving leading zeros.
+    pub provider_code: Option<String>,
+    /// Five-character SQLSTATE, when supplied in the documented format.
+    pub sql_state: Option<String>,
+    /// Validated server handle or the handle used for this GET.
+    pub statement_handle: Option<String>,
+}
+
+impl ProviderStatementFailure {
+    /// A child failure does not establish the state of its batch parent.
+    #[must_use]
+    pub fn status_for_handle(&self, handle: &str) -> Option<&'static str> {
+        (self.statement_handle.as_deref() == Some(handle)).then(|| self.status.as_str())
+    }
+}
+
 /// A connector error with its registry-sourced default recovery path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnowflakeError {
@@ -528,6 +570,9 @@ pub struct SnowflakeError {
     pub code: SnowflakeErrorCode,
     /// A human-readable, already-redacted message.
     pub message: String,
+    /// Present only for a parsed terminal response from Snowflake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<Box<ProviderStatementFailure>>,
     /// Safe follow-up commands (defaulted from the registry).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safe_next_commands: Vec<String>,
@@ -551,6 +596,7 @@ impl SnowflakeError {
         Self {
             code,
             message: message.into(),
+            provider_failure: None,
             safe_next_commands: entry
                 .safe_next_commands
                 .iter()

@@ -112,8 +112,11 @@ pub(crate) fn run_query_handle_outcome(
                 "remote_cancel_attempted": false,
             });
             let (receipt, warnings) = context.record(None, None, false, Some(&error), extra);
-            context.stamp(&mut outcome, "unknown", receipt, warnings, 0);
-            if let Body::Envelope { envelope, .. } = &mut outcome.body {
+            let status = context.failure_status(&error);
+            context.stamp(&mut outcome, status, receipt, warnings, 0);
+            if status == "unknown"
+                && let Body::Envelope { envelope, .. } = &mut outcome.body
+            {
                 envelope.warnings.push(json_string(
                     "This observation ended without cancelling the remote statement. Its current state may differ; use query status or query fetch to inspect it again.",
                 ));
@@ -280,6 +283,14 @@ pub(super) struct ObservationContext<'a> {
 }
 
 impl ObservationContext<'_> {
+    pub(super) fn failure_status(&self, error: &SnowflakeError) -> &'static str {
+        error
+            .provider_failure
+            .as_ref()
+            .and_then(|failure| failure.status_for_handle(self.statement_handle))
+            .unwrap_or("unknown")
+    }
+
     pub(super) fn record(
         &self,
         rows: Option<&LiveRows>,
@@ -292,6 +303,7 @@ impl ObservationContext<'_> {
         let message = error.map(|error| redact(&error.message));
         let cancel_kind = error.and_then(|error| error.cancel_kind.map(|kind| format!("{kind:?}")));
         let terminal_failure = error.map(|error| local_store::TerminalFailure {
+            provider: error.provider_failure.as_deref(),
             outcome_kind: match error.cancel_kind.map(cancel_outcome_kind) {
                 Some(OutcomeKind::Timeout) => "timeout",
                 Some(_) => "cancelled",
@@ -391,11 +403,15 @@ impl ObservationContext<'_> {
         }
         let profile = &self.conn.profile;
         let handle = self.statement_handle;
-        let mut commands = vec![
-            format!("franken-snowflake query status {handle} --profile {profile} --json"),
-            format!("franken-snowflake query fetch {handle} --profile {profile} --json"),
-            format!("franken-snowflake query cancel {handle} --profile {profile} --json"),
-        ];
+        let mut commands = vec![format!(
+            "franken-snowflake query status {handle} --profile {profile} --json"
+        )];
+        if !matches!(status, "failed" | "timed_out") {
+            commands.extend([
+                format!("franken-snowflake query fetch {handle} --profile {profile} --json"),
+                format!("franken-snowflake query cancel {handle} --profile {profile} --json"),
+            ]);
+        }
         if let Some(receipt) = receipt {
             commands.insert(0, receipt_show_command(Some(&receipt)));
         }
