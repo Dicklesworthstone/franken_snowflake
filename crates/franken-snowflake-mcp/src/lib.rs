@@ -276,6 +276,7 @@ mod fastmcp_surface {
         QueryFetch,
         QueryStatus,
         QueryCancel,
+        ReceiptList,
         ReceiptShow,
         ReceiptRefetch,
         ExportPlan,
@@ -313,6 +314,7 @@ mod fastmcp_surface {
         ReadVerb::QueryFetch,
         ReadVerb::QueryStatus,
         ReadVerb::QueryCancel,
+        ReadVerb::ReceiptList,
         ReadVerb::ReceiptShow,
         ReadVerb::ReceiptRefetch,
         ReadVerb::ExportPlan,
@@ -769,6 +771,26 @@ mod fastmcp_surface {
                     ],
                     tags: &["query", "snowflake", "cancel"],
                 },
+                Self::ReceiptList => ToolSpec {
+                    name: "receipt_list",
+                    description: "Recover recent receipt hashes and statement handles from one profile's local ledger. Entries reflect recorded state; query_status checks current remote state.",
+                    open_world_hint: false,
+                    read_only: true,
+                    params: vec![
+                        ParamSpec::string(
+                            "profile",
+                            "Profile id (defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE).",
+                            false,
+                        ),
+                        ParamSpec::string(
+                            "command_id",
+                            "Filter by exact command id, for example query.submit.",
+                            false,
+                        ),
+                        ParamSpec::bounded_integer("limit", "Maximum recent receipts.", 1, 100, 20),
+                    ],
+                    tags: &["receipt", "offline"],
+                },
                 Self::ReceiptShow => ToolSpec {
                     name: "receipt_show",
                     description: "Look up a content-addressed query receipt through the CLI receipt show handler.",
@@ -1126,6 +1148,19 @@ mod fastmcp_surface {
                         args.push(profile);
                     }
                     args.push("--json".to_string());
+                    Ok(args)
+                }
+                Self::ReceiptList => {
+                    let mut args = vec!["receipt".to_owned(), "list".to_owned()];
+                    for (key, flag) in [("profile", "--profile"), ("command_id", "--command-id")] {
+                        if let Some(value) = optional_string(arguments, key)? {
+                            args.push(format!("{flag}={value}"));
+                        }
+                    }
+                    if let Some(limit) = optional_bounded_integer(arguments, "limit", 1, 100)? {
+                        args.extend(["--limit".to_owned(), limit.to_string()]);
+                    }
+                    args.push("--json".to_owned());
                     Ok(args)
                 }
                 Self::ReceiptShow => Ok(json_args_with(
@@ -2492,6 +2527,33 @@ mod fastmcp_surface {
             }
             assert!(tools.iter().any(|tool| tool.name == "query_run"));
             assert!(tools.iter().any(|tool| tool.name == "query_cancel"));
+        }
+
+        #[test]
+        fn receipt_list_forwards_scoped_filters_and_enforces_its_bound() -> Result<(), String> {
+            let args = ReadVerb::ReceiptList
+                .cli_args(&json!({"profile":"history","command_id":"query.submit","limit":3}))
+                .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "receipt",
+                    "list",
+                    "--profile=history",
+                    "--command-id=query.submit",
+                    "--limit",
+                    "3",
+                    "--json"
+                ]
+            );
+            for limit in [json!(0), json!(101), json!("2")] {
+                assert!(
+                    ReadVerb::ReceiptList
+                        .cli_args(&json!({"limit":limit}))
+                        .is_err()
+                );
+            }
+            Ok(())
         }
 
         #[test]

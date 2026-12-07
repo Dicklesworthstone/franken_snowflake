@@ -33,7 +33,7 @@ use crate::{
     AuditEventRecord, CacheBackend, CacheError, CacheResult, CatalogSnapshotRecord,
     CompactionReport, CostHistoryRecord, DatasetManifestRecord, ExportRecord, InMemoryCache,
     OfflineReplayBundleRecord, PartitionMetadataRecord, ProfileRecord, QueryPlanRecord,
-    QueryReceiptRecord, RetentionPolicy, SchemaVersion,
+    QueryReceiptRecord, ReceiptHistory, ReceiptSummary, RetentionPolicy, SchemaVersion,
 };
 
 /// Log-line format version. Bump only with a migration path.
@@ -546,6 +546,20 @@ impl FileCache {
 fn io_error(action: &str, path: &Path, error: &std::io::Error) -> CacheError {
     CacheError::Io {
         message: format!("{action} {}: {error}", path.display()),
+    }
+}
+
+impl ReceiptHistory for FileCache {
+    fn recent_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>> {
+        self.with_read(|| {
+            self.ensure_table_loaded(Table::QueryReceipts)?;
+            self.inner.recent_receipts(profile_id, command_id, limit)
+        })
     }
 }
 

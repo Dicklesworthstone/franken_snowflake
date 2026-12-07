@@ -190,6 +190,11 @@ enum Command {
         limit: Option<String>,
         raw_cells: bool,
     },
+    ReceiptList {
+        profile: String,
+        command_id: Option<String>,
+        limit: u8,
+    },
     ReceiptShow {
         receipt_hash: String,
     },
@@ -688,6 +693,16 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         invocation: "franken-snowflake catalog cycles <profile> [--database <db>] [--schema <schema>] --json",
         output_contract_id: "fsnow.catalog.cycles.v1",
         description: "Dependency cycles in the catalog graph, offline from the local snapshot.",
+        read_only: true,
+        provider_network: false,
+        mutates_local_state: false,
+        sensitive_output: false,
+    },
+    CommandSpec {
+        id: "receipt.list",
+        invocation: "franken-snowflake receipt list --profile <profile> [--command-id <id>] [--limit <n>] --json",
+        output_contract_id: "fsnow.receipt.list.v1",
+        description: "Recover recent receipt hashes and statement handles from one profile's local history, newest first.",
         read_only: true,
         provider_network: false,
         mutates_local_state: false,
@@ -1529,6 +1544,35 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
 }
 
 fn parse_receipt(args: &[String], output: OutputFormat) -> Result<Command, Outcome> {
+    if args.get(1).map(String::as_str) == Some("list") {
+        let invalid = |message| {
+            usage_error(
+                output,
+                "receipt.list",
+                "fsnow.receipt.list.v1",
+                message,
+                vec!["franken-snowflake receipt list --profile <profile> --json".to_owned()],
+                vec![],
+            )
+        };
+        let profile = resolve_profile(value_after(args, "--profile"))
+            .filter(|profile| is_valid_profile_id(profile))
+            .ok_or_else(|| invalid("Receipt listing requires a valid --profile or FRANKEN_SNOWFLAKE_DEFAULT_PROFILE."))?;
+        let limit = value_after(args, "--limit")
+            .as_deref()
+            .unwrap_or("20")
+            .parse::<u8>()
+            .ok()
+            .filter(|limit| (1..=100).contains(limit))
+            .ok_or_else(|| {
+                invalid("Receipt list --limit must be an integer from 1 through 100.")
+            })?;
+        return Ok(Command::ReceiptList {
+            profile,
+            command_id: value_after(args, "--command-id"),
+            limit,
+        });
+    }
     if args.get(1).map(String::as_str) == Some("refetch") {
         return match args.get(2).filter(|value| !value.starts_with('-')) {
             Some(receipt_hash) => Ok(Command::ReceiptRefetch {
@@ -1555,7 +1599,7 @@ fn parse_receipt(args: &[String], output: OutputFormat) -> Result<Command, Outco
             "Expected `franken-snowflake receipt show <receipt-hash> --json`.",
             vec!["franken-snowflake receipt show <receipt-hash> --json".to_string()],
             match args.get(1) {
-                Some(value) => did_you_mean(value, &["show", "refetch"]),
+                Some(value) => did_you_mean(value, &["list", "show", "refetch"]),
                 None => vec![],
             },
         ));
@@ -2128,6 +2172,17 @@ fn dispatch(invocation: Invocation) -> Outcome {
             statement_handle,
             status_only,
             options,
+        ),
+        Command::ReceiptList {
+            profile,
+            command_id,
+            limit,
+        } => catalog_surface::receipt_list_outcome(
+            invocation.output,
+            request_id,
+            profile,
+            command_id,
+            limit,
         ),
         Command::ReceiptShow { receipt_hash } => {
             catalog_surface::receipt_show_outcome(invocation.output, request_id, receipt_hash)
@@ -3545,6 +3600,22 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "positional: SQL API statement handle",
             ),
             PROFILE_INPUT,
+            OUTPUT_INPUT,
+        ],
+        "receipt.list" => vec![
+            PROFILE_INPUT,
+            input(
+                "command_id",
+                "string",
+                false,
+                "Filter by exact command id, for example query.submit (--command-id)",
+            ),
+            input(
+                "limit",
+                "integer",
+                false,
+                "Maximum recent receipts, 1 through 100 (default 20)",
+            ),
             OUTPUT_INPUT,
         ],
         "receipt.show" => vec![
@@ -6956,6 +7027,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::QueryWrite { .. } => "query.write",
         Command::QueryCancel { .. } => "query.cancel",
         Command::QueryHandle { status_only, .. } => handle_command_ids(*status_only).0,
+        Command::ReceiptList { .. } => "receipt.list",
         Command::ReceiptShow { .. } => "receipt.show",
         Command::ReceiptRefetch { .. } => "receipt.refetch",
         Command::CatalogQuery { query, .. } => query.command_id(),
@@ -7072,6 +7144,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--as-of"
             | "--bindings-env"
             | "--column"
+            | "--command-id"
             | "--compression"
             | "--confirm"
             | "--database"

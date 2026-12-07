@@ -177,6 +177,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "query_fetch",
         "query_status",
         "query_cancel",
+        "receipt_list",
         "receipt_show",
         "receipt_refetch",
         "export_plan",

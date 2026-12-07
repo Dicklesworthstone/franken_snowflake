@@ -3216,6 +3216,54 @@ pub fn export_plan_outcome(
 // receipt show
 // ---------------------------------------------------------------------------
 
+/// Recover a lost statement handle from the local ledger. The state in each
+/// entry was recorded at receipt creation; use query status for its current state.
+pub(crate) fn receipt_list_outcome(
+    format: OutputFormat,
+    request_id: String,
+    profile: String,
+    command_id: Option<String>,
+    limit: u8,
+) -> Outcome {
+    const ID: &str = "receipt.list";
+    const CONTRACT: &str = "fsnow.receipt.list.v1";
+    let store = match local_store::open_store() {
+        Ok(store) => store,
+        Err(error) => return store_error(format, ID, CONTRACT, request_id, Some(profile), &error),
+    };
+    let receipts = match store
+        .cache
+        .recent_receipts(&profile, command_id.as_deref(), limit)
+    {
+        Ok(receipts) => receipts,
+        Err(error) => return cache_error(format, ID, CONTRACT, request_id, Some(profile), &error),
+    };
+    let mut envelope = base_envelope(
+        true,
+        "success",
+        ID,
+        CONTRACT,
+        request_id,
+        json_object(vec![
+            ("receipts", Json::from_value(&receipts)),
+            ("command_id_filter", option_json(command_id)),
+            ("limit", Json::Number(i64::from(limit))),
+        ]),
+    );
+    envelope.data_source = DATA_SOURCE_CACHE;
+    envelope.profile_id = Some(profile);
+    if let Some(first) = receipts.first() {
+        envelope.safe_next_commands.push(format!(
+            "franken-snowflake receipt show {} --json",
+            crate::shell_argument(&first.receipt_id)
+        ));
+    }
+    Outcome {
+        status: CoreExitCode::Success,
+        body: Body::Envelope { envelope, format },
+    }
+}
+
 /// `receipt show <hash>`: the content-addressed receipt, its partition evidence,
 /// and the audit events that reference it, from the local store.
 pub fn receipt_show_outcome(
@@ -3352,11 +3400,27 @@ pub fn receipt_show_outcome(
     envelope.receipt_hash = Some(record.receipt_id.clone());
     envelope.statement_handle = record.statement_handle.clone();
     envelope.query_id = record.snowflake_query_id.clone();
-    envelope.safe_next_commands = vec![format!(
-        "franken-snowflake query run --profile {} --sql \"select * from table(result_scan('{}'))\" --json",
-        record.profile_id,
-        record.snowflake_query_id.clone().unwrap_or_default()
-    )];
+    if record.is_successful_result_scan_candidate() {
+        envelope.safe_next_commands = vec![format!(
+            "franken-snowflake receipt refetch {} --json",
+            crate::shell_argument(&record.receipt_id)
+        )];
+    } else if let Some(handle) = record
+        .statement_handle
+        .as_deref()
+        .filter(|handle| crate::query_options::validate_statement_handle(handle).is_ok())
+    {
+        envelope.safe_next_commands = vec![format!(
+            "franken-snowflake query status {} --profile {} --json",
+            crate::shell_argument(handle),
+            crate::shell_argument(&record.profile_id)
+        )];
+    } else {
+        envelope.safe_next_commands = vec![format!(
+            "franken-snowflake receipt list --profile {} --json",
+            crate::shell_argument(&record.profile_id)
+        )];
+    }
     Outcome {
         status: CoreExitCode::Success,
         body: Body::Envelope { envelope, format },

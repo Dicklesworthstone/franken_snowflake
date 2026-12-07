@@ -1127,6 +1127,71 @@ fn dataset_query_plan_and_run_refuse_raw_only_options_before_catalog_or_credenti
 }
 
 #[test]
+fn receipt_list_recovers_a_submitted_handle_without_its_receipt_hash() {
+    use franken_snowflake_cache::{
+        CacheBackend, ContentAddress, FileCache, QueryReceiptRecord, VerifiedPayload,
+    };
+    let h = Harness::new("receipt-list");
+    let cache = FileCache::open(&h.data_dir).expect("file receipt store");
+    let payload = "{\"private_sql_preview\":\"private-history-marker\"}".to_owned();
+    let address = ContentAddress::blake3(payload.as_bytes());
+    let receipt_id = address.digest_hex.clone();
+    cache
+        .append_query_receipt(QueryReceiptRecord {
+            receipt_id: receipt_id.clone(),
+            plan_id: "plan".to_owned(),
+            profile_id: "history".to_owned(),
+            command_id: "query.submit".to_owned(),
+            trace_id: "trace".to_owned(),
+            outcome_kind: "ok".to_owned(),
+            receipt_state: "submitted".to_owned(),
+            statement_handle: Some("accepted-handle".to_owned()),
+            snowflake_query_id: Some("accepted-handle".to_owned()),
+            request_id: Some("request".to_owned()),
+            row_count: None,
+            receipt: VerifiedPayload {
+                canonical: payload,
+                address,
+            },
+            created_at_ms: 200,
+        })
+        .expect("seed accepted receipt");
+    let list = h.run(&[
+        "receipt",
+        "list",
+        "--profile",
+        "history",
+        "--command-id",
+        "query.submit",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(list.exit, 0, "{}", list.stdout);
+    assert!(!list.stdout.contains("private-history-marker"));
+    let result = list.json();
+    assert_eq!(result["data_source"], "cache");
+    let first = &result["data"]["receipts"][0];
+    assert_eq!(first["receipt_id"], receipt_id);
+    assert_eq!(first["statement_handle"], "accepted-handle");
+    let shown = h
+        .run(&["receipt", "show", first["receipt_id"].as_str().unwrap()])
+        .json();
+    assert_eq!(
+        shown["safe_next_commands"][0],
+        "franken-snowflake query status accepted-handle --profile history --json"
+    );
+    let empty = h.run(&["receipt", "list", "--profile", "other"]);
+    assert_eq!(empty.exit, 0);
+    assert_eq!(empty.json()["data"]["receipts"], serde_json::json!([]));
+    assert_ne!(
+        h.run(&["receipt", "list", "--profile", "history", "--limit", "101"])
+            .exit,
+        0
+    );
+    assert_ne!(h.run(&["receipt", "list"]).exit, 0);
+}
+
+#[test]
 fn capabilities_registry_documents_every_command_with_input_schemas() {
     let h = Harness::new("capabilities");
     let value = h.run(&["capabilities", "--json"]).json();
@@ -1154,6 +1219,7 @@ fn capabilities_registry_documents_every_command_with_input_schemas() {
         "query.run",
         "query.write",
         "query.cancel",
+        "receipt.list",
         "receipt.show",
         "export.plan",
         "export.run",

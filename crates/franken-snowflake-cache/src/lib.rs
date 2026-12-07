@@ -434,6 +434,33 @@ pub struct QueryReceiptRecord {
     pub created_at_ms: u64,
 }
 
+/// Small recovery record suitable for listing. Full receipt bodies may contain
+/// SQL previews and partition evidence and are fetched separately by hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReceiptSummary {
+    pub receipt_id: String,
+    pub command_id: String,
+    pub trace_id: String,
+    pub receipt_state: String,
+    pub outcome_kind: String,
+    pub statement_handle: Option<String>,
+    pub created_at_ms: u64,
+}
+
+impl From<&QueryReceiptRecord> for ReceiptSummary {
+    fn from(record: &QueryReceiptRecord) -> Self {
+        Self {
+            receipt_id: record.receipt_id.clone(),
+            command_id: record.command_id.clone(),
+            trace_id: record.trace_id.clone(),
+            receipt_state: record.receipt_state.clone(),
+            outcome_kind: record.outcome_kind.clone(),
+            statement_handle: record.statement_handle.clone(),
+            created_at_ms: record.created_at_ms,
+        }
+    }
+}
+
 impl QueryReceiptRecord {
     /// Whether this receipt can seed a RESULT_SCAN lookup.
     #[must_use]
@@ -618,6 +645,18 @@ pub trait CacheBackend {
     }
 }
 
+/// Optional capability of caches that can enumerate receipt metadata.
+pub trait ReceiptHistory: CacheBackend {
+    /// Newest first, breaking timestamp ties by descending receipt id.
+    /// The profile and optional command are filtered before the limit.
+    fn recent_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>>;
+}
+
 /// Summary of an on-disk store compaction pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -762,6 +801,31 @@ impl InMemoryCache {
             }
         }
         evicted
+    }
+}
+
+impl ReceiptHistory for InMemoryCache {
+    fn recent_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>> {
+        let receipts = self.query_receipts.borrow();
+        let mut newest = BTreeMap::new();
+        for record in receipts.values().filter(|record| {
+            record.profile_id == profile_id && command_id.is_none_or(|id| record.command_id == id)
+        }) {
+            newest.insert((record.created_at_ms, &record.receipt_id), record);
+            if newest.len() > usize::from(limit) {
+                newest.pop_first();
+            }
+        }
+        Ok(newest
+            .into_values()
+            .rev()
+            .map(ReceiptSummary::from)
+            .collect())
     }
 }
 
@@ -1123,6 +1187,36 @@ impl FrankenSqliteCache {
 
     fn query(&self, sql: &str, params: &[Value]) -> CacheResult<Vec<Row>> {
         Ok(self.conn.query_sync(sql, params)?)
+    }
+}
+
+#[cfg(feature = "frankensqlite")]
+impl ReceiptHistory for FrankenSqliteCache {
+    fn recent_receipts(
+        &self,
+        profile_id: &str,
+        command_id: Option<&str>,
+        limit: u8,
+    ) -> CacheResult<Vec<ReceiptSummary>> {
+        let rows = self.query(
+            "SELECT receipt_id, command_id, trace_id, receipt_state, outcome_kind, statement_handle, created_at_ms \
+             FROM query_receipts WHERE profile_id = ?1 AND (?2 IS NULL OR command_id = ?2) \
+             ORDER BY created_at_ms DESC, receipt_id DESC LIMIT ?3",
+            &[Value::Text(profile_id.to_owned()), opt_text(command_id.map(str::to_owned)), Value::BigInt(i64::from(limit))],
+        )?;
+        rows.iter()
+            .map(|row| {
+                Ok(ReceiptSummary {
+                    receipt_id: row_text(row, 0, "receipt_id")?,
+                    command_id: row_text(row, 1, "command_id")?,
+                    trace_id: row_text(row, 2, "trace_id")?,
+                    receipt_state: row_text(row, 3, "receipt_state")?,
+                    outcome_kind: row_text(row, 4, "outcome_kind")?,
+                    statement_handle: row_opt_text(row, 5, "statement_handle")?,
+                    created_at_ms: row_u64(row, 6, "created_at_ms")?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -2565,6 +2659,49 @@ mod tests {
             let record = sample_receipt("ineligible", "plan-a", 10, outcome);
             assert!(!record.is_successful_result_scan_candidate());
         }
+    }
+
+    fn check_receipt_history(cache: &dyn ReceiptHistory) -> CacheResult<()> {
+        for (id, profile, command, time) in [
+            ("old", "alpha", "query.submit", 1),
+            ("x", "alpha", "query.submit", 2),
+            ("y", "alpha", "query.submit", 2),
+            ("recent", "alpha", "query.fetch", 3),
+            ("private", "beta", "query.submit", 4),
+        ] {
+            let mut record = sample_receipt(id, "plan", time, "ok");
+            record.profile_id = profile.to_owned();
+            record.command_id = command.to_owned();
+            cache.append_query_receipt(record)?;
+        }
+        let submitted = cache.recent_receipts("alpha", Some("query.submit"), 2)?;
+        assert_eq!(
+            submitted
+                .iter()
+                .map(|s| s.receipt_id.as_str())
+                .collect::<Vec<_>>(),
+            ["y", "x"]
+        );
+        let all = cache.recent_receipts("alpha", None, 20)?;
+        assert_eq!(
+            all.iter()
+                .map(|s| s.receipt_id.as_str())
+                .collect::<Vec<_>>(),
+            ["recent", "y", "x", "old"]
+        );
+        assert!(cache.recent_receipts("missing", None, 20)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recent_receipts_filter_before_limiting_and_break_ties_by_hash() -> CacheResult<()> {
+        check_receipt_history(&InMemoryCache::new())
+    }
+
+    #[cfg(feature = "frankensqlite")]
+    #[test]
+    fn sqlite_recent_receipts_share_filter_and_ordering_contract() -> CacheResult<()> {
+        check_receipt_history(&FrankenSqliteCache::open_memory()?)
     }
 
     #[test]
