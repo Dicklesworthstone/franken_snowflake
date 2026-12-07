@@ -269,9 +269,8 @@ fn stage_format_reference(
 mod tests {
     use super::*;
     use crate::model::{DataSourceClass, Provenance, ProvenanceSource, StageEntry};
-    use franken_snowflake_sqlapi::lifecycle::{
-        PollPlan, Progress, ResponseClass, StatementMachine,
-    };
+    use franken_snowflake_sqlapi::lifecycle::{PollPlan, Progress, StatementMachine};
+    use franken_snowflake_sqlapi::status::ResponseClass;
 
     fn input() -> CatalogDiscoveryInput {
         CatalogDiscoveryInput {

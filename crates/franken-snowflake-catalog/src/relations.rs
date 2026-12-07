@@ -26,8 +26,7 @@
 //!   (sql-reference/functions/get_object_references): one call per view,
 //!   returning the view's whole dependency closure; names are double-quoted
 //!   inside the string arguments. The third output column is documented both
-//!   as `OBJECT_NAME` and `VIEW_NAME`, so only the `REFERENCED_*` columns are
-//!   read.
+//!   as `OBJECT_NAME` and `VIEW_NAME`; either label identifies the queried view.
 //! - `SNOWFLAKE.ACCOUNT_USAGE.TAG_REFERENCES` (sql-reference/account-usage/tag_references):
 //!   opt-in; needs the GOVERNANCE_VIEWER database role (or equivalent) and
 //!   lags up to two hours.
@@ -369,8 +368,35 @@ pub fn apply_relation_results(
     let mut gaps = plan_gaps;
     let mut rows: BTreeMap<RelationSource, Vec<InformationSchemaRow>> = BTreeMap::new();
     let mut complete = BTreeMap::<RelationSource, bool>::new();
-    let mut view_references = Vec::new();
+    let mut relations = BTreeSet::new();
+    let mut checked_views = BTreeMap::new();
     for (statement, outcome) in results {
+        if statement.source == RelationSource::ObjectReferences {
+            let Some(view) = statement.view else {
+                gaps.push(DiscoveryGap {
+                    source: statement.source.as_str().to_owned(),
+                    kind: DiscoveryGapKind::Unresolved,
+                    detail: "view reference request lacks a view identity".to_owned(),
+                });
+                continue;
+            };
+            let problem = match outcome {
+                RelationOutcome::Completed(completed) => {
+                    collect_view_references(&view, &completed, &mut relations)
+                }
+                RelationOutcome::Failed(message) => Some((DiscoveryGapKind::Failed, message)),
+            };
+            let verified = checked_views.entry(view.clone()).or_insert(true);
+            if let Some((kind, detail)) = problem {
+                *verified = false;
+                gaps.push(DiscoveryGap {
+                    source: statement.source.as_str().to_owned(),
+                    kind,
+                    detail: format!("{}: {detail}", view.qualified()),
+                });
+            }
+            continue;
+        }
         match outcome {
             RelationOutcome::Completed(completed) => {
                 let completed_rows = rows_from_completed(&completed);
@@ -384,32 +410,19 @@ pub fn apply_relation_results(
                     .entry(statement.source)
                     .and_modify(|complete| *complete &= gap.is_none())
                     .or_insert(gap.is_none());
-                if let Some(mut gap) = gap {
-                    if let Some(view) = &statement.view {
-                        gap.detail = format!("{}: {}", view.qualified(), gap.detail);
-                    }
+                if let Some(gap) = gap {
                     gaps.push(gap);
                 }
-                match statement.view {
-                    Some(view) if statement.source == RelationSource::ObjectReferences => {
-                        view_references.push((view, completed_rows));
-                    }
-                    _ => rows
-                        .entry(statement.source)
-                        .or_default()
-                        .extend(completed_rows),
-                }
+                rows.entry(statement.source)
+                    .or_default()
+                    .extend(completed_rows);
             }
             RelationOutcome::Failed(message) => {
                 complete.insert(statement.source, false);
-                let detail = match &statement.view {
-                    Some(view) => format!("{}: {message}", view.qualified()),
-                    None => message,
-                };
                 gaps.push(DiscoveryGap {
                     source: statement.source.as_str().to_owned(),
                     kind: DiscoveryGapKind::Failed,
-                    detail,
+                    detail: message,
                 });
             }
         }
@@ -454,7 +467,6 @@ pub fn apply_relation_results(
         .filter_map(file_format_entry)
         .collect();
 
-    let mut relations = BTreeSet::new();
     // Uniqueness of a constraint name depends on the *whole* table-constraint
     // inventory. Truncated referential rows remain independent positive facts,
     // provided their identities are usable; the join rejects ambiguous targets.
@@ -495,26 +507,10 @@ pub fn apply_relation_results(
     for row in source_rows(RelationSource::ExternalTables) {
         relations.extend(external_table_relations(row, stage_candidates));
     }
-    for (view, references) in &view_references {
-        for row in references {
-            let (Some(database), Some(schema), Some(name)) = (
-                row.get("REFERENCED_DATABASE_NAME"),
-                row.get("REFERENCED_SCHEMA_NAME"),
-                row.get("REFERENCED_OBJECT_NAME"),
-            ) else {
-                continue;
-            };
-            let source = ObjectRef::new(database, schema, name);
-            if &source == view {
-                continue;
-            }
-            relations.insert(CatalogRelation::ViewDependsOn {
-                view: view.clone(),
-                source,
-                source_type: row.get("REFERENCED_OBJECT_TYPE").map(str::to_owned),
-            });
-        }
-    }
+    snapshot.view_references_checked = checked_views
+        .into_iter()
+        .filter_map(|(view, complete)| complete.then_some(view))
+        .collect();
     snapshot.relations = relations.into_iter().collect();
 
     let mut tags: Vec<TagAssignment> = source_rows(RelationSource::TagReferences)
@@ -549,6 +545,102 @@ pub fn apply_relation_results(
     snapshot.file_format_inventory_complete = inventory_proved(RelationSource::FileFormats);
     snapshot.gaps = gaps;
     snapshot.relations_discovered = true;
+}
+
+/// Both owner-column names appear in Snowflake's return contract and example:
+/// https://docs.snowflake.com/en/sql-reference/functions/get_object_references
+/// (consulted 2026-12-06). A malformed row cannot erase good observations from
+/// the same response, but the result can establish absence only if all rows agree.
+fn collect_view_references(
+    view: &ObjectRef,
+    completed: &CompletedStatement,
+    relations: &mut BTreeSet<CatalogRelation>,
+) -> Option<(DiscoveryGapKind, String)> {
+    let columns = &completed.result_set.result_set_meta_data.row_type;
+    // Resolve positions once. This also rejects duplicate aliases, including a
+    // result containing both OBJECT_NAME and VIEW_NAME.
+    let position = |names: &[&str]| {
+        let mut found = columns.iter().enumerate().filter(|(_, column)| {
+            names
+                .iter()
+                .any(|name| column.name.eq_ignore_ascii_case(name))
+        });
+        let (index, _) = found.next()?;
+        found.next().is_none().then_some(index)
+    };
+    let [
+        Some(db),
+        Some(schema),
+        Some(owner),
+        Some(ref_db),
+        Some(ref_schema),
+        Some(ref_name),
+        Some(ref_type),
+    ] = [
+        position(&["DATABASE_NAME"]),
+        position(&["SCHEMA_NAME"]),
+        position(&["OBJECT_NAME", "VIEW_NAME"]),
+        position(&["REFERENCED_DATABASE_NAME"]),
+        position(&["REFERENCED_SCHEMA_NAME"]),
+        position(&["REFERENCED_OBJECT_NAME"]),
+        position(&["REFERENCED_OBJECT_TYPE"]),
+    ]
+    else {
+        return Some((
+            DiscoveryGapKind::Unresolved,
+            "missing or ambiguous view reference headers".to_owned(),
+        ));
+    };
+    let mut valid = true;
+    let mut sources = BTreeMap::new();
+    for row in &completed.rows {
+        if row.len() != columns.len()
+            || row[db].as_deref() != Some(view.database.as_str())
+            || row[schema].as_deref() != Some(view.schema.as_str())
+            || row[owner].as_deref() != Some(view.name.as_str())
+        {
+            valid = false;
+            continue;
+        }
+        let (Some(database), Some(schema), Some(name), Some(kind)) = (
+            non_empty(row[ref_db].as_deref()),
+            non_empty(row[ref_schema].as_deref()),
+            non_empty(row[ref_name].as_deref()),
+            non_empty(row[ref_type].as_deref()),
+        ) else {
+            valid = false;
+            continue;
+        };
+        let source = ObjectRef::new(database, schema, name);
+        if &source != view {
+            let observed = sources.entry(source).or_insert(Some(kind));
+            if *observed != Some(kind) {
+                *observed = None;
+                valid = false;
+            }
+        }
+    }
+    for (source, source_type) in sources {
+        if let Some(source_type) = source_type {
+            relations.insert(CatalogRelation::ViewDependsOn {
+                view: view.clone(),
+                source,
+                source_type: Some(source_type.to_owned()),
+            });
+        }
+    }
+    if !valid {
+        return Some((DiscoveryGapKind::Unresolved, "view reference rows contain a mismatched owner, invalid layout, missing identity, or conflicting target type".to_owned()));
+    }
+    if completed.is_partial()
+        || usize::try_from(completed.result_set.total_rows()).ok() != Some(completed.rows.len())
+    {
+        return Some((
+            DiscoveryGapKind::Truncated,
+            "the source did not deliver every reported partition and row".to_owned(),
+        ));
+    }
+    None
 }
 
 fn relation_result_gap(
@@ -1622,6 +1714,129 @@ mod tests {
                 .iter()
                 .any(|s| s.source == RelationSource::ExternalTables)
         );
+    }
+
+    #[test]
+    fn view_coverage_requires_matching_identity_and_complete_unambiguous_metadata() {
+        let input = input("DB", "PUBLIC");
+        let view = ObjectRef::new("DB", "PUBLIC", "V_ORDERS");
+        let other = ObjectRef::new("DB", "PUBLIC", "V_TOP");
+        for problem in [
+            "none",
+            "owner",
+            "duplicate header",
+            "type conflict",
+            "partial",
+            "bad width",
+            "empty name",
+            "empty result",
+            "failed",
+        ] {
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let mut outcomes = results(&plan);
+            let (_, outcome) = outcomes
+                .iter_mut()
+                .find(|(s, _)| s.view.as_ref() == Some(&view))
+                .unwrap();
+            let RelationOutcome::Completed(result) = outcome else {
+                unreachable!()
+            };
+            // The documentation's column table calls this OBJECT_NAME. Its
+            // example uses VIEW_NAME, which is exercised by the other view.
+            result.result_set.result_set_meta_data.row_type[2].name = "object_name".into();
+            match problem {
+                "owner" => result.rows[0][2] = Some("v_orders".into()),
+                "duplicate header" => {
+                    result.result_set.result_set_meta_data.row_type[1].name = "VIEW_NAME".into()
+                }
+                "type conflict" => {
+                    let mut conflicting = result.rows[0].clone();
+                    conflicting[6] = Some("VIEW".into());
+                    result.rows.push(conflicting);
+                    synchronize_relation_rows(result);
+                }
+                "partial" => result.total_partitions += 1,
+                "bad width" => {
+                    result.rows[0].pop();
+                }
+                "empty name" => result.rows[0][5] = Some(String::new()),
+                "empty result" => {
+                    result.rows.clear();
+                    synchronize_relation_rows(result);
+                }
+                "failed" => *outcome = RelationOutcome::Failed("not authorized".into()),
+                _ => {}
+            }
+            snapshot.view_references_checked.insert(view.clone());
+            apply_relation_results(&mut snapshot, plan.gaps, outcomes);
+            assert!(
+                snapshot.view_references_checked.contains(&other),
+                "{problem}"
+            );
+            assert_eq!(
+                snapshot.view_references_checked.contains(&view),
+                matches!(problem, "none" | "empty result"),
+                "{problem}"
+            );
+            let targets: Vec<_> = snapshot
+                .relations
+                .iter()
+                .filter_map(|r| match r {
+                    CatalogRelation::ViewDependsOn {
+                        view: owner,
+                        source,
+                        ..
+                    } if owner == &view => Some(source.name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = match problem {
+                "duplicate header" | "empty result" | "failed" => &[],
+                "none" | "partial" => &["CUSTOMERS", "ORDERS"],
+                _ => &["CUSTOMERS"],
+            };
+            assert_eq!(targets, expected, "{problem}");
+            assert_eq!(
+                snapshot
+                    .gaps
+                    .iter()
+                    .any(|g| g.source == "object_references" && g.detail.contains("V_ORDERS")),
+                !matches!(problem, "none" | "empty result"),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_denied_view_cannot_hide_another_views_removed_dependencies() {
+        let input = input("DB", "PUBLIC");
+        let mut before = base_snapshot(&input);
+        let plan = plan_relation_discovery(&input, &before, RelationOptions::default());
+        apply_relation_results(&mut before, plan.gaps.clone(), results(&plan));
+        let mut after = before.clone();
+        let mut outcomes = results(&plan);
+        for (statement, outcome) in &mut outcomes {
+            match statement.view.as_ref().map(|v| v.name.as_str()) {
+                Some("V_ORDERS") => {
+                    *outcome = RelationOutcome::Failed("insufficient privileges".into())
+                }
+                Some("V_TOP") => {
+                    let RelationOutcome::Completed(result) = outcome else {
+                        unreachable!()
+                    };
+                    result.rows.clear();
+                    synchronize_relation_rows(result);
+                }
+                _ => {}
+            }
+        }
+        apply_relation_results(&mut after, plan.gaps, outcomes);
+        let diff = after.diff_from(&before);
+        assert_eq!(diff.relations_removed.len(), 3);
+        assert!(diff.relations_removed.iter().all(|edge|
+            matches!(edge, CatalogRelation::ViewDependsOn { view, .. } if view.name == "V_TOP")));
+        assert_eq!(diff.summary.unverified_differences, 2);
     }
 
     #[test]

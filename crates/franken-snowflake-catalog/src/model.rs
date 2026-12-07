@@ -1,6 +1,7 @@
 //! Dataset manifest and catalog artifact models.
 
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
 
 /// Version string carried by persisted TOML and deterministic JSON outputs.
 /// v2 added the relation pass (keys, view dependencies, stages, file formats,
@@ -54,6 +55,11 @@ pub struct CatalogSnapshot {
     /// identity. Independent of whether the other relation sources succeeded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_format_inventory_complete: bool,
+    /// Views whose complete GET_OBJECT_REFERENCES response identified its owner and
+    /// every referenced object. Empty successful results also establish coverage.
+    /// Older snapshots lack this proof.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub view_references_checked: BTreeSet<ObjectRef>,
     /// Stages whose full DESCRIBE response established a named or inline format.
     /// An omitted stage (including in legacy snapshots) has unknown format
     /// dependencies; a bounded or failed description cannot prove their absence.
@@ -96,6 +102,7 @@ impl CatalogSnapshot {
             primary_key_inventory_complete: false,
             stage_inventory_complete: false,
             file_format_inventory_complete: false,
+            view_references_checked: BTreeSet::new(),
             stage_formats_checked: Vec::new(),
             relations: Vec::new(),
             primary_keys: Vec::new(),

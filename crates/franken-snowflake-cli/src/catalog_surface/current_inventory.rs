@@ -417,6 +417,7 @@ pub fn current_catalog_snapshot(
     }
     let mut relations = BTreeSet::new();
     let mut contradicted_stage_formats = BTreeSet::new();
+    let mut contradicted_views = BTreeSet::new();
     let mut keys = BTreeSet::<PrimaryKey>::new();
     let mut tags = BTreeSet::<TagAssignment>::new();
     for (source_index, source) in sources.iter().enumerate() {
@@ -445,6 +446,8 @@ pub fn current_catalog_snapshot(
                     // The old descriptor still names this format. Suppressing a
                     // contradicted edge does not prove the stage changed format.
                     contradicted_stage_formats.insert(owner.clone());
+                } else if matches!(relation, CatalogRelation::ViewDependsOn { .. }) {
+                    contradicted_views.insert(owner.clone());
                 }
                 contributors.insert(removal_source);
                 view.gaps.push(DiscoveryGap {
@@ -459,6 +462,17 @@ pub fn current_catalog_snapshot(
             }
             contributors.insert(source_index);
             relations.insert(relation.clone());
+        }
+        for owner in &snapshot.view_references_checked {
+            if included_objects.contains(owner)
+                && !contradicted_views.contains(owner)
+                && current
+                    .datasets
+                    .get(owner)
+                    .is_some_and(|(winner, _)| *winner == source_index)
+            {
+                view.view_references_checked.insert(owner.clone());
+            }
         }
         for stage in &snapshot.stage_formats_checked {
             if selected_stages.contains(stage)
@@ -1226,6 +1240,7 @@ mod tests {
             Some("PUBLIC"),
             &[("PUBLIC", "VIEW_ONE")],
         );
+        a.1.view_references_checked.insert(first.clone());
         a.1.relations.push(CatalogRelation::ViewDependsOn {
             view: first.clone(),
             source: table.clone(),
@@ -1239,6 +1254,7 @@ mod tests {
             Some("OTHER"),
             &[("OTHER", "VIEW_TWO")],
         );
+        b.1.view_references_checked.insert(second.clone());
         b.1.relations.push(CatalogRelation::ViewDependsOn {
             view: second.clone(),
             source: first.clone(),
@@ -1259,6 +1275,10 @@ mod tests {
         });
         persist(&store, &c, 3)?;
         let (current, _) = view(&store, "demo", None, None)?;
+        assert_eq!(
+            current.view_references_checked,
+            BTreeSet::from([first, second.clone()])
+        );
         assert_eq!(current.relations.len(), 2);
         assert_eq!(current.primary_keys.len(), 1);
         let graph = graph_from_snapshot(&current);
@@ -1275,6 +1295,7 @@ mod tests {
         );
         persist(&store, &replacement, 4)?;
         let (current, _) = view(&store, "demo", None, None)?;
+        assert_eq!(current.view_references_checked, BTreeSet::from([second]));
         assert_eq!(
             current.relations.len(),
             1,
@@ -1294,6 +1315,10 @@ mod tests {
             Some("PUBLIC"),
             &[("PUBLIC", "VIEW_ONE")],
         );
+        owner
+            .1
+            .view_references_checked
+            .insert(ObjectRef::new("DB", "PUBLIC", "VIEW_ONE"));
         owner.1.relations.push(CatalogRelation::ViewDependsOn {
             view: ObjectRef::new("DB", "PUBLIC", "VIEW_ONE"),
             source: ObjectRef::new("DB", "OTHER", "EVENTS"),
@@ -1308,6 +1333,7 @@ mod tests {
         let (current, _) = view(&store, "demo", None, None)?;
         assert_eq!(current.datasets.len(), 1);
         assert!(current.relations.is_empty());
+        assert!(current.view_references_checked.is_empty());
         assert!(
             current
                 .gaps

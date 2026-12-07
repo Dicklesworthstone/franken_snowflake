@@ -251,7 +251,36 @@ fn covers_dataset(snapshot: &CatalogSnapshot, dataset: &DatasetManifest) -> bool
         )
 }
 
-fn covers_relation(snapshot: &CatalogSnapshot, relation: &CatalogRelation) -> bool {
+// When a view disappeared or became a table, a complete TABLES inventory
+// establishes the loss of its dependencies without a GET_OBJECT_REFERENCES call.
+fn possible_view_owners<'a>(
+    snapshot: &'a CatalogSnapshot,
+    opposite: &CatalogSnapshot,
+) -> BTreeSet<(&'a str, &'a str, &'a str)> {
+    if !snapshot
+        .discovery_scope
+        .as_ref()
+        .is_some_and(|scope| scope.tables_complete)
+        || !opposite
+            .relations
+            .iter()
+            .any(|r| matches!(r, CatalogRelation::ViewDependsOn { .. }))
+    {
+        return BTreeSet::new();
+    }
+    snapshot
+        .datasets
+        .iter()
+        .filter(|d| !snapshot.dataset_kinds_complete || d.kind == DatasetKind::View)
+        .map(|d| (d.database.as_str(), d.schema.as_str(), d.object.as_str()))
+        .collect()
+}
+
+fn covers_relation(
+    snapshot: &CatalogSnapshot,
+    relation: &CatalogRelation,
+    possible_views: &BTreeSet<(&str, &str, &str)>,
+) -> bool {
     if let CatalogRelation::StageUsesFileFormat { stage, .. } = relation {
         // An inventory listing alone says nothing about a stage's file format.
         // Only a complete descriptor or proved removal of the stage can establish
@@ -272,18 +301,31 @@ fn covers_relation(snapshot: &CatalogSnapshot, relation: &CatalogRelation) -> bo
                 "foreign_keys",
             ],
         ),
-        CatalogRelation::ViewDependsOn { view, .. } => (view, &["object_references"]),
+        CatalogRelation::ViewDependsOn { view, .. } => {
+            let id = (
+                view.database.as_str(),
+                view.schema.as_str(),
+                view.name.as_str(),
+            );
+            return covers(snapshot, id.0, id.1, id.2)
+                && !snapshot.gaps.iter().any(|gap| gap.source == "relations")
+                && (snapshot.view_references_checked.contains(view)
+                    || (snapshot
+                        .discovery_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.tables_complete)
+                        && !possible_views.contains(&id)));
+        }
+
         CatalogRelation::UsesStage { object, .. } => (object, &["external_tables", "stages"]),
         CatalogRelation::UsesFileFormat { object, .. } => (object, &["external_tables"]),
         CatalogRelation::StageUsesFileFormat { stage, .. } => (stage, &["stages"]),
     };
-    // Per-view queries and the external-table query are planned from TABLES.
+    // The external-table query is planned from TABLES.
     // A partial table list can omit that query entirely, with no source error.
     if matches!(
         relation,
-        CatalogRelation::ViewDependsOn { .. }
-            | CatalogRelation::UsesStage { .. }
-            | CatalogRelation::UsesFileFormat { .. }
+        CatalogRelation::UsesStage { .. } | CatalogRelation::UsesFileFormat { .. }
     ) && snapshot
         .discovery_scope
         .as_ref()
@@ -856,11 +898,13 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
         if base.relations_discovered && target.relations_discovered {
             let base_relations: BTreeSet<&CatalogRelation> = base.relations.iter().collect();
             let target_relations: BTreeSet<&CatalogRelation> = target.relations.iter().collect();
+            let base_views = possible_view_owners(base, target);
+            let target_views = possible_view_owners(target, base);
             (
                 target_relations
                     .difference(&base_relations)
                     .filter(|relation| {
-                        let covered = covers_relation(base, relation);
+                        let covered = covers_relation(base, relation, &base_views);
                         unverified_differences += usize::from(!covered);
                         covered
                     })
@@ -869,7 +913,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                 base_relations
                     .difference(&target_relations)
                     .filter(|relation| {
-                        let covered = covers_relation(target, relation);
+                        let covered = covers_relation(target, relation, &target_views);
                         unverified_differences += usize::from(!covered);
                         covered
                     })
@@ -1629,9 +1673,11 @@ mod tests {
         };
         let mut base = CatalogSnapshot::empty(dummy_provenance("snap-a"));
         base.relations_discovered = true;
+        base.view_references_checked.insert(view.clone());
         base.relations = vec![depends("A"), depends("B")];
         let mut target = CatalogSnapshot::empty(dummy_provenance("snap-b"));
         target.relations_discovered = true;
+        target.view_references_checked.insert(view.clone());
         target.relations = vec![depends("B"), depends("C")];
 
         let diff = diff_snapshots(&base, &target);
@@ -1647,6 +1693,67 @@ mod tests {
         let diff = diff_snapshots(&base, &target);
         assert!(diff.relations_added.is_empty());
         assert!(diff.summary.is_identical);
+    }
+
+    #[test]
+    fn bounded_or_failed_view_probes_cannot_mask_verified_changes_or_invent_removals() {
+        use crate::model::{CatalogDiscoveryScope, DiscoveryGap, DiscoveryGapKind};
+        let a = ObjectRef::new("ANALYTICS", "PUBLIC", "V_A");
+        let b = ObjectRef::new("ANALYTICS", "PUBLIC", "V_B");
+        let edge = |view: &ObjectRef| CatalogRelation::ViewDependsOn {
+            view: view.clone(),
+            source: ObjectRef::new("OTHER", "PUBLIC", "SOURCE"),
+            source_type: Some("TABLE".into()),
+        };
+        let mut base = CatalogSnapshot::empty(dummy_provenance("before"));
+        base.discovery_scope = Some(CatalogDiscoveryScope {
+            database: Some("ANALYTICS".into()),
+            schema: Some("PUBLIC".into()),
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        base.relations_discovered = true;
+        base.dataset_kinds_complete = true;
+        for view in [&a, &b] {
+            let mut dataset = dummy_dataset(&view.name, None);
+            dataset.kind = DatasetKind::View;
+            base.datasets.push(dataset);
+            base.relations.push(edge(view));
+        }
+        let mut after = base.clone();
+        after.relations.clear();
+        after.view_references_checked.insert(a.clone());
+        after.gaps.push(DiscoveryGap {
+            source: "object_references".into(),
+            kind: DiscoveryGapKind::Truncated,
+            detail: "budget reached".into(),
+        });
+        // The checked view still establishes absence if the TABLES scan omitted
+        // another object. The unprobed view does not, even with a complete TABLES scan.
+        for complete in [false, true] {
+            after.discovery_scope.as_mut().unwrap().tables_complete = complete;
+            let diff = after.diff_from(&base);
+            assert_eq!(diff.relations_removed, [edge(&a)]);
+            assert_eq!(diff.summary.unverified_differences, 1);
+            let reverse = base.diff_from(&after);
+            assert_eq!(reverse.relations_added, [edge(&a)]);
+        }
+        // A legacy scan with no per-view evidence must not establish loss on a
+        // surviving view just because it has no recorded source gap.
+        after.view_references_checked.clear();
+        after.gaps.clear();
+        let legacy = after.diff_from(&base);
+        assert!(legacy.relations_removed.is_empty());
+        assert_eq!(legacy.summary.unverified_differences, 2);
+        after.datasets.retain(|d| d.object != a.name);
+        after.datasets[0].kind = DatasetKind::Table;
+        assert_eq!(
+            after.diff_from(&base).relations_removed,
+            [edge(&a), edge(&b)]
+        );
+        after.dataset_kinds_complete = false;
+        assert_eq!(after.diff_from(&base).relations_removed, [edge(&a)]);
     }
 
     #[test]
