@@ -1502,7 +1502,10 @@ token bound to (profile, SQL), and `--confirm <token>` then executes that exact
 statement. Set `FRANKEN_SNOWFLAKE_<PROFILE>_WRITE_REQUIRE_CONFIRM=true` to require
 that ceremony on every write. DDL additionally needs `export
 FRANKEN_SNOWFLAKE_<PROFILE>_WRITE_ALLOW_DDL=true`. INSERT, MERGE, UPDATE, DELETE,
-and COPY INTO all run through this path.
+and COPY INTO all run through this path. The response and receipt report
+`rows_affected` from Snowflake’s DML statistics or named DML summary columns.
+The field is `null` when Snowflake does not report a reliable count, including
+COPY responses with only per-file details.
 
 **Why not just use an official driver?** Snowflake publishes none for Rust, and
 the goal here is a Rust-first, Tokio-free, agent-ergonomic client, a niche the

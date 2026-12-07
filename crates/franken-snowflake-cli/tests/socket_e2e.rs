@@ -3804,6 +3804,15 @@ fn a_confirmed_write_submits_its_dry_run_id_and_is_single_use() {
     assert_eq!(seen[0].body_json()["statement"], sql);
     assert_eq!(confirmed.envelope["data"]["idempotency_request_id"], id);
     assert_eq!(confirmed.envelope["data"]["sql_api_request_id"], id);
+    assert_eq!(confirmed.envelope["data"]["rows_affected"], 1);
+    let hash = confirmed.envelope["receipt_hash"]
+        .as_str()
+        .expect("receipt");
+    let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+    assert_eq!(
+        shown.envelope["data"]["receipt"]["extra"]["rows_affected"],
+        1
+    );
     let ledger = fs::read_to_string(h.dir.join("store").join("query_audit_log.jsonl"))
         .expect("audit ledger");
     assert!(ledger.contains("write_submitted"), "{ledger}");
@@ -3883,7 +3892,19 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
     let server = MockServer::start(&cert, move |request, _| {
         if request.is_submit() {
             *captured_audit.lock().expect("audit capture") = fs::read_to_string(&ledger_path).ok();
-            return inserted_one(HANDLE);
+            return json(
+                200,
+                &serde_json::json!({
+                    "resultSetMetaData": {
+                        "numRows": 1, "format": "jsonv2", "rowType": [
+                            {"name": "number of rows updated", "type": "fixed", "nullable": false},
+                            {"name": "number of multi-joined rows updated", "type": "fixed", "nullable": false}
+                        ]
+                    },
+                    "data": [["5", "2"]], "code": "090001", "statementHandle": HANDLE,
+                    "stats": {"numRowsUpdated": 5, "numDuplicateRowsUpdated": 2}
+                }),
+            );
         }
         not_found()
     });
@@ -3893,7 +3914,7 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
         "--profile",
         "sock",
         "--sql",
-        "insert into t values (1)",
+        "update t set v = src.v from src where t.id = src.id",
         "--json",
     ];
     let output = h
@@ -3907,6 +3928,7 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
     assert_eq!(seen.len(), 1, "{seen:?}");
     let id = seen[0].query("requestId").expect("SQL API requestId");
     assert_eq!(seen[0].query("retry"), Some("true"));
+    assert_eq!(run.envelope["data"]["rows_affected"], 5);
     assert_eq!(run.envelope["data"]["idempotency_request_id"], id);
     assert_eq!(run.envelope["data"]["sql_api_request_id"], id);
 
@@ -3932,6 +3954,12 @@ fn a_bare_write_records_its_actual_request_id_before_submitting() {
         serde_json::from_str(receipts.lines().next().expect("receipt line")).expect("receipt JSON");
     assert_eq!(receipt["r"]["request_id"], id);
     assert_eq!(receipt["r"]["receipt_id"], run.envelope["receipt_hash"]);
+    let hash = run.envelope["receipt_hash"].as_str().expect("receipt hash");
+    let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+    assert_eq!(
+        shown.envelope["data"]["receipt"]["extra"]["rows_affected"],
+        5
+    );
 }
 
 /// Key-pair JWT: a 401 on submit re-signs once and resubmits with the same

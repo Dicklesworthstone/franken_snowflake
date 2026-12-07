@@ -1211,7 +1211,7 @@ pub fn run_write_outcome(
                     "statement_kind": write.statement_kind,
                     "safety_class": write.safety_class,
                     "idempotency_request_id": write.idempotency_request_id,
-                    "rows_affected": dml_rows_affected(&rows),
+                    "rows_affected": rows.completed.result_set.affected_rows(write.grant.plan().statement_kind, &rows.rows),
                 }),
             );
             // The confirmation is single-use once its write completed.
@@ -1261,23 +1261,6 @@ pub fn run_write_outcome(
     }
 }
 
-/// Best-effort rows-affected for a DML statement. Snowflake's SQL API returns a
-/// single result row whose numeric columns hold the affected counts (e.g. "number
-/// of rows inserted"); sum the integer-parseable cells of the first row. Returns
-/// `None` when the result is not a count shape (e.g. a stage `PUT`/`COPY` summary).
-fn dml_rows_affected(rows: &LiveRows) -> Option<i64> {
-    let first = rows.rows.first()?;
-    let mut total: i64 = 0;
-    let mut saw_count = false;
-    for value in first.iter().flatten() {
-        if let Ok(parsed) = value.trim().parse::<i64>() {
-            saw_count = true;
-            total = total.saturating_add(parsed);
-        }
-    }
-    saw_count.then_some(total)
-}
-
 fn write_success(
     format: OutputFormat,
     request_id: String,
@@ -1289,7 +1272,10 @@ fn write_success(
 ) -> crate::Outcome {
     let returned = rows.rows.len().min(ROW_EMIT_CAP);
     let truncated = rows.rows.len() > ROW_EMIT_CAP;
-    let rows_affected = dml_rows_affected(rows);
+    let rows_affected = rows
+        .completed
+        .result_set
+        .affected_rows(write.grant.plan().statement_kind, &rows.rows);
     let projected = project_rows(rows, returned, RowEncoding::Typed);
     warnings.extend(projected.warnings);
 

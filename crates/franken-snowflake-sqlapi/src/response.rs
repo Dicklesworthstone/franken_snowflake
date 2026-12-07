@@ -9,6 +9,7 @@
 //! [`ColumnType`]; a SQL `NULL` is JSON `null` → `None`.
 
 use franken_snowflake_core::ids::{RequestId, StatementHandle};
+use franken_snowflake_core::write_intent::WriteStatementKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -53,6 +54,70 @@ impl ResultSet {
     #[must_use]
     pub const fn total_rows(&self) -> i64 {
         self.result_set_meta_data.num_rows
+    }
+
+    /// Rows actually changed by this DML statement. Use the SQL API's DML
+    /// statistics when present. Older responses can carry the action counts
+    /// only in a single named summary row. COPY file details and duplicate
+    /// match counts are not additional affected rows.
+    /// https://docs.snowflake.com/en/developer-guide/sql-api/reference (2026-12-06).
+    #[must_use]
+    pub fn affected_rows(
+        &self,
+        kind: WriteStatementKind,
+        assembled_rows: &[Vec<Option<String>>],
+    ) -> Option<i64> {
+        const INSERTED: (&str, &str) = ("numRowsInserted", "number of rows inserted");
+        const UPDATED: (&str, &str) = ("numRowsUpdated", "number of rows updated");
+        const DELETED: (&str, &str) = ("numRowsDeleted", "number of rows deleted");
+        let actions: &[(&str, &str)] = match kind {
+            WriteStatementKind::Insert | WriteStatementKind::CopyIntoTable => &[INSERTED],
+            WriteStatementKind::Update => &[UPDATED],
+            WriteStatementKind::Delete => &[DELETED],
+            WriteStatementKind::Merge => &[INSERTED, UPDATED, DELETED],
+            _ => return None,
+        };
+        let headers = &self.result_set_meta_data.row_type;
+        let summary = match assembled_rows {
+            [row]
+                if self.total_rows() == 1
+                    && row.len() == headers.len()
+                    && kind != WriteStatementKind::CopyIntoTable
+                    && headers.iter().any(|column| {
+                        actions
+                            .iter()
+                            .any(|(_, label)| column.name.eq_ignore_ascii_case(label))
+                    }) =>
+            {
+                Some(row)
+            }
+            _ => None,
+        };
+        let mut total = 0_i64;
+        for &(stat, label) in actions {
+            let count = if let Some(value) = self.stats.as_ref().and_then(|stats| stats.get(stat)) {
+                value.as_i64()?
+            } else {
+                let row = summary?;
+                let mut columns = headers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, column)| column.name.eq_ignore_ascii_case(label));
+                let Some((index, _)) = columns.next() else {
+                    // MERGE's summary has a column for each action in the statement.
+                    continue;
+                };
+                if columns.next().is_some() {
+                    return None;
+                }
+                row[index].as_deref()?.parse::<i64>().ok()?
+            };
+            if count < 0 {
+                return None;
+            }
+            total = total.checked_add(count)?;
+        }
+        Some(total)
     }
 
     /// Number of result partitions (≥ 1; partition 0 is inline).
@@ -200,6 +265,74 @@ pub struct StatementCancelResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dml_counts_follow_the_statement_and_server_statistics() -> Result<(), serde_json::Error> {
+        use WriteStatementKind::*;
+        let mut result: ResultSet = serde_json::from_value(serde_json::json!({
+            "resultSetMetaData": {
+                "numRows": 1, "format": "jsonv2", "rowType": [
+                    {"name": "number of rows updated", "type": "FIXED", "nullable": false},
+                    {"name": "number of multi-joined rows updated", "type": "FIXED", "nullable": false}
+                ]
+            },
+            "data": [["5", "2"]], "code": "090001", "statementHandle": "h1"
+        }))?;
+        assert_eq!(result.affected_rows(Update, &result.data), Some(5));
+        // Partition zero may be empty while a fetched partition holds the summary.
+        let assembled_rows = std::mem::take(&mut result.data);
+        assert_eq!(result.affected_rows(Update, &assembled_rows), Some(5));
+        result.data = assembled_rows;
+        assert_eq!(result.affected_rows(Delete, &result.data), None);
+        assert_eq!(result.affected_rows(Call, &result.data), None);
+        result.stats = Some(serde_json::json!({
+            "numRowsInserted": 3, "numRowsUpdated": 5, "numRowsDeleted": 1,
+            "numDuplicateRowsUpdated": 2
+        }));
+        assert_eq!(result.affected_rows(Merge, &result.data), Some(9));
+        assert_eq!(result.affected_rows(CopyIntoTable, &result.data), Some(3));
+        assert_eq!(result.affected_rows(CopyIntoStage, &result.data), None);
+
+        // A MERGE response can include only the actions its clauses executed.
+        result.result_set_meta_data.row_type[1].name = "NUMBER OF ROWS DELETED".into();
+        result.stats = Some(serde_json::json!({"numRowsInserted": 3}));
+        assert_eq!(result.affected_rows(Merge, &result.data), Some(10));
+        result.stats = None;
+        assert_eq!(result.affected_rows(Merge, &result.data), Some(7));
+
+        // Per-file COPY results contain numeric error and size fields and may
+        // omit successful files. Never infer table-wide mutations from them.
+        result.result_set_meta_data.row_type[0].name = "rows_loaded".into();
+        assert_eq!(result.affected_rows(CopyIntoTable, &result.data), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dml_counts_leave_invalid_or_ambiguous_evidence_unknown() -> Result<(), serde_json::Error> {
+        use WriteStatementKind::*;
+        let mut result: ResultSet = serde_json::from_value(serde_json::json!({
+            "resultSetMetaData": {
+                "numRows": 1, "format": "jsonv2", "rowType": [
+                    {"name": "number of rows inserted", "type": "FIXED", "nullable": false}
+                ]
+            },
+            "data": [["0"]], "code": "090001", "statementHandle": "h1"
+        }))?;
+        assert_eq!(result.affected_rows(Insert, &result.data), Some(0));
+        let duplicate = result.result_set_meta_data.row_type[0].clone();
+        result.result_set_meta_data.row_type.push(duplicate);
+        result.data[0].push(Some("3".into()));
+        assert_eq!(result.affected_rows(Insert, &result.data), None);
+        for value in [serde_json::json!(-1), serde_json::json!("bad"), Value::Null] {
+            result.stats = Some(serde_json::json!({"numRowsInserted": value}));
+            assert_eq!(result.affected_rows(Insert, &result.data), None);
+        }
+        result.stats = Some(serde_json::json!({
+            "numRowsInserted": i64::MAX, "numRowsUpdated": 1, "numRowsDeleted": 0
+        }));
+        assert_eq!(result.affected_rows(Merge, &result.data), None);
+        Ok(())
+    }
 
     #[test]
     fn partition_count_is_at_least_one() {
