@@ -1043,6 +1043,12 @@ oversized results. An expired local wait can be retried with the same handle. Re
 execution stops only through an explicit `query cancel` or its original server
 execution timeout. Batch parent handles are refused; export each child separately.
 
+To check a downloaded or moved artifact, use the ID in `data.export_receipt.export_id`:
+`fsnow export verify <export-id> --file ./download.csv.gz --json`. Verification
+reads the file incrementally and compares its stored bytes, including any gzip
+trailer, with the length and BLAKE3 digest in the local export ledger.
+The MCP tool `export_verify` accepts a relative file under the exports directory.
+
 Existing handles do not reveal the original session's output-format settings.
 Passive exports therefore preserve temporal and binary cells as their original
 wire strings, including UTF8 columns in Parquet, and report the original and

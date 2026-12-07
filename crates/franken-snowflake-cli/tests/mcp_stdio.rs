@@ -255,6 +255,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "export_plan",
         "export_run",
         "export_fetch",
+        "export_verify",
         "dataset_profile",
         "profile_doctor",
         "text_index",

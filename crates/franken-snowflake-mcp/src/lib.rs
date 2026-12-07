@@ -281,6 +281,7 @@ mod fastmcp_surface {
         ReceiptRefetch,
         ExportPlan,
         ExportRun,
+        ExportVerify,
         ExportFetch,
         TextIndex,
         TextSearch,
@@ -319,6 +320,7 @@ mod fastmcp_surface {
         ReadVerb::ReceiptRefetch,
         ReadVerb::ExportPlan,
         ReadVerb::ExportRun,
+        ReadVerb::ExportVerify,
         ReadVerb::ExportFetch,
         ReadVerb::TextIndex,
         ReadVerb::TextSearch,
@@ -844,6 +846,25 @@ mod fastmcp_surface {
                     params: export_params(false),
                     tags: &["export", "snowflake"],
                 },
+                Self::ExportVerify => ToolSpec {
+                    name: "export_verify",
+                    description: "Verify a completed local export against its recorded BLAKE3 digest and byte length. Reads only the named file inside the exports folder and returns no file content.",
+                    open_world_hint: false,
+                    read_only: true,
+                    params: vec![
+                        ParamSpec::string(
+                            "export_id",
+                            "The export_receipt.export_id returned by export_run or export_fetch.",
+                            true,
+                        ),
+                        ParamSpec::string(
+                            "file",
+                            "A relative regular file below <data_dir>/exports.",
+                            true,
+                        ),
+                    ],
+                    tags: &["export", "offline"],
+                },
                 Self::ExportFetch => ToolSpec {
                     name: "export_fetch",
                     description: "Stream one existing SQL API statement handle by GET into an atomic local CSV, JSONL, or Parquet artifact. No SQL is submitted; stopping this download leaves the remote statement unchanged. Records a passive observation and verified artifact receipt.",
@@ -1187,6 +1208,14 @@ mod fastmcp_surface {
                 }
                 Self::ExportPlan => export_args("plan", arguments),
                 Self::ExportRun => export_args("run", arguments),
+                Self::ExportVerify => Ok(vec![
+                    "export".into(),
+                    "verify".into(),
+                    required_string(arguments, "export_id")?,
+                    format!("--file={}", required_string(arguments, "file")?),
+                    "--sandbox-in".into(),
+                    "--json".into(),
+                ]),
                 Self::ExportFetch => export_fetch_args(arguments),
                 Self::TextIndex => {
                     let mut args = vec![
@@ -3601,6 +3630,27 @@ mod fastmcp_surface {
                 !export_params(true)
                     .iter()
                     .any(|param| param.name == "dataset_id")
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn verify_always_confines_the_file_and_preserves_flag_like_names() -> Result<(), String> {
+            let args = ReadVerb::ExportVerify
+                .cli_args(
+                    &serde_json::json!({"export_id": "fsnow-export-test", "file": "--profile"}),
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                args,
+                [
+                    "export",
+                    "verify",
+                    "fsnow-export-test",
+                    "--file=--profile",
+                    "--sandbox-in",
+                    "--json"
+                ]
             );
             Ok(())
         }

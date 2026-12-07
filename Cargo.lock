@@ -1676,6 +1676,8 @@ name = "franken-snowflake-cli"
 version = "0.0.7"
 dependencies = [
  "asupersync",
+ "cap-fs-ext",
+ "cap-std",
  "franken-snowflake-auth",
  "franken-snowflake-cache",
  "franken-snowflake-catalog",

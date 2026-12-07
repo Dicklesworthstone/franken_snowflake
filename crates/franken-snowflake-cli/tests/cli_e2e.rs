@@ -2673,3 +2673,59 @@ fn doctor_live_proof_check_warns_on_stale_state_or_sha_mismatch() {
         "{stale_check}"
     );
 }
+
+#[test]
+fn export_verify_checks_stored_bytes_from_the_cli() {
+    use franken_snowflake_cache::{
+        CacheBackend, ContentAddress, ExportKind, ExportRecord, FileCache,
+    };
+    let h = Harness::new("verify-artifact");
+    let exports = h.data_dir.join("exports");
+    fs::create_dir_all(&exports).expect("exports");
+    let bytes = b"id,name\n1,snow\n";
+    let address = ContentAddress::blake3(bytes);
+    let id = format!("fsnow-export-{}", address.digest_hex);
+    let cache = FileCache::open(&h.data_dir).expect("export store");
+    cache
+        .append_export(ExportRecord {
+            export_id: id.clone(),
+            receipt_id: "original-export".into(),
+            export_kind: ExportKind::LocalCsv,
+            target_uri_redacted: "previous-name.csv".into(),
+            content_address: address,
+            row_count: Some(1),
+            created_at_ms: 1,
+        })
+        .expect("record export");
+
+    let file = exports.join("moved.csv");
+    let args = [
+        "export",
+        "verify",
+        &id,
+        "--file=moved.csv",
+        "--sandbox-in",
+        "--json",
+    ];
+    fs::write(&file, bytes).expect("artifact");
+    let matched = h.run(&args);
+    assert_eq!(matched.exit, 0, "{:?}", matched.json());
+    assert_eq!(matched.json()["command_id"], "export.verify");
+    assert_eq!(matched.json()["data"]["verified"], true);
+    assert_eq!(matched.json()["data"]["export_id"], id);
+
+    fs::write(&file, vec![b'x'; bytes.len()]).expect("change content");
+    let mismatch = h.run(&args);
+    assert_ne!(mismatch.exit, 0);
+    assert_eq!(mismatch.json()["data"]["verified"], false);
+    assert!(
+        mismatch.json()["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("BLAKE3")
+    );
+    fs::remove_file(&file).expect("remove file");
+    let missing = h.run(&args);
+    assert_ne!(missing.exit, 0);
+    assert!(!file.exists());
+}

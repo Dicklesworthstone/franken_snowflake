@@ -198,6 +198,11 @@ enum Command {
     ReceiptShow {
         receipt_hash: String,
     },
+    ExportVerify {
+        export_id: String,
+        file: String,
+        sandbox_in: bool,
+    },
     ExportPlan {
         spec: catalog_surface::ExportPlanSpec,
     },
@@ -724,6 +729,16 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         provider_network: true,
         mutates_local_state: false,
         sensitive_output: true,
+    },
+    CommandSpec {
+        id: "export.verify",
+        invocation: "franken-snowflake export verify <export-id> --file <path> [--sandbox-in] --json",
+        output_contract_id: "fsnow.export.verify.v1",
+        description: "Verify a local export file against the byte length and BLAKE3 digest in the export ledger. Reads encoded bytes offline.",
+        read_only: true,
+        provider_network: false,
+        mutates_local_state: false,
+        sensitive_output: false,
     },
     CommandSpec {
         id: "export.plan",
@@ -1744,6 +1759,7 @@ fn export_plan_spec(args: &[String]) -> catalog_surface::ExportPlanSpec {
 
 fn parse_export(args: &[String], output: OutputFormat) -> Result<Command, Outcome> {
     match args.get(1).map(String::as_str) {
+        Some("verify") => export_verify::parse(args, output),
         Some("fetch") => Ok(Command::ExportFetch {
             spec: export_fetch::parse(args, output)?,
         }),
@@ -2225,6 +2241,11 @@ fn dispatch(invocation: Invocation) -> Outcome {
             limit,
             raw_cells,
         ),
+        Command::ExportVerify {
+            export_id,
+            file,
+            sandbox_in,
+        } => export_verify::outcome(invocation.output, request_id, &export_id, &file, sandbox_in),
         Command::ExportPlan { spec } => {
             catalog_surface::export_plan_outcome(invocation.output, request_id, spec)
         }
@@ -3723,6 +3744,27 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "boolean",
                 false,
                 "Emit the SQL API jsonv2 wire strings instead of typed.v1 cells (--raw-cells)",
+            ),
+            OUTPUT_INPUT,
+        ],
+        "export.verify" => vec![
+            input(
+                "export_id",
+                "string",
+                true,
+                "positional: export_receipt.export_id from a completed local export",
+            ),
+            input(
+                "file",
+                "string",
+                true,
+                "Local file to verify, including a moved or copied artifact (--file)",
+            ),
+            input(
+                "sandbox_in",
+                "boolean",
+                false,
+                "Read a relative file inside the data directory's exports folder (--sandbox-in, always enabled by MCP)",
             ),
             OUTPUT_INPUT,
         ],
@@ -7032,6 +7074,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::ReceiptRefetch { .. } => "receipt.refetch",
         Command::CatalogQuery { query, .. } => query.command_id(),
         Command::CatalogSearch { .. } => "catalog.search",
+        Command::ExportVerify { .. } => "export.verify",
         Command::ExportPlan { .. } => "export.plan",
         Command::ExportRun { .. } => "export.run",
         Command::ExportFetch { .. } => "export.fetch",
@@ -7150,6 +7193,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--database"
             | "--dataset"
             | "--entity"
+            | "--file"
             | "--filter"
             | "--format"
             | "--from"
@@ -7604,6 +7648,7 @@ mod catalog_navigation;
 mod catalog_surface;
 mod dataset_mode;
 mod export_fetch;
+mod export_verify;
 mod health;
 mod local_store;
 mod query_options;

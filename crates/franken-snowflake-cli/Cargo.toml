@@ -81,6 +81,8 @@ testkit-endpoint = ["live", "franken-snowflake-http/testkit-endpoint"]
 sha2 = "0.11"
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 franken-snowflake-core = { path = "../franken-snowflake-core", version = "0.0.7" }
 # The finished library crates the CLI surfaces are built on: catalog discovery
 # + manifests + planner, the local store (receipts/audit/snapshots), the lineage

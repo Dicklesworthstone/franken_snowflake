@@ -171,6 +171,17 @@ impl ContentAddress {
         }
     }
 
+    /// Address the complete encoded byte stream, retaining only a bounded read buffer.
+    pub fn blake3_reader(reader: impl std::io::Read) -> std::io::Result<Self> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(reader)?;
+        Ok(Self {
+            algorithm: "blake3".to_owned(),
+            byte_len: hasher.count(),
+            digest_hex: hasher.finalize().to_hex().to_string(),
+        })
+    }
+
     /// Verify byte length and digest against canonical bytes.
     pub fn verify(&self, payload: &[u8]) -> ExportResult<()> {
         let actual_len = usize_to_u64(payload.len());
