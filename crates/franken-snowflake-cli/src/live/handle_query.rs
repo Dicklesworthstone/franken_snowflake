@@ -3,16 +3,21 @@
 
 use super::*;
 use franken_snowflake_sqlapi::driver::{
-    MultiStatementResult, StatementStatus, check_statement_status_with_auth,
+    MultiStatementResult, StatementStatus, check_statement_status_with_auth, fetch_statement_page,
     fetch_statement_results_hooked,
 };
+use franken_snowflake_sqlapi::lifecycle::{RowPage, StatementPage};
 
 use crate::QueryHandleOptions;
-use crate::query_options::{parse_wait_timeout, validate_statement_handle};
+use crate::query_options::{parse_fetch_offset, parse_wait_timeout, validate_statement_handle};
 
 enum Observation {
     Status(StatementStatus),
     Results(MultiStatementResult),
+    Page {
+        result: StatementPage,
+        request: RowPage,
+    },
 }
 
 /// Inspect once, or wait for and retrieve an existing statement's result. The
@@ -49,6 +54,25 @@ pub(crate) fn run_query_handle_outcome(
         Ok(cap) => cap,
         Err(error) => return fail(&error),
     };
+    let page = match parse_fetch_offset(options.offset.as_deref()) {
+        Ok(Some(offset)) if !status_only => {
+            let Some(limit) = std::num::NonZeroUsize::new(emit_cap) else {
+                return fail(&SnowflakeError::new(
+                    SnowflakeErrorCode::UsageError,
+                    "a result page requires a positive --limit",
+                ));
+            };
+            Some(RowPage { offset, limit })
+        }
+        Ok(Some(_)) => {
+            return fail(&SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                "--offset applies to query fetch, not query status",
+            ));
+        }
+        Ok(None) => None,
+        Err(error) => return fail(&error),
+    };
     let conn = match LiveConn::resolve_for_handle(&profile) {
         Ok(conn) => conn,
         Err(error) => return fail(&error),
@@ -74,6 +98,24 @@ pub(crate) fn run_query_handle_outcome(
                     let result = outcome_into_result(outcome, "the status observation", false)
                         .map(Observation::Status);
                     Ok((result, stats, None))
+                } else if let Some(page) = page {
+                    let mut observer = RunObserver::new(progress);
+                    let (outcome, stats) = fetch_statement_page(
+                        cx,
+                        client,
+                        auth,
+                        handle,
+                        poll_plan,
+                        page,
+                        Some(&mut observer),
+                    )
+                    .await;
+                    let result = outcome_into_result(outcome, "the result page retrieval", false)
+                        .map(|result| Observation::Page {
+                            result,
+                            request: page,
+                        });
+                    Ok((result, stats, observer.facts.statement_handle))
                 } else {
                     let mut observer = RunObserver::new(progress);
                     let (outcome, stats) = fetch_statement_results_hooked(
@@ -110,10 +152,20 @@ pub(crate) fn run_query_handle_outcome(
             let extra = serde_json::json!({
                 "current_lookup_handle": current_handle,
                 "remote_cancel_attempted": false,
+                "requested_page": page.map(|page| serde_json::json!({
+                    "offset": page.offset,
+                    "limit": page.limit.get(),
+                })),
             });
             let (receipt, warnings) = context.record(None, None, false, Some(&error), extra);
             let status = context.failure_status(&error);
             context.stamp(&mut outcome, status, receipt, warnings, 0);
+            if status == "unknown"
+                && error.code != SnowflakeErrorCode::UsageError
+                && let Some(page) = page
+            {
+                set_page_continuation(&mut outcome, &context, Some(page.offset), emit_cap, options);
+            }
             if status == "unknown"
                 && let Body::Envelope { envelope, .. } = &mut outcome.body
             {
@@ -186,6 +238,9 @@ pub(crate) fn run_query_handle_outcome(
                 0,
             );
             outcome
+        }
+        Ok(Observation::Page { result, request }) => {
+            page_outcome(format, result, request, &context, options)
         }
         Ok(Observation::Results(result)) => {
             // This is an authenticated live result, even though no SQL was
@@ -270,6 +325,159 @@ pub(crate) fn run_query_handle_outcome(
             );
             outcome
         }
+    }
+}
+
+/// A page is an intentional slice of a completed result, not a capped prefix.
+/// Keep transfer evidence separate from returned rows and do not suggest
+/// re-submitting SQL to reach the next slice of the same statement.
+fn page_outcome(
+    format: OutputFormat,
+    result: StatementPage,
+    page: RowPage,
+    context: &ObservationContext<'_>,
+    options: &QueryHandleOptions,
+) -> crate::Outcome {
+    let StatementPage {
+        result_set,
+        rows,
+        fetched_rows,
+        fetched_partitions,
+    } = result;
+    let completed = CompletedStatement {
+        statement_handle: result_set.statement_handle.clone(),
+        total_partitions: u32::try_from(result_set.partition_count()).unwrap_or(u32::MAX),
+        result_set,
+        rows,
+        raw_partitions: Vec::new(),
+        fetched_partitions,
+    };
+    let rows = into_rows(completed, context.stats, String::new());
+    let returned_rows = u64::try_from(rows.rows.len()).unwrap_or(u64::MAX);
+    let total_rows = u64::try_from(rows.total_rows).unwrap_or(0);
+    let next_offset = page.offset.saturating_add(returned_rows);
+    let has_more = next_offset < total_rows;
+    let completeness = ResultCompleteness {
+        returned_rows,
+        fetched_rows: u64::try_from(fetched_rows).unwrap_or(u64::MAX),
+        partitions_fetched: u64::from(fetched_partitions),
+        partition_count: u64::try_from(rows.partition_count).unwrap_or(u64::MAX),
+        row_emit_cap: Some(page.limit.get() as u64),
+        // This describes completeness of the entire server result. Even the
+        // final nonempty page remains a subset when earlier rows were skipped.
+        truncated: returned_rows < total_rows,
+    };
+    let page_evidence = serde_json::json!({
+        "offset": page.offset,
+        "limit": page.limit.get(),
+        "returned_rows": returned_rows,
+        "total_rows": total_rows,
+        "has_more": has_more,
+        "next_offset": has_more.then_some(next_offset),
+    });
+    let (receipt, warnings) = context.record(
+        Some(&rows),
+        Some(completeness),
+        false,
+        None,
+        serde_json::json!({
+            "rows_included": true,
+            "page": &page_evidence,
+        }),
+    );
+    let encoding = RowEncoding::for_observation(options.raw_cells);
+    let projected = project_rows(&rows, rows.rows.len(), encoding);
+    let (_, contract_id) = crate::handle_command_ids(false);
+    let mut envelope = base_envelope(
+        true,
+        completeness.outcome_kind(),
+        context.command_id,
+        contract_id,
+        context.request_id.to_owned(),
+        json_object(vec![
+            ("row_encoding", json_string(encoding.token())),
+            ("columns", projected.columns),
+            ("rows", projected.rows),
+            ("row_count", Json::Number(rows.total_rows)),
+            (
+                "returned_rows",
+                Json::Number(i64::try_from(returned_rows).unwrap_or(i64::MAX)),
+            ),
+            (
+                "fetched_rows",
+                Json::Number(i64::try_from(fetched_rows).unwrap_or(i64::MAX)),
+            ),
+            (
+                "partition_count",
+                Json::Number(i64::try_from(rows.partition_count).unwrap_or(i64::MAX)),
+            ),
+            (
+                "partitions_fetched",
+                Json::Number(i64::from(fetched_partitions)),
+            ),
+            ("row_emit_cap", Json::Number(page.limit.get() as i64)),
+            ("truncated", Json::Bool(completeness.truncated)),
+            ("page", Json::from_value(&page_evidence)),
+        ]),
+    );
+    envelope.data_source = "live";
+    envelope.warnings = projected.warnings;
+    let mut outcome = crate::Outcome {
+        status: CoreExitCode::Success,
+        body: Body::Envelope { envelope, format },
+    };
+    context.stamp(
+        &mut outcome,
+        "completed",
+        receipt,
+        warnings,
+        i64::try_from(returned_rows).unwrap_or(i64::MAX),
+    );
+    set_page_continuation(
+        &mut outcome,
+        context,
+        has_more.then_some(next_offset),
+        page.limit.get(),
+        options,
+    );
+    outcome
+}
+
+/// Replace the generic prefix lookup with the exact next (or retry) page.
+/// Preserve interpretation and observation controls across every continuation.
+fn set_page_continuation(
+    outcome: &mut crate::Outcome,
+    context: &ObservationContext<'_>,
+    next_offset: Option<u64>,
+    limit: usize,
+    options: &QueryHandleOptions,
+) {
+    let Body::Envelope { envelope, .. } = &mut outcome.body else {
+        return;
+    };
+    let handle = context.statement_handle;
+    let profile = &context.conn.profile;
+    let prefix = format!("franken-snowflake query fetch {handle} --profile {profile} --json");
+    envelope
+        .safe_next_commands
+        .retain(|command| command != &prefix);
+    if let Some(offset) = next_offset {
+        let mut command = format!(
+            "franken-snowflake query fetch {handle} --profile {profile} --offset {offset} --limit {limit} --wait-timeout {}",
+            context.wait_seconds,
+        );
+        for (enabled, flag) in [
+            (options.raw_cells, "--raw-cells"),
+            (options.require_live, "--require-live"),
+            (options.progress, "--progress"),
+        ] {
+            if enabled {
+                command.push(' ');
+                command.push_str(flag);
+            }
+        }
+        command.push_str(" --json");
+        envelope.safe_next_commands.insert(0, command);
     }
 }
 

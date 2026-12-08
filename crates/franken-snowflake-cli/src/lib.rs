@@ -301,6 +301,7 @@ struct QueryRunOptions {
 #[derive(Debug, Default)]
 struct QueryHandleOptions {
     limit: Option<String>,
+    offset: Option<String>,
     wait_timeout: Option<String>,
     raw_cells: bool,
     progress: bool,
@@ -639,9 +640,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.fetch",
-        invocation: "franken-snowflake query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json",
+        invocation: "franken-snowflake query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--offset <rows>] [--raw-cells] [--progress] --json",
         output_contract_id: "fsnow.query.fetch.v1",
-        description: "Retrieve an existing SQL API statement's results, including ordered batch children. GET-only; ending the local wait leaves the remote statement untouched. Original-format-dependent temporal and binary cells remain wire strings.",
+        description: "Retrieve an existing SQL API statement's results, including ordered batch children. An explicit --offset (including 0) fetches one bounded page of a single statement, skipping unrelated partitions and reporting the next offset. GET-only; ending the local wait leaves the remote statement untouched. Original-format-dependent temporal and binary cells remain wire strings.",
         read_only: true,
         provider_network: true,
         mutates_local_state: true,
@@ -1520,6 +1521,7 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                 status_only,
                 options: QueryHandleOptions {
                     limit: value_after(args, "--limit"),
+                    offset: value_after(args, "--offset"),
                     wait_timeout: value_after(args, "--wait-timeout"),
                     raw_cells: has_flag(args, "--raw-cells"),
                     progress: has_flag(args, "--progress"),
@@ -3649,7 +3651,13 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                         "limit",
                         "integer",
                         false,
-                        "Maximum rows per statement, 1..=100000 (--limit; default 1000)",
+                        "Maximum rows per statement or page, 1..=100000 (--limit; default 1000)",
+                    ),
+                    input(
+                        "offset",
+                        "integer",
+                        false,
+                        "Explicit zero-based row offset, 0..=9223372036854775807 (--offset); enables paging for one statement or batch child, including --offset 0 for the first page",
                     ),
                     input(
                         "raw_cells",
@@ -6546,6 +6554,9 @@ fn query_handle_dispatch(
     if let Err(error) = query_options::parse_limit(options.limit.as_deref()) {
         return failure(error);
     }
+    if let Err(error) = query_options::parse_fetch_offset(options.offset.as_deref()) {
+        return failure(error);
+    }
     let Some(ref profile_id) = profile else {
         return usage_error(
             format,
@@ -6619,6 +6630,7 @@ fn query_handle_live_dispatch(
                 json_object(vec![
                     ("wait_timeout", option_json(options.wait_timeout)),
                     ("limit", option_json(options.limit)),
+                    ("offset", option_json(options.offset)),
                     ("raw_cells", Json::Bool(options.raw_cells)),
                     ("progress", Json::Bool(options.progress)),
                     ("require_live", Json::Bool(options.require_live)),
@@ -7301,6 +7313,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--max-stage-refs"
             | "--name"
             | "--order-by"
+            | "--offset"
             | "--summarize"
             | "--out"
             | "--profile"
@@ -10430,6 +10443,65 @@ mod tests {
             assert_eq!(spec.output_contract_id, handle_command_ids(status_only).1);
         }
         Ok(())
+    }
+
+    #[test]
+    fn fetch_pages_parse_explicit_offsets_and_publish_them_only_for_fetch() -> Result<(), String> {
+        for raw in ["0", "100000", "9223372036854775807"] {
+            let invocation = parse_invocation(
+                [
+                    "query",
+                    "fetch",
+                    "h1",
+                    "--profile",
+                    "demo",
+                    "--offset",
+                    raw,
+                    "--limit",
+                    "25",
+                    "--json",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            let Command::QueryHandle { options, .. } = invocation.command else {
+                return Err("expected handle retrieval".to_owned());
+            };
+            assert_eq!(options.offset.as_deref(), Some(raw));
+            assert_eq!(options.limit.as_deref(), Some("25"));
+        }
+        let fetch = render_json(&input_schema_for("query.fetch"));
+        let status = render_json(&input_schema_for("query.status"));
+        assert!(fetch.contains(r#""offset""#));
+        assert!(!status.contains(r#""offset""#));
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_pages_reject_invalid_offsets_before_credentials() {
+        for raw in ["-1", "+1", "1.5", "1e3", "bad", "9223372036854775808"] {
+            let outcome = execute(vec![
+                "query".to_owned(),
+                "fetch".to_owned(),
+                "h1".to_owned(),
+                "--profile".to_owned(),
+                "fsnow-no-creds-pages".to_owned(),
+                format!("--offset={raw}"),
+                "--json".to_owned(),
+            ]);
+            assert_eq!(outcome.status.code(), 64, "{raw:?}");
+        }
+        for args in [
+            vec!["query", "fetch", "h1", "--offset"],
+            vec!["query", "fetch", "h1", "--offset="],
+            vec!["query", "status", "h1", "--offset", "0"],
+            vec!["query", "submit", "--sql", "SELECT 1", "--offset", "0"],
+        ] {
+            let outcome = execute(args.into_iter().map(str::to_owned).collect());
+            assert_eq!(outcome.status.code(), 64);
+        }
     }
 
     #[test]

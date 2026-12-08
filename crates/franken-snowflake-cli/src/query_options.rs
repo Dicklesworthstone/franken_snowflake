@@ -34,6 +34,25 @@ pub(crate) fn validate_statement_handle(handle: &str) -> Result<(), SnowflakeErr
     Ok(())
 }
 
+/// An explicit offset enables paging within one existing statement result.
+/// The signed bound matches Snowflake's row-count metadata and JSON contracts.
+pub(crate) fn parse_fetch_offset(raw: Option<&str>) -> Result<Option<u64>, SnowflakeError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !raw.is_empty()
+        && raw.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(offset) = raw.parse::<u64>()
+        && offset <= i64::MAX as u64
+    {
+        return Ok(Some(offset));
+    }
+    Err(SnowflakeError::new(
+        SnowflakeErrorCode::UsageError,
+        "--offset must be a non-negative integer from 0 to 9223372036854775807",
+    ))
+}
+
 /// A fresh observation deadline; it never changes the submitted SQL timeout.
 pub(crate) fn parse_wait_timeout(raw: Option<&str>) -> Result<u32, SnowflakeError> {
     match raw {
@@ -1055,6 +1074,40 @@ mod tests {
             assert!(validate_statement_handle(invalid).is_err(), "{invalid:?}");
         }
         assert!(validate_statement_handle(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn fetch_offset_distinguishes_an_explicit_first_page_and_rejects_invalid_values()
+    -> Result<(), String> {
+        assert_eq!(parse_fetch_offset(None).map_err(|error| error.message)?, None);
+        for (raw, expected) in [
+            ("0", 0),
+            ("100000", 100_000),
+            ("9223372036854775807", i64::MAX as u64),
+        ] {
+            assert_eq!(
+                parse_fetch_offset(Some(raw)).map_err(|error| error.message)?,
+                Some(expected)
+            );
+        }
+        for raw in [
+            "",
+            "-1",
+            "+1",
+            "1.5",
+            "1e3",
+            " 1",
+            "1 ",
+            "many",
+            "9223372036854775808",
+            "18446744073709551616",
+        ] {
+            assert!(
+                matches!(parse_fetch_offset(Some(raw)), Err(error) if error.code == SnowflakeErrorCode::UsageError),
+                "{raw:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

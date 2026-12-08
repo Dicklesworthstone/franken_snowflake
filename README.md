@@ -632,7 +632,7 @@ fsnow dataset profile events_daily --json
 | `fsnow query submit --dataset <id> [--entity <key>] [--from <date>] [--to <date>] [--select <columns>] [--filter <json>] [--limit <rows>] --json` | Submit a catalog dataset asynchronously with the same bound predicates, source authority, session overrides and SQL row limit as `query run --dataset`. The response and receipt identify the dataset and semantic plan |
 | `fsnow query write --profile <profile> --sql <sql> [--bindings-env <env-var>] [--dry-run \| --confirm <token>] --json` | Execute a mutation with optional typed positional parameters; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
 | `fsnow query --sql <sql> --profile <profile> --json` | Shorthand that maps to `query run` |
-| `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. No SQL submission or implicit remote cancellation |
+| `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--offset <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. Explicit `--offset` enables bounded pages of one statement or batch child. No SQL submission or implicit remote cancellation |
 | `fsnow query status <statement-handle> --profile <profile> [--wait-timeout <secs>] --json` | Make one status observation (plus at most one credential refresh/retry). Running is `ok:true`, `outcome_kind:partial_success`, `data.status:running`, exit 6; completed returns metadata without downloading further partitions |
 | `fsnow query cancel <statement-handle> --profile <profile> --json` | POST to the SQL API cancel endpoint for a statement handle with the profile's credentials (live feature) |
 
@@ -784,6 +784,31 @@ order under `data.statements[]`, with the row limit applied to each child.
 partitions. Its exit 6 means the statement was observed still running; the MCP
 `query_status` tool returns that observation as ordinary content. The companion
 MCP tool is `query_fetch`.
+
+For a large result, pass an explicit `--offset` to retrieve a page from one
+statement. Offsets are zero-based; start with `--offset 0`. The connector reads
+the original metadata and only the later partitions intersecting that page,
+without downloading preceding partitions or resubmitting SQL:
+
+```bash
+fsnow query fetch 01b2c3d4-0000-abcd-0000-000000000001 \
+  --profile demo-prod --offset 0 --limit 1000 --wait-timeout 120 --json
+```
+
+`data.page` reports `offset`, `limit`, `returned_rows`, `total_rows`,
+`has_more`, and `next_offset`. While `has_more` is true, use `next_offset`
+with the same statement handle, or run the exact continuation command in
+`safe_next_commands`. The continuation retains the page size, wait timeout,
+and raw-cell, progress, and live-data requirements. An offset at or beyond the result end returns an empty
+page successfully with `has_more: false` and `next_offset: null`.
+
+`truncated` describes whether this response contains the entire original
+result, so a final page can have `truncated: true` and `has_more: false`.
+Receipts preserve the page coordinates and distinguish rows returned from rows
+downloaded in boundary partitions. The same contract is available through
+MCP `query_fetch` using an integer `offset`; omitting it keeps the existing
+prefix or batch behavior. Page a batch's individual child handles, as a batch
+parent has no single ordered row sequence.
 
 `--wait-timeout` bounds this entire local observation, including batch children
 and partition downloads (default 60 seconds, range 1–86400). The profile's poll

@@ -342,7 +342,7 @@ mod fastmcp_surface {
         Integer {
             minimum: u64,
             maximum: u64,
-            default: u64,
+            default: Option<u64>,
         },
     }
 
@@ -745,7 +745,7 @@ mod fastmcp_surface {
                 },
                 Self::QueryFetch => ToolSpec {
                     name: "query_fetch",
-                    description: "Fetch an existing SQL API statement by handle using GET only, without submitting SQL or cancelling the statement. Wait within a bounded observation window and return typed rows, preserving temporal and binary cells as wire strings because original output formats are unknown (raw_cells keeps every cell as wire). Completed batch children appear in data.statements. Local cancellation or timeout stops observation only.",
+                    description: "Fetch an existing SQL API statement by handle using GET only, without submitting SQL or cancelling the statement. Wait within a bounded observation window and return typed rows, preserving temporal and binary cells as wire strings because original output formats are unknown (raw_cells keeps every cell as wire). Completed batch children appear in data.statements. Supply offset (including 0) to page one statement or batch child without downloading unrelated partitions; data.page returns has_more and next_offset. Omit offset to retain batch retrieval. Local cancellation or timeout stops observation only.",
                     open_world_hint: true,
                     read_only: true,
                     params: query_handle_params(true),
@@ -1308,10 +1308,16 @@ mod fastmcp_surface {
             params.extend([
                 ParamSpec::bounded_integer(
                     "limit",
-                    "Rows to emit per statement (1..100000, default 1000); stop subsequent partition fetches once the target is reached.",
+                    "Rows to emit per statement or page (1..100000, default 1000); stop subsequent partition fetches once the target is reached.",
                     1,
                     100_000,
                     1_000,
+                ),
+                ParamSpec::optional_integer(
+                    "offset",
+                    "Explicit zero-based row offset for one statement or batch child. Supply 0 for the first page; omit for the existing prefix/batch behavior. Follow data.page.next_offset while has_more is true.",
+                    0,
+                    i64::MAX as u64,
                 ),
                 ParamSpec::boolean(
                     "raw_cells",
@@ -1346,6 +1352,9 @@ mod fastmcp_surface {
         if verb == "fetch" {
             if let Some(limit) = optional_bounded_integer(arguments, "limit", 1, 100_000)? {
                 args.extend(["--limit".to_owned(), limit.to_string()]);
+            }
+            if let Some(offset) = optional_bounded_integer(arguments, "offset", 0, i64::MAX as u64)? {
+                args.extend(["--offset".to_owned(), offset.to_string()]);
             }
             for (key, flag) in [("raw_cells", "--raw-cells"), ("progress", "--progress")] {
                 if optional_bool(arguments, key)?.unwrap_or(false) {
@@ -2047,7 +2056,25 @@ mod fastmcp_surface {
                 kind: ParamKind::Integer {
                     minimum,
                     maximum,
-                    default,
+                    default: Some(default),
+                },
+            }
+        }
+
+        const fn optional_integer(
+            name: &'static str,
+            description: &'static str,
+            minimum: u64,
+            maximum: u64,
+        ) -> Self {
+            Self {
+                name,
+                description,
+                required: false,
+                kind: ParamKind::Integer {
+                    minimum,
+                    maximum,
+                    default: None,
                 },
             }
         }
@@ -2291,13 +2318,18 @@ mod fastmcp_surface {
                 minimum,
                 maximum,
                 default,
-            } => json!({
-                "type": "integer",
-                "description": param.description,
-                "minimum": minimum,
-                "maximum": maximum,
-                "default": default
-            }),
+            } => {
+                let mut schema = json!({
+                    "type": "integer",
+                    "description": param.description,
+                    "minimum": minimum,
+                    "maximum": maximum,
+                });
+                if let Some(default) = default {
+                    schema["default"] = json!(default);
+                }
+                schema
+            }
         }
     }
 
@@ -2757,6 +2789,55 @@ mod fastmcp_surface {
         }
 
         #[test]
+        fn fetch_pages_forward_explicit_zero_and_large_offsets_without_defaulting()
+        -> Result<(), String> {
+            for offset in [0_u64, 100_000, i64::MAX as u64] {
+                let args = ReadVerb::QueryFetch
+                    .cli_args(&json!({
+                        "statement_handle": "h1",
+                        "offset": offset,
+                        "limit": 25,
+                    }))
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(
+                    args,
+                    vec![
+                        "query".to_owned(),
+                        "fetch".to_owned(),
+                        "h1".to_owned(),
+                        "--limit".to_owned(),
+                        "25".to_owned(),
+                        "--offset".to_owned(),
+                        offset.to_string(),
+                        "--json".to_owned(),
+                    ]
+                );
+            }
+            let args = ReadVerb::QueryFetch
+                .cli_args(&json!({"statement_handle": "batch-parent"}))
+                .map_err(|error| error.to_string())?;
+            assert!(!args.iter().any(|arg| arg == "--offset"));
+            Ok(())
+        }
+
+        #[test]
+        fn fetch_pages_refuse_non_integer_negative_and_overflowing_offsets() {
+            for offset in [
+                json!(-1),
+                json!((i64::MAX as u64) + 1),
+                json!(1.5),
+                json!("1000"),
+                json!(true),
+                Value::Null,
+            ] {
+                let error = ReadVerb::QueryFetch
+                    .cli_args(&json!({"statement_handle": "h1", "offset": offset}))
+                    .expect_err("invalid page offset");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+            }
+        }
+
+        #[test]
         fn existing_handle_tools_refuse_invalid_bounds_and_execution_arguments() {
             for tool in [ReadVerb::QueryFetch, ReadVerb::QueryStatus] {
                 for arguments in [
@@ -2831,7 +2912,7 @@ mod fastmcp_surface {
                     .expect_err("invalid result limit");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
             }
-            for key in ["limit", "raw_cells", "progress"] {
+            for key in ["limit", "offset", "raw_cells", "progress"] {
                 let mut arguments = json!({"statement_handle": "h"});
                 arguments[key] = json!(true);
                 let error = ReadVerb::QueryStatus
@@ -2886,10 +2967,14 @@ mod fastmcp_surface {
                     assert_eq!(properties["limit"]["minimum"], 1);
                     assert_eq!(properties["limit"]["maximum"], 100000);
                     assert_eq!(properties["limit"]["default"], 1000);
+                    assert_eq!(properties["offset"]["type"], "integer");
+                    assert_eq!(properties["offset"]["minimum"], 0);
+                    assert_eq!(properties["offset"]["maximum"], json!(i64::MAX));
+                    assert!(properties["offset"].get("default").is_none());
                     assert_eq!(properties["raw_cells"]["type"], "boolean");
                     assert_eq!(properties["progress"]["type"], "boolean");
                 } else {
-                    for key in ["limit", "raw_cells", "progress"] {
+                    for key in ["limit", "offset", "raw_cells", "progress"] {
                         assert!(
                             properties.get(key).is_none(),
                             "status schema includes {key}"

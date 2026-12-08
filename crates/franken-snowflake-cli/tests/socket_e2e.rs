@@ -973,6 +973,368 @@ fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
     assert_passive_wire(&server.seen());
 }
 
+
+/// Explicit pages expose only the requested slice and continue against the
+/// same handle. Each invocation must fetch only its intersecting partitions.
+#[test]
+fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f221";
+    const LAST: &[u8] = br#"{"data":[["5","epsilon"]]}"#;
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_poll_of(HANDLE) {
+            return completed_multi(HANDLE);
+        }
+        if request.method == "GET" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}") {
+            return match request.query("partition") {
+                Some("1") => scenarios::gzip_partition(),
+                Some("2") => MockHttpResponse::json(200, LAST.to_vec()),
+                _ => not_found(),
+            };
+        }
+        not_found()
+    });
+    let h = Harness::new("handle-pages", &cert);
+    let args = [
+        "query",
+        "fetch",
+        HANDLE,
+        "--profile",
+        "sock",
+        "--offset",
+        "3",
+        "--limit",
+        "1",
+        "--wait-timeout",
+        "5",
+        "--raw-cells",
+        "--require-live",
+        "--progress",
+        "--json",
+    ];
+    let run = h.finish(
+        &args,
+        h.command(server.port, &args)
+            .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
+            .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
+            .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "invalid")
+            .output()
+            .expect("fetch middle page"),
+    );
+    assert_eq!(run.exit, 0, "{}", run.context());
+    assert_passive_handle_contract(&run, "fetch", HANDLE);
+    assert_eq!(run.envelope["data_source"], "live");
+    assert_eq!(run.envelope["data"]["rows"], serde_json::json!([["4", "delta"]]));
+    assert_eq!(run.envelope["data"]["row_encoding"], "jsonv2.wire");
+    assert_eq!(run.envelope["data"]["truncated"], true);
+    assert_eq!(run.envelope["data"]["fetched_rows"], 4);
+    assert_eq!(run.envelope["data"]["partitions_fetched"], 2);
+    assert_eq!(
+        run.envelope["data"]["page"],
+        serde_json::json!({
+            "offset": 3, "limit": 1, "returned_rows": 1, "total_rows": 5,
+            "has_more": true, "next_offset": 4,
+        })
+    );
+    assert_eq!(
+        run.envelope["budget_consumed"]["result_bytes"],
+        completed_multi(HANDLE).body.len() + scenarios::PARTITION_1_PLAIN.len()
+    );
+    let receipt = assert_observation_receipt(
+        &h,
+        server.port,
+        &run,
+        HANDLE,
+        "observed_completed",
+        "completed",
+    );
+    assert_eq!(receipt["extra"]["details"]["page"], run.envelope["data"]["page"]);
+    assert_eq!(receipt["result_completeness"]["returned_rows"], 1);
+    assert_eq!(receipt["result_completeness"]["fetched_rows"], 4);
+    assert_eq!(receipt["result_completeness"]["partitions_fetched"], 2);
+    assert_eq!(receipt["result_completeness"]["truncated"], true);
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].is_poll_of(HANDLE));
+    assert_eq!(seen[1].query("partition"), Some("1"));
+    assert_passive_wire(&seen);
+    assert!(!run.envelope["warnings"].to_string().contains("rows are a prefix"));
+    assert!(!run.envelope["warnings"].to_string().contains("COPY INTO"));
+
+    let continuation = run.envelope["safe_next_commands"][0]
+        .as_str()
+        .expect("next page command");
+    assert_eq!(
+        continuation,
+        format!(
+            "franken-snowflake query fetch {HANDLE} --profile sock --offset 4 --limit 1 --wait-timeout 5 --raw-cells --require-live --progress --json"
+        )
+    );
+    // Run the emitted command verbatim after removing only its executable name.
+    let next_args: Vec<&str> = continuation.split_whitespace().skip(1).collect();
+    let last = h.run(server.port, &next_args);
+    assert_eq!(last.exit, 0, "{}", last.context());
+    assert_passive_handle_contract(&last, "fetch", HANDLE);
+    assert_eq!(last.envelope["data"]["rows"], serde_json::json!([["5", "epsilon"]]));
+    assert_eq!(last.envelope["data"]["fetched_rows"], 3);
+    assert_eq!(last.envelope["data"]["partitions_fetched"], 2);
+    assert_eq!(last.envelope["data"]["truncated"], true, "earlier rows are omitted");
+    assert_eq!(
+        last.envelope["data"]["page"],
+        serde_json::json!({
+            "offset": 4, "limit": 1, "returned_rows": 1, "total_rows": 5,
+            "has_more": false, "next_offset": null,
+        })
+    );
+    let receipt = assert_observation_receipt(
+        &h,
+        server.port,
+        &last,
+        HANDLE,
+        "observed_completed",
+        "completed",
+    );
+    assert_eq!(receipt["extra"]["details"]["page"], last.envelope["data"]["page"]);
+    assert_eq!(receipt["result_completeness"]["fetched_rows"], 3);
+    assert!(
+        last.envelope["safe_next_commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .all(|command| !command.as_str().unwrap_or_default().contains("query fetch"))
+    );
+    let seen = server.seen();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert!(seen[2].is_poll_of(HANDLE));
+    assert_eq!(seen[3].query("partition"), Some("2"), "partition 1 is skipped");
+    assert_passive_wire(&seen);
+}
+
+/// Exhausted pages and empty results are successful observations. Their
+/// metadata GET is required, but no external partition is relevant.
+#[test]
+fn query_fetch_pages_return_empty_at_or_beyond_end_without_extra_gets() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f222";
+    for (offset, empty) in [
+        ("5", false),
+        ("9223372036854775807", false),
+        ("0", true),
+        ("7", true),
+    ] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_poll_of(HANDLE) {
+                if empty {
+                    result_set(HANDLE, &[("N", "FIXED", Some(9), Some(0))], &[])
+                } else {
+                    completed_multi(HANDLE)
+                }
+            } else {
+                not_found()
+            }
+        });
+        let h = Harness::new(&format!("handle-empty-page-{offset}-{empty}"), &cert);
+        let run = h.run(
+            server.port,
+            &[
+                "query", "fetch", HANDLE, "--profile", "sock",
+                "--offset", offset, "--limit", "2", "--json",
+            ],
+        );
+        assert_eq!(run.exit, 0, "{}", run.context());
+        assert_passive_handle_contract(&run, "fetch", HANDLE);
+        let page = &run.envelope["data"]["page"];
+        assert_eq!(page["offset"], offset.parse::<u64>().expect("fixture offset"));
+        assert_eq!(page["limit"], 2);
+        assert_eq!(page["returned_rows"], 0);
+        assert_eq!(page["total_rows"], if empty { 0 } else { 5 });
+        assert_eq!(page["has_more"], false);
+        assert!(page["next_offset"].is_null());
+        assert_eq!(run.envelope["data"]["rows"], serde_json::json!([]));
+        assert_eq!(run.envelope["data"]["fetched_rows"], if empty { 0 } else { 2 });
+        assert_eq!(run.envelope["data"]["truncated"], !empty);
+        let receipt = assert_observation_receipt(
+            &h,
+            server.port,
+            &run,
+            HANDLE,
+            "observed_completed",
+            "completed",
+        );
+        assert_eq!(receipt["extra"]["details"]["page"], *page);
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].is_poll_of(HANDLE));
+        assert_passive_wire(&seen);
+    }
+}
+
+/// Zero-row trailing partitions need no GET and do not make an otherwise
+/// complete page a truncated result.
+#[test]
+fn query_fetch_page_completeness_uses_rows_not_unneeded_empty_partitions() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f223";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_poll_of(HANDLE) {
+            let reply = result_set(
+                HANDLE,
+                &[("N", "FIXED", Some(9), Some(0))],
+                &[vec![Some("1")], vec![Some("2")]],
+            );
+            let mut body: serde_json::Value = serde_json::from_slice(&reply.body).expect("fixture");
+            body["resultSetMetaData"]["partitionInfo"]
+                .as_array_mut()
+                .expect("partitions")
+                .push(serde_json::json!({"rowCount": 0}));
+            json(200, &body)
+        } else {
+            not_found()
+        }
+    });
+    let h = Harness::new("handle-page-empty-partition", &cert);
+    let run = h.run(
+        server.port,
+        &[
+            "query", "fetch", HANDLE, "--profile", "sock",
+            "--offset", "0", "--limit", "2", "--json",
+        ],
+    );
+    assert_eq!(run.exit, 0, "{}", run.context());
+    assert_eq!(run.envelope["outcome_kind"], "success");
+    assert_eq!(run.envelope["data"]["rows"], serde_json::json!([[1], [2]]));
+    assert_eq!(run.envelope["data"]["partition_count"], 2);
+    assert_eq!(run.envelope["data"]["partitions_fetched"], 1);
+    assert_eq!(run.envelope["data"]["truncated"], false);
+    assert_eq!(run.envelope["data"]["page"]["has_more"], false);
+    let receipt = assert_observation_receipt(
+        &h,
+        server.port,
+        &run,
+        HANDLE,
+        "observed_completed",
+        "completed",
+    );
+    assert_eq!(receipt["result_completeness"]["truncated"], false);
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_passive_wire(&seen);
+}
+
+#[test]
+fn query_fetch_page_refuses_a_batch_parent_without_fetching_children() {
+    const PARENT: &str = "01b2c3d4-0000-0000-0000-00000000f224";
+    const CHILD: &str = "01b2c3d4-0000-0000-0000-00000000f225";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if request.is_poll_of(PARENT) {
+            completed_handle_batch(PARENT, &[CHILD])
+        } else {
+            not_found()
+        }
+    });
+    let h = Harness::new("handle-page-batch", &cert);
+    let run = h.run(
+        server.port,
+        &[
+            "query", "fetch", PARENT, "--profile", "sock",
+            "--offset", "0", "--limit", "1", "--json",
+        ],
+    );
+    assert_eq!(run.exit, 64, "{}", run.context());
+    assert_eq!(run.envelope["error"]["code"], "FSNOW-1002");
+    assert!(run.envelope["error"]["message"].as_str().expect("message").contains("child"));
+    assert_passive_handle_contract(&run, "fetch", PARENT);
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].is_poll_of(PARENT));
+    assert_passive_wire(&seen);
+}
+
+/// Page selection must retain the same observation deadline and aggregate byte
+/// cap as ordinary fetches, and an interrupted page must remain GET-only.
+#[test]
+fn query_fetch_page_bounds_preserve_retry_offset_and_never_cancel() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f226";
+    const LAST: &[u8] = br#"{"data":[["5","epsilon"]]}"#;
+    for timeout in [false, true] {
+        let cert = TestCert::mint();
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.is_poll_of(HANDLE) {
+                return completed_multi(HANDLE);
+            }
+            if request.method == "GET"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}")
+                && request.query("partition") == Some("2")
+            {
+                return if timeout {
+                    unanswered()
+                } else {
+                    MockHttpResponse::json(200, LAST.to_vec())
+                };
+            }
+            not_found()
+        });
+        let h = Harness::new(&format!("handle-page-bound-{timeout}"), &cert);
+        let wait_timeout = if timeout { "1" } else { "5" };
+        let args = [
+            "query",
+            "fetch",
+            HANDLE,
+            "--profile",
+            "sock",
+            "--offset",
+            "4",
+            "--limit",
+            "1",
+            "--wait-timeout",
+            wait_timeout,
+            "--json",
+        ];
+        let mut command = h.command(server.port, &args);
+        if !timeout {
+            command.env(
+                "FRANKEN_SNOWFLAKE_SOCK_MAX_RESULT_BYTES",
+                (completed_multi(HANDLE).body.len() + LAST.len() - 1).to_string(),
+            );
+        }
+        let start = Instant::now();
+        let run = h.finish(&args, command.output().expect("bounded page"));
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert_eq!(run.exit, if timeout { 5 } else { 2 }, "{}", run.context());
+        assert_eq!(run.envelope["ok"], false);
+        assert_eq!(
+            run.envelope["error"]["code"],
+            if timeout { "FSNOW-5004" } else { "FSNOW-3005" }
+        );
+        assert_passive_handle_contract(&run, "fetch", HANDLE);
+        assert_eq!(
+            run.envelope["safe_next_commands"][0],
+            format!(
+                "franken-snowflake query fetch {HANDLE} --profile sock --offset 4 --limit 1 --wait-timeout {wait_timeout} --json"
+            )
+        );
+        let receipt = assert_observation_receipt(
+            &h,
+            server.port,
+            &run,
+            HANDLE,
+            "observation_failed",
+            "unknown",
+        );
+        assert_eq!(
+            receipt["extra"]["details"]["requested_page"],
+            serde_json::json!({"offset": 4, "limit": 1})
+        );
+        assert!(run.envelope["data"].get("rows").is_none());
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].is_poll_of(HANDLE));
+        assert_eq!(seen[1].query("partition"), Some("2"));
+        assert_passive_wire(&seen);
+    }
+}
+
 /// An existing handle is enough to write a complete local artifact. These are
 /// real GETs, including a running response and a compressed partition, through
 /// the production binary; no SQL submission or warehouse probe is allowed.
