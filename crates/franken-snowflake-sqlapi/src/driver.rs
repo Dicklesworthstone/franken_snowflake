@@ -2466,7 +2466,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     format!(
                         "not submitted: resuming the suspended warehouse is billed a minute at \
                          least (~{} millionths of a credit), over the {}-millionth credit cap",
-                        quota.estimate(Duration::ZERO),
+                        quota.resume_minimum_microcredits(),
                         quota.max_microcredits
                     ),
                 ));
@@ -9948,7 +9948,7 @@ mod tests {
             // Resuming an X-Small warehouse bills ~16667 millionths at least.
             let quota = CostQuota {
                 microcredits_per_hour: 1_000_000,
-                max_microcredits: 1_000,
+                max_microcredits: 16_666,
                 resumes_warehouse: true,
             };
             let (outcome, _) = run_statement_with_stats(
@@ -9961,7 +9961,8 @@ mod tests {
             )
             .await;
             assert!(
-                matches!(&outcome, SnowflakeOutcome::Err(error) if error.code == SnowflakeErrorCode::SafetyLimitExceeded),
+                matches!(&outcome, SnowflakeOutcome::Err(error) if error.code == SnowflakeErrorCode::SafetyLimitExceeded
+                    && error.message.contains("16667")),
                 "{outcome:?}"
             );
             assert!(transport.auth_seen.borrow().is_empty(), "nothing was sent");

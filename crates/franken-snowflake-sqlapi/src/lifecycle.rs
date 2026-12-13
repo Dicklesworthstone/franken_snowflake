@@ -56,6 +56,8 @@ pub struct CostQuota {
 }
 
 impl CostQuota {
+    const NANOS_PER_HOUR: u128 = 3_600_000_000_000;
+
     /// How long the statement may execute before its estimate reaches the cap
     /// (`None` for a zero rate, which never does).
     #[must_use]
@@ -63,15 +65,18 @@ impl CostQuota {
         if self.microcredits_per_hour == 0 {
             return None;
         }
-        let millis =
-            u128::from(self.max_microcredits) * 3_600_000 / u128::from(self.microcredits_per_hour);
-        Some(Duration::from_millis(
-            u64::try_from(millis).unwrap_or(u64::MAX),
-        ))
+        // Keep sub-millisecond allowances. A large warehouse can consume a
+        // whole microcredit in less than a millisecond.
+        let nanos = u128::from(self.max_microcredits) * Self::NANOS_PER_HOUR
+            / u128::from(self.microcredits_per_hour);
+        Some(match u64::try_from(nanos / 1_000_000_000) {
+            Ok(seconds) => Duration::new(seconds, (nanos % 1_000_000_000) as u32),
+            Err(_) => Duration::MAX,
+        })
     }
 
-    /// Estimated microcredits for `execution`: the rate for that long, and at
-    /// least the resume minimum when this statement resumes the warehouse.
+    /// Estimated whole microcredits for `execution`, including the minimum
+    /// when this statement resumes the warehouse. Round down for display only.
     #[must_use]
     pub fn estimate(&self, execution: Duration) -> u64 {
         let billed = if self.resumes_warehouse {
@@ -79,14 +84,23 @@ impl CostQuota {
         } else {
             execution
         };
-        let micro = u128::from(self.microcredits_per_hour) * billed.as_millis() / 3_600_000;
+        // A product exceeding u128 already exceeds u64 after division.
+        let micro = u128::from(self.microcredits_per_hour).saturating_mul(billed.as_nanos())
+            / Self::NANOS_PER_HOUR;
         u64::try_from(micro).unwrap_or(u64::MAX)
+    }
+
+    /// Whole microcredits required to cover the minimum charge. Round
+    /// admission up so a fractional excess cannot disappear in the display.
+    pub(crate) fn resume_minimum_microcredits(&self) -> u64 {
+        let numerator = u128::from(self.microcredits_per_hour) * RESUME_BILLING_MINIMUM.as_nanos();
+        u64::try_from(numerator.div_ceil(Self::NANOS_PER_HOUR)).unwrap_or(u64::MAX)
     }
 
     /// Whether resuming the warehouse alone would exceed the cap.
     #[must_use]
     pub fn below_resume_minimum(&self) -> bool {
-        self.resumes_warehouse && self.estimate(Duration::ZERO) > self.max_microcredits
+        self.resumes_warehouse && self.resume_minimum_microcredits() > self.max_microcredits
     }
 }
 
@@ -1277,6 +1291,34 @@ mod tests {
         };
         assert_eq!(free.time_bound(), None);
         assert_eq!(free.estimate(Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn credit_admission_and_deadlines_do_not_round_to_display_units() {
+        let mut quota = CostQuota {
+            microcredits_per_hour: 1_000_000,
+            max_microcredits: 16_666,
+            resumes_warehouse: true,
+        };
+        assert!(quota.below_resume_minimum());
+        quota.max_microcredits = 16_667;
+        assert!(!quota.below_resume_minimum());
+        quota.microcredits_per_hour = 60 * quota.max_microcredits;
+        assert!(!quota.below_resume_minimum());
+        assert_eq!(quota.time_bound(), Some(RESUME_BILLING_MINIMUM));
+
+        quota.resumes_warehouse = false;
+        quota.microcredits_per_hour = 512_000_000;
+        quota.max_microcredits = 1;
+        assert_eq!(quota.time_bound(), Some(Duration::from_nanos(7_031)));
+        assert_eq!(quota.estimate(Duration::from_nanos(7_031)), 0);
+        assert_eq!(quota.estimate(Duration::from_nanos(7_032)), 1);
+
+        quota.max_microcredits = u64::MAX;
+        quota.microcredits_per_hour = 1;
+        assert_eq!(quota.time_bound(), Some(Duration::MAX));
+        quota.microcredits_per_hour = u64::MAX;
+        assert_eq!(quota.estimate(Duration::MAX), u64::MAX);
     }
 
     #[test]

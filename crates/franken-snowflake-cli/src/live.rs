@@ -11,8 +11,9 @@
 //! - writes a content-addressed (BLAKE3) receipt, partition evidence, and an
 //!   append-only audit event to the local store, and puts the receipt hash on
 //!   the envelope (a store failure is a warning, never a fabricated hash);
-//! - caps the rows it *emits* (default [`ROW_EMIT_CAP`], `--limit` overrides)
-//!   with an explicit `truncated` flag.
+//! - caps the rows it *emits* (the manifest default for dataset reads,
+//!   [`ROW_EMIT_CAP`] for raw reads, or an explicit `--limit`) with a
+//!   `truncated` flag.
 //!
 //! Provenance and safety contract:
 //! - a missing credential env handle is a typed error (exit 3), never a silent
@@ -946,6 +947,26 @@ pub fn run_dataset_query_outcome(
             error,
         )
     };
+    // The planner already applied the manifest default and interactive
+    // ceiling. Use that bound for SQL LIMIT, partition fetches, emitted
+    // rows and the receipt. Only raw queries default to ROW_EMIT_CAP here.
+    let emit_cap = match usize::try_from(planned.plan.guardrails.result_row_cap) {
+        Ok(cap @ 1..=MAX_ROW_EMIT_CAP) => cap,
+        _ => {
+            return fail(&SnowflakeError::new(
+                SnowflakeErrorCode::RowCapExceeded,
+                format!("dataset result limit must be 1..={MAX_ROW_EMIT_CAP} rows"),
+            ));
+        }
+    };
+    if let Some(limit) = &options.limit
+        && spec.limit.as_ref() != Some(limit)
+    {
+        return fail(&SnowflakeError::new(
+            SnowflakeErrorCode::UsageError,
+            "query run --limit must match the dataset plan's explicit limit",
+        ));
+    }
     let manifest = &planned.dataset.manifest;
     let mut conn = match LiveConn::resolve(&profile, &planned.settings.session) {
         Ok(conn) => conn.with_progress(options.progress),
@@ -960,7 +981,10 @@ pub fn run_dataset_query_outcome(
     if let Err(error) = conn.require_catalog_target(&manifest.provenance.profile_fingerprint) {
         return fail(&error);
     }
-    let request_options = QueryRequestOptions::for_dataset(&planned.plan);
+    let request_options = QueryRequestOptions {
+        row_cap: Some(emit_cap),
+        ..QueryRequestOptions::for_dataset(&planned.plan)
+    };
     let rows = match execute(&conn, &planned.plan.sql, request_options) {
         Ok(rows) => {
             if let Err(error) = enforce_require_live(options.require_live, DataSource::Live) {
@@ -978,10 +1002,6 @@ pub fn run_dataset_query_outcome(
                 &error,
             );
         }
-    };
-    let emit_cap = match parse_limit(options.limit.as_deref()) {
-        Ok(cap) => cap,
-        Err(error) => return fail(&error),
     };
     let (receipt_hash, warnings) = record_receipt_with_result(
         "query.run",
@@ -5416,12 +5436,15 @@ const CREDIT_TABLE_URL: &str = "https://www.snowflake.com/legal-files/CreditCons
 /// published per-size rate; any other warehouse is refused with the profile
 /// variable that states the rate.
 fn warehouse_rate(conn: &LiveConn) -> Result<(u64, bool), SnowflakeError> {
-    let quoted = conn
-        .warehouse
-        .strip_prefix('"')
-        .and_then(|name| name.strip_suffix('"'));
-    let wanted = quoted.map_or_else(|| conn.warehouse.clone(), |name| name.replace("\"\"", "\""));
-    let sql = format!("SHOW WAREHOUSES LIKE '{}'", wanted.replace('\'', "''"));
+    // SQL API session fields are the exact SHOW names. LIKE is only a
+    // case-insensitive prefilter where '%' and '_' can match other names.
+    // Consulted 2026-12-13 UTC:
+    // https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests
+    // https://docs.snowflake.com/en/sql-reference/sql/show-warehouses
+    // https://docs.snowflake.com/en/sql-reference/data-types-text
+    let wanted = conn.warehouse.as_str();
+    let pattern = wanted.replace('\\', "\\\\").replace('\'', "''");
+    let sql = format!("SHOW WAREHOUSES LIKE '{pattern}'");
     let request = build_request(conn, &sql, QueryRequestOptions::default());
     let listed = into_request_rows(drive_request(
         conn,
@@ -5447,27 +5470,24 @@ fn warehouse_rate(conn: &LiveConn) -> Result<(u64, bool), SnowflakeError> {
     let cell = |row: &Vec<Option<String>>, at: Option<usize>| {
         at.and_then(|at| row.get(at)).and_then(|cell| cell.clone())
     };
-    let row = listed
-        .rows
-        .iter()
-        .find(|row| {
-            cell(row, name_at).is_some_and(|name| {
-                if quoted.is_some() {
-                    name == wanted
-                } else {
-                    name.eq_ignore_ascii_case(&wanted)
-                }
-            })
-        })
-        .ok_or_else(|| {
-            SnowflakeError::new(
-                SnowflakeErrorCode::ProfileInvalid,
-                format!(
-                    "MAX_CREDITS needs the warehouse's credit rate, and SHOW WAREHOUSES does not list {} for this role",
-                    conn.warehouse
-                ),
-            )
-        })?;
+    let mut matches = listed.rows.iter().filter(|row| {
+        name_at
+            .and_then(|index| row.get(index))
+            .and_then(Option::as_deref)
+            == Some(wanted)
+    });
+    let row = matches.next().ok_or_else(|| {
+        SnowflakeError::new(
+            SnowflakeErrorCode::ProfileInvalid,
+            "MAX_CREDITS requires an exact warehouse name. Check the configured name and case against SHOW WAREHOUSES for this role.",
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(SnowflakeError::new(
+            SnowflakeErrorCode::ProfileInvalid,
+            "MAX_CREDITS cannot choose a rate from duplicate warehouse names in SHOW WAREHOUSES",
+        ));
+    }
     warehouse_row_rate(
         cell(row, type_at).as_deref(),
         cell(row, size_at).as_deref(),
@@ -8352,6 +8372,8 @@ mod tests {
         assert_eq!(run["ok"], true, "{run}");
         assert_eq!(run["data_source"], "live");
         assert_eq!(run["data"]["row_count"], 1, "{run}");
+        assert_eq!(run["data"]["row_emit_cap"], 10);
+        assert_eq!(run_script.row_caps(), vec![Some(10)]);
         let submitted = run_script.submitted();
         assert_eq!(submitted.len(), 1);
         let json = request_json(&submitted[0]);
@@ -8391,6 +8413,65 @@ mod tests {
             "{profile}"
         );
         assert_eq!(profile_script.submitted().len(), 1);
+    }
+
+    #[test]
+    fn dataset_run_applies_one_limit_to_sql_partitions_and_receipt() -> Result<(), String> {
+        let profile = "dataset_run_cap";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "dataset-cap-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .ok_or("missing scanned dataset")?;
+        let script = install(
+            profile,
+            None,
+            None,
+            vec![Ok(capped_prefix("01b2c3d4-0000-0000-0000-00000000ab20")?)],
+        );
+        let run = |limit: &str, option_limit: &str| {
+            envelope(run_dataset_query_outcome(
+                OutputFormat::Json,
+                "dataset-cap-run".to_owned(),
+                crate::dataset_mode::DatasetQuerySpec {
+                    dataset_id: dataset_id.to_owned(),
+                    select: vec!["VALUE".to_owned()],
+                    limit: Some(limit.to_owned()),
+                    ..Default::default()
+                },
+                &QueryRunOptions {
+                    limit: Some(option_limit.to_owned()),
+                    ..Default::default()
+                },
+            ))
+        };
+        // A conflicting embedded option or oversized semantic limit must
+        // never start a query and then fail while formatting its results.
+        for (limit, option_limit) in [("2", "1"), ("2", "0"), ("10001", "10001")] {
+            let refused = run(limit, option_limit);
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert!(script.submitted().is_empty());
+        }
+
+        // Even if a response advertises more than the bound SQL LIMIT,
+        // enforce that bound locally and preserve the partial-result evidence.
+        let result = run("2", "2");
+        assert_eq!(script.row_caps(), vec![Some(2)]);
+        let request = request_json(&script.submitted()[0]);
+        assert_eq!(request["bindings"]["1"]["value"], "2");
+        assert_eq!(result["data"]["guardrails"]["result_row_cap"], 2);
+        assert_eq!(result["data"]["row_emit_cap"], 2);
+        assert_eq!(result["outcome_kind"], "partial_success");
+        assert_result_receipt(&result, "partial_success", 2, 1, 2)?;
+        Ok(())
     }
 
     #[test]
@@ -9414,6 +9495,38 @@ mod tests {
             "{fields:?}"
         );
 
+        // An interactive manifest default can exceed the raw-query default.
+        // All rows within the planned bound must reach the caller and receipt.
+        use_overlay(&format!(
+            "[[datasets]]\nid = \"{dataset_id}\"\ndefault_limit = 1500\n"
+        ));
+        let script = install(
+            "overlay_profile",
+            None,
+            None,
+            vec![Ok(completed(
+                "01b2c3d4-0000-0000-0000-00000000cd03",
+                &[("ACCOUNT_REF", "TEXT")],
+                &vec![vec![Some("customer")]; 1_500],
+            ))],
+        );
+        let run = envelope(run_dataset_query_outcome(
+            OutputFormat::Json,
+            "overlay-default-limit".to_owned(),
+            crate::dataset_mode::DatasetQuerySpec {
+                dataset_id: dataset_id.clone(),
+                select: vec!["ACCOUNT_REF".to_owned()],
+                ..Default::default()
+            },
+            &QueryRunOptions::default(),
+        ));
+        assert_eq!(run["data"]["bindings"]["1"]["value"], "1500");
+        assert_eq!(script.row_caps(), vec![Some(1_500)]);
+        assert_eq!(run["data"]["row_emit_cap"], 1_500);
+        assert_eq!(run["data"]["rows"].as_array().map(Vec::len), Some(1_500));
+        assert_eq!(run["outcome_kind"], "success");
+        assert_result_receipt(&run, "success", 1_500, 1, 1).expect("complete dataset receipt");
+
         // A column the dataset does not have: refused, with a suggestion.
         use_overlay(
             "[[datasets]]\nid = \"DATASET\"\n\n[[datasets.fields]]\ncolumn = \"LOADED\"\nrole = \"time_index\"\n"
@@ -9923,6 +10036,41 @@ mod tests {
         ] {
             assert_eq!(parse_microcredits(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn rate_probe_uses_the_exact_api_name_and_refuses_ambiguous_results() -> Result<(), String> {
+        let columns = [("name", "text"), ("state", "text"), ("size", "text")];
+        let other = vec![Some("Wh_Test"), Some("STARTED"), Some("X-Small")];
+        let exact = vec![Some("WH_TEST"), Some("SUSPENDED"), Some("Large")];
+        let listing = |rows: &[Vec<Option<&str>>]| Ok(completed("rate", &columns, rows));
+        let script = install(
+            "rate",
+            None,
+            None,
+            vec![
+                listing(&[other.clone(), exact.clone()]),
+                listing(&[other]),
+                listing(&[exact.clone(), exact]),
+                listing(&[vec![Some(r#"A\'B"#), Some("STARTED"), Some("Small")]]),
+            ],
+        );
+        let mut conn = test_support::scripted_conn("rate", &SessionOverrides::default())
+            .ok_or("missing rate fixture")?;
+        assert_eq!(warehouse_rate(&conn).ok(), Some((8_000_000, true)));
+        for _ in 0..2 {
+            assert_eq!(
+                warehouse_rate(&conn).err().map(|error| error.code),
+                Some(SnowflakeErrorCode::ProfileInvalid)
+            );
+        }
+        conn.warehouse = r#"A\'B"#.to_owned();
+        assert_eq!(warehouse_rate(&conn).ok(), Some((2_000_000, false)));
+        assert_eq!(
+            script.submitted()[3].statement,
+            r#"SHOW WAREHOUSES LIKE 'A\\''B'"#
+        );
+        Ok(())
     }
 
     #[test]
