@@ -424,18 +424,16 @@ pub async fn run_statement_with_auth<T: StatementTransport, A: AuthProvider>(
     params: SubmitQueryParams,
     poll_plan: PollPlan,
 ) -> (StatementOutcome, DriverStats) {
-    let mut stats = DriverStats::default();
-    let outcome = drive(
+    run_statement_hooked(
         cx,
         client,
         auth,
-        Start::Submit { request, params },
+        request,
+        params,
         poll_plan,
-        &mut stats,
         StatementHooks::default(),
     )
-    .await;
-    (outcome, stats)
+    .await
 }
 
 /// Receives a statement's rows in partition order while it streams
@@ -660,7 +658,11 @@ pub async fn run_statement_hooked<T: StatementTransport, A: AuthProvider>(
         cx,
         client,
         auth,
-        Start::Submit { request, params },
+        Start::Submit {
+            request,
+            params,
+            require_batch: false,
+        },
         poll_plan,
         &mut stats,
         hooks,
@@ -725,19 +727,7 @@ pub async fn fetch_statement_page<T: StatementTransport, A: AuthProvider>(
         Some(page),
     )
     .await;
-    let outcome = match outcome {
-        SnowflakeOutcome::Ok(done) if done.result_set.is_multi_statement() => {
-            SnowflakeOutcome::err(SnowflakeError::new(
-                SnowflakeErrorCode::UsageError,
-                "a row offset addresses one result; use query status to list the batch's child handles and fetch a child",
-            ))
-        }
-        SnowflakeOutcome::Ok(done) => SnowflakeOutcome::ok(page.take(done)),
-        SnowflakeOutcome::Err(error) => SnowflakeOutcome::err(error),
-        SnowflakeOutcome::Cancelled(reason) => SnowflakeOutcome::cancelled(reason),
-        SnowflakeOutcome::Panicked(payload) => SnowflakeOutcome::panicked(payload),
-    };
-    (outcome, stats)
+    (outcome.map(|done| page.take(done)), stats)
 }
 
 async fn fetch_single_observation<T: StatementTransport, A: AuthProvider>(
@@ -1029,11 +1019,13 @@ async fn check_statement_status<T: StatementTransport, A: AuthProvider>(
     }
 }
 
-fn checked_completed_status(result_set: ResultSet) -> SnowflakeOutcome<StatementStatus> {
-    match validated_child_handles(&result_set, None, false) {
-        Ok(_) => SnowflakeOutcome::ok(StatementStatus::Completed(result_set)),
-        Err(error) => SnowflakeOutcome::err(error),
+fn checked_completed_status(mut result_set: ResultSet) -> SnowflakeOutcome<StatementStatus> {
+    if let Err(error) = ResultShape::Either.validate(&result_set) {
+        return SnowflakeOutcome::err(error);
     }
+    // A batch's status row is materialized even in raw-buffer mode.
+    result_set.data.clear();
+    SnowflakeOutcome::ok(StatementStatus::Completed(result_set))
 }
 
 /// Convert a capability-narrowed `Cx<Caps>` into an owned `Cx` whose runtime
@@ -1201,12 +1193,7 @@ fn validate_handoff_request(
     }
     let lexed = sql_lexer::lex(&request.statement);
     let count = lexed.statement_count();
-    let mut configured = request
-        .parameters
-        .iter()
-        .flat_map(|parameters| parameters.iter())
-        .filter(|(key, _)| key.eq_ignore_ascii_case("MULTI_STATEMENT_COUNT"))
-        .map(|(_, value)| value.as_str());
+    let mut configured = configured_statement_counts(request);
     if lexed.has_empty_statement()
         || configured.next().unwrap_or("1") != count.to_string()
         || configured.next().is_some()
@@ -1333,8 +1320,7 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
         }
     };
     if let StatementSubmission::Completed(result) = &mut result {
-        let expected_children = if count > 1 { count } else { 0 };
-        if let Err(error) = validated_child_handles(result, Some(expected_children), count > 1) {
+        if let Err(error) = ResultShape::counted(count).validate(result) {
             guard.finish();
             return SnowflakeOutcome::err(error);
         }
@@ -1441,25 +1427,19 @@ pub async fn run_multi_statement_hooked<T: StatementTransport, A: AuthProvider>(
     poll_plan: PollPlan,
     observer: Option<&mut dyn DriverObserver>,
 ) -> (SnowflakeOutcome<MultiStatementResult>, DriverStats) {
-    // The CLI pins this count to the number of parsed statements. A zero
-    // parameter is Snowflake's variable-count mode for library callers.
-    let expected_count = request
-        .parameters
-        .as_ref()
-        .and_then(|params| params.get("MULTI_STATEMENT_COUNT"))
-        .and_then(|count| count.parse::<usize>().ok())
-        .filter(|count| *count > 0);
     let mut stats = stats_for_plan(poll_plan);
     let outcome = run_statement_results(
         cx,
         client,
         auth,
-        Start::Submit { request, params },
+        Start::Submit {
+            request,
+            params,
+            require_batch: true,
+        },
         poll_plan,
         &mut stats,
         observer,
-        expected_count,
-        true,
     )
     .await;
     (outcome, stats)
@@ -1501,8 +1481,6 @@ pub async fn fetch_statement_results_hooked<T: StatementTransport, A: AuthProvid
             poll_plan,
             &mut stats,
             observer,
-            None,
-            false,
         ),
     )
     .await;
@@ -1510,7 +1488,6 @@ pub async fn fetch_statement_results_hooked<T: StatementTransport, A: AuthProvid
     (outcome, stats)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_statement_results<T: StatementTransport, A: AuthProvider>(
     cx: &Cx,
     client: &T,
@@ -1519,8 +1496,6 @@ async fn run_statement_results<T: StatementTransport, A: AuthProvider>(
     poll_plan: PollPlan,
     stats: &mut DriverStats,
     mut observer: Option<&mut dyn DriverObserver>,
-    expected_count: Option<usize>,
-    require_batch: bool,
 ) -> SnowflakeOutcome<MultiStatementResult> {
     let owns_statement = start.owns_statement();
     let observation_started = start.observation_started();
@@ -1545,10 +1520,12 @@ async fn run_statement_results<T: StatementTransport, A: AuthProvider>(
         SnowflakeOutcome::Cancelled(reason) => return SnowflakeOutcome::cancelled(reason),
         SnowflakeOutcome::Panicked(payload) => return SnowflakeOutcome::panicked(payload),
     };
-    let handles = match validated_child_handles(&parent.result_set, expected_count, require_batch) {
-        Ok(handles) => handles,
-        Err(error) => return SnowflakeOutcome::err(error),
-    };
+    // The driver checks the full inventory before it reports inline progress.
+    let handles = parent
+        .result_set
+        .statement_handles
+        .as_deref()
+        .unwrap_or_default();
     // Snowflake completes the parent after executing the entire SQL batch.
     // Child GETs read its results. Include their poll and partition counts in
     // diagnostics, but keep the parent's execution time for the cost receipt.
@@ -1589,34 +1566,103 @@ async fn run_statement_results<T: StatementTransport, A: AuthProvider>(
     SnowflakeOutcome::ok(MultiStatementResult { parent, statements })
 }
 
-/// Validate the entire batch inventory before exposing it or fetching a child.
-fn validated_child_handles(
-    result_set: &ResultSet,
-    expected_count: Option<usize>,
-    require_batch: bool,
-) -> Result<&[StatementHandle], SnowflakeError> {
-    let handles = result_set.statement_handles.as_deref().unwrap_or_default();
-    let invalid = if handles.is_empty() && require_batch {
-        Some("the SQL API answered a multi-statement request without statementHandles")
-    } else if expected_count.is_some_and(|count| count != handles.len()) {
-        Some("the number of child statement handles does not match MULTI_STATEMENT_COUNT")
-    } else {
-        let mut seen = std::collections::HashSet::with_capacity(handles.len());
-        handles
-            .iter()
-            .any(|handle| {
-                !valid_statement_handle(handle)
-                    || handle == &result_set.statement_handle
-                    || !seen.insert(handle)
-            })
-            .then_some("invalid or repeated child identity in the multi-statement response")
-    };
-    match invalid {
-        Some(message) => Err(SnowflakeError::new(
-            SnowflakeErrorCode::UpstreamError,
-            message,
-        )),
-        None => Ok(handles),
+fn configured_statement_counts(request: &SubmitStatementRequest) -> impl Iterator<Item = &str> {
+    request
+        .parameters
+        .iter()
+        .flat_map(|parameters| parameters.iter())
+        .filter(|(key, _)| key.eq_ignore_ascii_case("MULTI_STATEMENT_COUNT"))
+        .map(|(_, value)| value.as_str())
+}
+
+/// A batch parent carries a status row instead of query data. The lifecycle
+/// permits different metadata for that row, so only accept it where a parent
+/// is legal. Children are always individual results.
+#[derive(Clone, Copy)]
+enum ResultShape {
+    Single,
+    Batch(Option<usize>),
+    Either,
+    Page,
+}
+
+impl ResultShape {
+    fn counted(count: usize) -> Self {
+        match count {
+            0 => Self::Either,
+            1 => Self::Single,
+            n => Self::Batch(Some(n)),
+        }
+    }
+
+    fn for_start(start: &Start) -> Result<Self, SnowflakeError> {
+        match start {
+            Start::CompletedChild { .. } => Ok(Self::Single),
+            Start::Observe { page: Some(_), .. } => Ok(Self::Page),
+            Start::Observe { page: None, .. } => Ok(Self::Either),
+            Start::Submit {
+                request,
+                require_batch,
+                ..
+            } => {
+                // MULTI_STATEMENT_COUNT defaults to 1. A zero allows a variable
+                // count. The aggregate API always needs a parent with children.
+                let mut counts = configured_statement_counts(request);
+                let count = counts.next().map(str::parse::<usize>).transpose();
+                match (count, counts.next()) {
+                    (Ok(None | Some(0)), None) if *require_batch => Ok(Self::Batch(None)),
+                    (Ok(Some(1)), None) if *require_batch => Err(SnowflakeError::new(
+                        SnowflakeErrorCode::UsageError,
+                        "multi-statement execution cannot request a single result",
+                    )),
+                    (Ok(count), None) => Ok(Self::counted(count.unwrap_or(1))),
+                    _ => Err(SnowflakeError::new(
+                        SnowflakeErrorCode::UsageError,
+                        "expected one nonnegative MULTI_STATEMENT_COUNT",
+                    )),
+                }
+            }
+        }
+    }
+
+    fn validate(self, result_set: &ResultSet) -> Result<(), SnowflakeError> {
+        let handles = result_set.statement_handles.as_deref().unwrap_or_default();
+        let invalid = match self {
+            Self::Single if !handles.is_empty() => {
+                Some("the SQL API returned a batch for a single statement")
+            }
+            Self::Batch(_) if handles.is_empty() => {
+                Some("the SQL API answered a multi-statement request without statementHandles")
+            }
+            Self::Batch(Some(count)) if count != handles.len() => {
+                Some("the number of child statement handles does not match MULTI_STATEMENT_COUNT")
+            }
+            _ if handles.is_empty() => return Ok(()),
+            _ => {
+                let mut seen = std::collections::HashSet::with_capacity(handles.len());
+                handles
+                    .iter()
+                    .any(|handle| {
+                        !valid_statement_handle(handle)
+                            || handle == &result_set.statement_handle
+                            || !seen.insert(handle)
+                    })
+                    .then_some("invalid or repeated child identity in the multi-statement response")
+            }
+        };
+        if let Some(message) = invalid {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                message,
+            ));
+        }
+        if matches!(self, Self::Page) {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::UsageError,
+                "a row offset addresses one result; use query status to list the batch's child handles and fetch a child",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1626,6 +1672,7 @@ enum Start {
     Submit {
         request: SubmitStatementRequest,
         params: SubmitQueryParams,
+        require_batch: bool,
     },
     /// Observe an existing handle, which may still be running. This does not
     /// grant authority to submit SQL or cancel the remote statement.
@@ -1674,21 +1721,23 @@ fn notify(observer: &mut Option<&mut dyn DriverObserver>, event: DriverEvent) {
     }
 }
 
-/// Record the inline rows after the machine has validated a submit/poll
-/// response, before streaming drains them or the row cap ends the run. The
-/// server's total row count is not a received-row count for a partial result.
-fn notify_inline_partition(
+/// Check the inventory on the first terminal response, before reporting any
+/// result progress, calling a sink, or scheduling a partition or child GET.
+/// The server's total row count is not a received-row count for a partial result.
+fn accept_inline_partition(
     observer: &mut Option<&mut dyn DriverObserver>,
     progress: &Progress,
     machine: &StatementMachine,
     body_bytes: usize,
-) {
+    shape: ResultShape,
+) -> Result<(), SnowflakeError> {
     let result_set = match progress {
         Progress::Complete(done) => Some(&done.result_set),
         Progress::FetchPartition { .. } => machine.result_set(),
         Progress::PollAgain(_) | Progress::TimedOut(_) | Progress::Failed(_) => None,
     };
-    if result_set.is_some() {
+    if let Some(result_set) = result_set {
+        shape.validate(result_set)?;
         notify(
             observer,
             DriverEvent::PartitionFetched {
@@ -1698,6 +1747,7 @@ fn notify_inline_partition(
             },
         );
     }
+    Ok(())
 }
 
 fn progress_handle(progress: &Progress) -> Option<String> {
@@ -2332,6 +2382,10 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
         mut sink,
         mut observer,
     } = hooks;
+    let shape = match ResultShape::for_start(&start) {
+        Ok(shape) => shape,
+        Err(error) => return SnowflakeOutcome::err(error),
+    };
     if let Start::Observe { handle, .. } = &start {
         notify(
             &mut observer,
@@ -2403,7 +2457,9 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
             poll_now = true;
             Progress::PollAgain(handle)
         }
-        Start::Submit { request, params } => {
+        Start::Submit {
+            request, params, ..
+        } => {
             if let Some(quota) = cost_quota.filter(CostQuota::below_resume_minimum) {
                 return SnowflakeOutcome::err(SnowflakeError::new(
                     SnowflakeErrorCode::SafetyLimitExceeded,
@@ -2453,8 +2509,12 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 running: matches!(progress, Progress::PollAgain(_)),
             },
         );
-        if submit_interruption.is_none() {
-            notify_inline_partition(&mut observer, &progress, &machine, body_bytes);
+        if submit_interruption.is_none()
+            && let Err(error) =
+                accept_inline_partition(&mut observer, &progress, &machine, body_bytes, shape)
+        {
+            guard.finish();
+            return SnowflakeOutcome::err(error);
         }
     }
 
@@ -2710,7 +2770,18 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     guard.finish();
                     return SnowflakeOutcome::cancelled(reason);
                 }
-                notify_inline_partition(&mut observer, &progress, &machine, response.body.len());
+                if let Err(error) = accept_inline_partition(
+                    &mut observer,
+                    &progress,
+                    &machine,
+                    response.body.len(),
+                    shape,
+                ) {
+                    // The matching handle is terminal. Never cancel any of
+                    // the untrusted children in a rejected inventory.
+                    guard.finish();
+                    return SnowflakeOutcome::err(error);
+                }
             }
             Progress::FetchPartition { handle, partition } => {
                 if cx.checkpoint().is_err() {
@@ -4099,6 +4170,10 @@ mod tests {
                     response_for_handle(RESP_200_SINGLE, &fixture_handle()),
                 ),
                 (StatusClass::Completed, multi_partition_body(1, &[1, 1])),
+                (
+                    StatusClass::Completed,
+                    response_for_handle(&multi_parent(&["first", "second"]), &fixture_handle()),
+                ),
             ] {
                 let length = body.len() as u64;
                 let transport = passive_transport(vec![Scripted::Ok(status, body)]);
@@ -4610,6 +4685,193 @@ mod tests {
                 assert_eq!(stats.polls, 1);
                 assert_eq!(transport.polled.borrow().as_slice(), [PARENT]);
                 assert_no_statement_mutation(&transport);
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_batch_responses_never_reach_progress_or_either_sink() {
+        asupersync::test_utils::run_test(|| async {
+            for raw in [false, true] {
+                for (passive, pending, children) in [
+                    (false, false, ["a", "b"]),
+                    (false, true, ["a", "b"]),
+                    (true, true, ["a", "a"]),
+                    (true, true, ["a", "bad/handle"]),
+                ] {
+                    let result = Scripted::Ok(
+                        StatusClass::Completed,
+                        response_for_handle(&multi_parent(&children), &fixture_handle()),
+                    );
+                    let transport = if passive {
+                        passive_transport(vec![result])
+                    } else if pending {
+                        let transport = FakeTransport::new(Scripted::Ok(
+                            StatusClass::Running,
+                            RESP_202.to_vec(),
+                        ));
+                        transport.polls.borrow_mut().push(result);
+                        transport
+                    } else {
+                        FakeTransport::new(result)
+                    };
+                    let mut observer = CollectingObserver::default();
+                    let mut sink = IntegritySink {
+                        raw,
+                        batches: Vec::new(),
+                    };
+                    let hooks = StatementHooks {
+                        sink: Some(&mut sink),
+                        observer: Some(&mut observer),
+                    };
+                    let cx = Cx::for_testing();
+                    let (outcome, stats) = if passive {
+                        fetch_statement_hooked(
+                            &cx,
+                            &transport,
+                            &mut fake_auth(),
+                            fixture_handle(),
+                            fast_poll_plan(1),
+                            hooks,
+                        )
+                        .await
+                    } else {
+                        run_statement_hooked(
+                            &cx,
+                            &transport,
+                            &mut fake_auth(),
+                            SubmitStatementRequest::new("select 1"),
+                            SubmitQueryParams::default(),
+                            fast_poll_plan(1),
+                            hooks,
+                        )
+                        .await
+                    };
+                    assert!(matches!(outcome, SnowflakeOutcome::Err(error)
+                        if error.code == SnowflakeErrorCode::UpstreamError
+                            && !error.message.contains("bad/handle")));
+                    assert_eq!(stats.polls, u32::from(pending));
+                    assert!(sink.batches.is_empty());
+                    assert!(observer.0.iter().all(|event| !matches!(
+                        event,
+                        DriverEvent::PartitionFetched { .. } | DriverEvent::Completed { .. }
+                    )));
+                    if passive {
+                        assert_no_statement_mutation(&transport);
+                    }
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                    assert!(transport.events().is_empty());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn nested_batch_stops_before_delivering_the_child_or_fetching_its_sibling() {
+        const PARENT: &str = "01b2c3d4-0000-0000-0000-0000000000a0";
+        asupersync::test_utils::run_test(|| async {
+            for passive in [false, true] {
+                let parent =
+                    Scripted::Ok(StatusClass::Completed, multi_parent(&["first", "second"]));
+                let nested = Scripted::Ok(
+                    StatusClass::Completed,
+                    response_for_handle(
+                        &multi_parent(&["grandchild"]),
+                        &StatementHandle::new("first"),
+                    ),
+                );
+                let transport = if passive {
+                    passive_transport(vec![parent, nested])
+                } else {
+                    let transport = FakeTransport::new(parent);
+                    transport.polls.borrow_mut().push(nested);
+                    transport
+                };
+                let mut observer = CollectingObserver::default();
+                let cx = Cx::for_testing();
+                let (outcome, _) = if passive {
+                    fetch_statement_results_hooked(
+                        &cx,
+                        &transport,
+                        &mut fake_auth(),
+                        StatementHandle::new(PARENT),
+                        fast_poll_plan(5),
+                        Some(&mut observer),
+                    )
+                    .await
+                } else {
+                    run_multi_statement_hooked(
+                        &cx,
+                        &transport,
+                        &mut fake_auth(),
+                        SubmitStatementRequest::new("select 1; select 2"),
+                        SubmitQueryParams::default(),
+                        fast_poll_plan(5),
+                        Some(&mut observer),
+                    )
+                    .await
+                };
+                assert!(matches!(outcome, SnowflakeOutcome::Err(error)
+                    if error.code == SnowflakeErrorCode::UpstreamError));
+                let polls = transport.polled.borrow();
+                if passive {
+                    assert_no_statement_mutation(&transport);
+                    assert_eq!(polls.as_slice(), [PARENT, "first"]);
+                } else {
+                    assert_eq!(polls.as_slice(), ["first"]);
+                }
+                assert_eq!(
+                    observer
+                        .0
+                        .iter()
+                        .filter(|event| matches!(event, DriverEvent::Completed { .. }))
+                        .count(),
+                    1,
+                    "only the top-level parent completed"
+                );
+                assert!(transport.events().is_empty());
+                assert!(transport.orphan_cancels.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn low_level_submissions_respect_the_declared_result_shape() {
+        asupersync::test_utils::run_test(|| async {
+            for count in ["0", "1", "2", "3", "invalid"] {
+                let mut request = SubmitStatementRequest::new("select 1; select 2");
+                request.parameters = Some(BTreeMap::from([(
+                    "multi_statement_count".to_owned(),
+                    count.to_owned(),
+                )]));
+                let transport = FakeTransport::new(Scripted::Ok(
+                    StatusClass::Completed,
+                    multi_parent(&["first", "second"]),
+                ));
+                let outcome = run_statement(
+                    &Cx::for_testing(),
+                    &transport,
+                    fake_auth(),
+                    request,
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(1),
+                )
+                .await;
+                match count {
+                    "0" | "2" => assert!(matches!(outcome, SnowflakeOutcome::Ok(done)
+                        if done.result_set.is_multi_statement())),
+                    "invalid" => {
+                        assert!(matches!(outcome, SnowflakeOutcome::Err(error)
+                            if error.code == SnowflakeErrorCode::UsageError));
+                        assert!(transport.submit_queries.borrow().is_empty());
+                    }
+                    _ => assert!(matches!(outcome, SnowflakeOutcome::Err(error)
+                        if error.code == SnowflakeErrorCode::UpstreamError)),
+                }
+                assert!(transport.events().is_empty());
+                assert!(transport.polled.borrow().is_empty());
             }
         });
     }
