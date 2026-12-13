@@ -432,9 +432,8 @@ fn plan_dataset_for(
     })
 }
 
-/// Secret-free dataset context for asynchronous acceptance and failure
-/// receipts. The full offline plan includes bound values, so it must not be
-/// copied into a submission receipt or its handoff envelope.
+/// Dataset context for handoff and terminal receipts. Bound values belong
+/// only in the full plan and never in this summary.
 pub(crate) fn submission_summary(planned: &PlannedDataset) -> serde_json::Value {
     serde_json::json!({
         "mode": "dataset",
@@ -449,11 +448,15 @@ pub(crate) fn submission_summary(planned: &PlannedDataset) -> serde_json::Value 
             "result_row_cap": planned.plan.guardrails.result_row_cap,
             "row_cap_enforcement": "sql_limit",
             "result_byte_cap": planned.plan.guardrails.result_byte_cap,
-            "result_byte_cap_scope": "submission_response",
+            "result_byte_cap_scope": if planned.execution_command_id == "query.submit" {
+                "submission_response"
+            } else {
+                "statement_result"
+            },
             "query_tag": (!planned.plan.guardrails.query_tag.is_empty())
                 .then_some(planned.plan.guardrails.query_tag.as_str()),
         },
-        "query_tag_policy": planned.settings.query_tag_json("query.submit"),
+        "query_tag_policy": planned.settings.query_tag_json(planned.execution_command_id),
         "provenance": planned.dataset.manifest.provenance,
     })
 }

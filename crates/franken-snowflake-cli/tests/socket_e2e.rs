@@ -7446,6 +7446,15 @@ fn dataset_export_probes_overflow_and_refuses_invalid_requests_before_submit() {
             "{}",
             refused.context()
         );
+        let context = &refused.envelope["data"]["dataset"];
+        assert_eq!(context["dataset_id"], dataset_id);
+        assert_eq!(context["guardrails"]["result_byte_cap_scope"], "statement_result");
+        assert!(context["plan_id"].as_str().is_some_and(|id| id.starts_with("plan:")));
+        assert!(context.get("bindings").is_none());
+        let receipt = refused.envelope["receipt_hash"].as_str().expect("failed export receipt");
+        let shown = h.run(server.port, &["receipt", "show", receipt, "--json"]);
+        assert_eq!(shown.exit, 0, "{}", shown.context());
+        assert_eq!(&shown.envelope["data"]["receipt"]["extra"]["dataset"], context);
         let seen = server.seen();
         let submits: Vec<&Seen> = seen[before..]
             .iter()

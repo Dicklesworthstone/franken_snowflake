@@ -993,13 +993,14 @@ pub fn run_dataset_query_outcome(
             rows
         }
         Err(error) => {
-            return with_terminal_receipt(
+            return with_terminal_receipt_context(
                 fail(&error),
                 "query.run",
                 &conn,
                 &request_id,
                 &planned.plan.sql,
                 &error,
+                Some(&crate::dataset_mode::submission_summary(&planned)),
             );
         }
     };
@@ -2520,6 +2521,20 @@ pub fn export_run_outcome(
         "jsonl" => Some(TextFormat::Jsonl),
         _ => None,
     };
+    // Once the request has entered the driver, a local encoder, row bound
+    // or publication error still needs the statement's exact identity.
+    let terminal = |error: &SnowflakeError| {
+        let dataset = planned.as_ref().map(crate::dataset_mode::submission_summary);
+        with_terminal_receipt_context(
+            fail(error),
+            "export.run",
+            &conn,
+            &request_id,
+            &sql,
+            error,
+            dataset.as_ref(),
+        )
+    };
     let streamed = text_format.is_some() || parquet_options.is_some();
     let (rows, receipt, log_line) = if let Some(text_format) = text_format {
         // CSV/JSONL stream to the file as each fetch window completes
@@ -2550,14 +2565,7 @@ pub fn export_run_outcome(
         ) {
             Ok(done) => done,
             Err(error) => {
-                return with_terminal_receipt(
-                    fail(&error),
-                    "export.run",
-                    &conn,
-                    &request_id,
-                    &sql,
-                    &error,
-                );
+                return terminal(&error);
             }
         }
     } else if let Some(options) = parquet_options {
@@ -2584,14 +2592,7 @@ pub fn export_run_outcome(
         ) {
             Ok(done) => done,
             Err(error) => {
-                return with_terminal_receipt(
-                    fail(&error),
-                    "export.run",
-                    &conn,
-                    &request_id,
-                    &sql,
-                    &error,
-                );
+                return terminal(&error);
             }
         }
     } else {
@@ -2601,18 +2602,17 @@ pub fn export_run_outcome(
         let rows = match execute(&conn, &sql, request_options) {
             Ok(rows) => rows,
             Err(error) => {
-                return with_terminal_receipt(
-                    fail(&error),
-                    "export.run",
-                    &conn,
-                    &request_id,
-                    &sql,
-                    &error,
-                );
+                return terminal(&error);
             }
         };
-        if rows.rows.len() > max_rows {
-            return fail(&max_rows_error(max_rows));
+        if rows.rows.len() > max_rows || rows.total_rows > i64::try_from(max_rows).unwrap_or(i64::MAX) {
+            return terminal(&max_rows_error(max_rows));
+        }
+        if rows.completed.is_partial() || usize::try_from(rows.total_rows).ok() != Some(rows.rows.len()) {
+            return terminal(&SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "frame export requires a complete result with the declared row count",
+            ));
         }
         #[cfg(feature = "frankenpandas")]
         let has_complete_raw_partitions = !rows.completed.raw_partitions.is_empty()
@@ -2660,6 +2660,12 @@ pub fn export_run_outcome(
                         )
                     };
                     match materialized {
+                        Ok(frame) if usize::try_from(frame.row_count).ok() != Some(rows.rows.len()) => {
+                            return terminal(&SnowflakeError::new(
+                                SnowflakeErrorCode::UpstreamError,
+                                "materialized frame row count disagrees with the complete result",
+                            ));
+                        }
                         Ok(frame) => match serde_json::to_vec_pretty(&frame) {
                             Ok(bytes) => {
                                 let content_address =
@@ -2703,21 +2709,14 @@ pub fn export_run_outcome(
         let artifact = match artifact {
             Ok(artifact) => artifact,
             Err(error) => {
-                return fail(&SnowflakeError::new(
+                return terminal(&SnowflakeError::new(
                     SnowflakeErrorCode::UsageError,
                     format!("local export failed: {error}"),
                 ));
             }
         };
         if let Err(error) = export_fetch::write_artifact(&target, &artifact.bytes, &target_label) {
-            return with_terminal_receipt(
-                fail(&error),
-                "export.run",
-                &conn,
-                &request_id,
-                &sql,
-                &error,
-            );
+            return terminal(&error);
         }
         (rows, artifact.receipt, artifact.log_line)
     };
@@ -4594,6 +4593,15 @@ fn signal_notice(signal: &str) {
     );
 }
 
+/// The driver can cancel a batch child while the execution receipt still
+/// identifies the parent. Preserve both identities.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct RemoteCancelEvidence {
+    statement_handle: String,
+    acknowledged: bool,
+    detail: String,
+}
+
 /// What one statement run learned beyond its outcome. An unanswered submit can
 /// have been accepted without returning a handle, so retain its request ID and
 /// distinguish unknown acceptance from a run that never entered the driver.
@@ -4604,7 +4612,7 @@ struct RunFacts {
     /// The prepared request's tag, including CLI or dataset overrides.
     query_tag: Option<String>,
     statement_handle: Option<String>,
-    remote_cancel: Option<(bool, String)>,
+    remote_cancel: Option<RemoteCancelEvidence>,
     stats: DriverStats,
 }
 
@@ -4680,7 +4688,11 @@ impl DriverObserver for RunObserver {
                 self.facts
                     .statement_handle
                     .get_or_insert_with(|| statement_handle.clone());
-                self.facts.remote_cancel = Some((*acknowledged, detail.clone()));
+                self.facts.remote_cancel = Some(RemoteCancelEvidence {
+                    statement_handle: statement_handle.clone(),
+                    acknowledged: *acknowledged,
+                    detail: detail.clone(),
+                });
             }
             _ => {}
         }
@@ -5328,12 +5340,8 @@ fn terminal_run_json(run: &RunFacts) -> serde_json::Value {
         "result_byte_cap": run.stats.result_byte_cap,
         "sql_api_request_id": run.sql_api_request_id,
     });
-    if let (Some((acknowledged, detail)), Some(body)) = (&run.remote_cancel, extra.as_object_mut())
-    {
-        body.insert(
-            "remote_cancel".to_owned(),
-            serde_json::json!({ "acknowledged": acknowledged, "detail": detail }),
-        );
+    if let Some(cancel) = &run.remote_cancel {
+        extra["remote_cancel"] = serde_json::json!(cancel);
     }
     extra
 }
@@ -6358,20 +6366,28 @@ mod test_support {
             state.row_caps.push(poll_plan.row_cap);
             state.request_ids.push(sql_api_request_id.to_owned());
             match state.responses.pop_front() {
-                Some(Ok(done)) => Ok((
-                    done,
-                    DriverStats {
-                        polls: 1,
-                        partitions_fetched: 0,
-                        poll_quota: poll_plan.max_polls,
-                        execution_timeout: poll_plan.execution_timeout,
-                        cost_quota: poll_plan.cost_quota,
-                        execution: None,
-                        result_bytes: 0,
-                        result_byte_cap: poll_plan.result_byte_cap,
-                    },
-                    sql_api_request_id.to_owned(),
-                )),
+                Some(Ok(done)) => {
+                    // A completed response gives the observer an accepted
+                    // handle even if local artifact publication later fails.
+                    LAST_RUN.with(|slot| {
+                        slot.borrow_mut().statement_handle =
+                            Some(done.statement_handle.as_str().to_owned());
+                    });
+                    Ok((
+                        done,
+                        DriverStats {
+                            polls: 1,
+                            partitions_fetched: 0,
+                            poll_quota: poll_plan.max_polls,
+                            execution_timeout: poll_plan.execution_timeout,
+                            cost_quota: poll_plan.cost_quota,
+                            execution: None,
+                            result_bytes: 0,
+                            result_byte_cap: poll_plan.result_byte_cap,
+                        },
+                        sql_api_request_id.to_owned(),
+                    ))
+                }
                 Some(Err(error)) => Err(error),
                 None => Err(SnowflakeError::new(
                     SnowflakeErrorCode::Internal,
@@ -8475,6 +8491,67 @@ mod tests {
     }
 
     #[test]
+    fn failed_dataset_run_keeps_plan_identity_without_filter_values() -> Result<(), String> {
+        let profile = "failed_dataset_read";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "failed-read-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        let id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .ok_or("missing dataset")?;
+        let spec = crate::dataset_mode::DatasetQuerySpec {
+            dataset_id: id.to_owned(),
+            entity: Some("PRIVATE_FILTER_VALUE".to_owned()),
+            ..Default::default()
+        };
+        let options = QueryRunOptions::default();
+        let plan = envelope(crate::dataset_mode::dataset_plan_outcome(
+            OutputFormat::Json,
+            "failed-read-plan".to_owned(),
+            spec.clone(),
+            &options,
+        ));
+        assert_eq!(plan["ok"], true, "{plan}");
+        install(
+            profile,
+            None,
+            None,
+            vec![Err(SnowflakeError::new(
+                SnowflakeErrorCode::StatementFailed,
+                "statement failed",
+            ))],
+        );
+        let failure = envelope(run_dataset_query_outcome(
+            OutputFormat::Json,
+            "failed-read-run".to_owned(),
+            spec,
+            &options,
+        ));
+        assert_eq!(failure["ok"], false, "{failure}");
+        let context = &failure["data"]["dataset"];
+        assert_eq!(context["dataset_id"], id);
+        assert_eq!(context["plan_id"], plan["data"]["plan_id"]);
+        assert_eq!(context["guardrails"]["result_byte_cap_scope"], "statement_result");
+        let hash = failure["receipt_hash"].as_str().ok_or("missing receipt")?;
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let receipt = store.cache.query_receipt(hash)
+            .map_err(|error| error.to_string())?.ok_or("missing stored receipt")?;
+        let body: serde_json::Value = serde_json::from_str(&receipt.receipt.canonical)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(&body["extra"]["dataset"], context);
+        assert!(!receipt.receipt.canonical.contains("PRIVATE_FILTER_VALUE"));
+        assert!(!failure.to_string().contains("PRIVATE_FILTER_VALUE"));
+        Ok(())
+    }
+
+    #[test]
     fn dataset_preflight_settings_match_the_captured_submission() {
         let profile = "dataset_plan_run_settings";
         install(profile, None, None, information_schema_script());
@@ -9889,6 +9966,51 @@ mod tests {
 
     /// Reality-check bead E5: --max-rows refuses an oversized streaming export
     /// with FSNOW-3004 and leaves no file behind.
+    #[cfg(feature = "frankenpandas")]
+    #[test]
+    fn frame_refusals_after_execution_record_receipts_without_publishing() -> Result<(), String> {
+        let handle = "01b2c3d4-0000-0000-0000-00000000ff04";
+        let mut inconsistent = completed(handle, &[("ID", "FIXED")], &[vec![Some("1")]]);
+        inconsistent.rows.clear();
+        let script = install(
+            "frame_bounds",
+            None,
+            None,
+            vec![
+                Ok(completed(handle, &[("ID", "FIXED")], &[vec![Some("1")], vec![Some("2")]])),
+                Ok(capped_prefix(handle)?),
+                Ok(inconsistent),
+            ],
+        );
+        for (case, limit) in [("overflow", "1"), ("partial", "4"), ("count", "4")] {
+            let out = std::env::temp_dir().join(format!(
+                "fsnow-frame-{case}-{}-{}.json",
+                std::process::id(),
+                local_store::now_unix_ms()
+            ));
+            let env = envelope(export_run_outcome(
+                OutputFormat::Json,
+                format!("frame-{case}"),
+                ExportPlanSpec {
+                    profile: Some("frame_bounds".to_owned()),
+                    sql: Some("select id from events".to_owned()),
+                    format: Some("frame".to_owned()),
+                    max_rows: Some(limit.to_owned()),
+                    ..Default::default()
+                },
+                Some(out.display().to_string()),
+                false,
+            ));
+            assert_eq!(env["ok"], false, "{case}: {env}");
+            assert_eq!(env["data"]["artifact_published"], false);
+            assert_eq!(env["statement_handle"], handle, "{case}: {env}");
+            assert_eq!(env["receipt_hash"].as_str().map(str::len), Some(64));
+            assert!(!out.exists());
+        }
+        assert_eq!(script.submitted().len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn scripted_export_run_refuses_past_max_rows_and_leaves_no_file() -> Result<(), String> {
         install(
@@ -11662,13 +11784,27 @@ mod tests {
             observer.facts,
             RunFacts {
                 statement_handle: Some("01b2-handle".to_owned()),
-                remote_cancel: Some((true, "completed".to_owned())),
+                remote_cancel: Some(RemoteCancelEvidence {
+                    statement_handle: "01b2-handle".to_owned(),
+                    acknowledged: true,
+                    detail: "completed".to_owned(),
+                }),
                 ..RunFacts::default()
             }
         );
         let extra = terminal_run_json(&observer.facts);
         assert_eq!(extra["accepted_by_snowflake"], true);
         assert_eq!(extra["remote_cancel"]["acknowledged"], true);
+        assert_eq!(extra["remote_cancel"]["statement_handle"], "01b2-handle");
+        observer.event(DriverEvent::RemoteCancel {
+            statement_handle: "child-handle".to_owned(),
+            acknowledged: false,
+            detail: "unconfirmed".to_owned(),
+        });
+        assert_eq!(observer.facts.statement_handle.as_deref(), Some("01b2-handle"));
+        let child = terminal_run_json(&observer.facts);
+        assert_eq!(child["remote_cancel"]["statement_handle"], "child-handle");
+        assert_eq!(child["remote_cancel"]["acknowledged"], false);
         // The driver never started: no handle, request ID, or cancel.
         let never = terminal_run_json(&RunFacts::default());
         assert_eq!(never["accepted_by_snowflake"], false);
