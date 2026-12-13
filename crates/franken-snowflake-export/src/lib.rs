@@ -55,6 +55,8 @@ pub enum ExportError {
     InvalidCopyLocation { location: String, reason: String },
     /// The COPY INTO query/source text is empty or unsafe for a single statement.
     UnsafeCopySource { reason: String },
+    /// This format can only be produced by a local writer.
+    UnsupportedCopyFormat { format: ExportFormat },
     /// Snowflake cannot unload the requested format with this compression.
     UnsupportedCopyCompression {
         format: ExportFormat,
@@ -102,6 +104,9 @@ impl fmt::Display for ExportError {
                 write!(f, "invalid COPY INTO location {location:?}: {reason}")
             }
             Self::UnsafeCopySource { reason } => write!(f, "unsafe COPY INTO source: {reason}"),
+            Self::UnsupportedCopyFormat { format } => {
+                write!(f, "{format} is a local export format and cannot be used with COPY INTO")
+            }
             Self::UnsupportedCopyCompression {
                 format,
                 compression,
@@ -112,6 +117,7 @@ impl fmt::Display for ExportError {
                 match format {
                     ExportFormat::Csv | ExportFormat::Jsonl => "NONE or GZIP",
                     ExportFormat::Parquet => "NONE or SNAPPY",
+                    ExportFormat::Frame => "a local frame export",
                 }
             ),
             Self::ByteLengthMismatch { expected, actual } => {
@@ -217,6 +223,8 @@ pub enum ExportFormat {
     Jsonl,
     /// Apache Parquet binary columnar format.
     Parquet,
+    /// A single columnar FrankenPandas frame encoded as JSON (local only).
+    Frame,
 }
 
 impl ExportFormat {
@@ -227,6 +235,7 @@ impl ExportFormat {
             Self::Csv => "csv",
             Self::Jsonl => "jsonl",
             Self::Parquet => "parquet",
+            Self::Frame => "frame",
         }
     }
 }
@@ -391,7 +400,7 @@ impl CopyIntoPlan {
             "COPY INTO {} FROM ({}) FILE_FORMAT = ({})",
             location_sql,
             source_sql,
-            self.file_format_clause()
+            self.file_format_clause()?
         );
         if matches!(
             self.options.format,
@@ -446,8 +455,8 @@ impl CopyIntoPlan {
         Ok(blake3_hex(self.to_sql()?.as_bytes()))
     }
 
-    fn file_format_clause(&self) -> String {
-        match self.options.format {
+    fn file_format_clause(&self) -> ExportResult<String> {
+        Ok(match self.options.format {
             ExportFormat::Csv => format!(
                 "TYPE = CSV COMPRESSION = {} FIELD_OPTIONALLY_ENCLOSED_BY = '\"' NULL_IF = () EMPTY_FIELD_AS_NULL = FALSE",
                 self.options.compression.snowflake_sql()
@@ -460,7 +469,12 @@ impl CopyIntoPlan {
                 "TYPE = PARQUET COMPRESSION = {}",
                 self.options.compression.snowflake_sql()
             ),
-        }
+            ExportFormat::Frame => {
+                return Err(ExportError::UnsupportedCopyFormat {
+                    format: self.options.format,
+                });
+            }
+        })
     }
 }
 
@@ -476,6 +490,8 @@ pub enum ExportReceiptKind {
     LocalParquet,
     /// Snowflake-side COPY INTO plan.
     CopyIntoPlan,
+    /// Local FrankenPandas frame artifact.
+    LocalFrame,
 }
 
 impl ExportReceiptKind {
@@ -486,6 +502,7 @@ impl ExportReceiptKind {
             Self::LocalCsv => "local_csv",
             Self::LocalJsonl => "local_jsonl",
             Self::LocalParquet => "local_parquet",
+            Self::LocalFrame => "local_frame",
             Self::CopyIntoPlan => "copy_into_plan",
         }
     }
@@ -2118,6 +2135,29 @@ mod tests {
             assert_eq!(plan.plan_receipt(123), Err(expected));
         }
         Ok(())
+    }
+
+    #[test]
+    fn frame_is_a_local_format_only() {
+        assert_eq!(ExportFormat::Frame.as_str(), "frame");
+        assert_eq!(ExportReceiptKind::LocalFrame.as_str(), "local_frame");
+        let plan = CopyIntoPlan::new(
+            "@exports/frames",
+            CopySource::Query {
+                sql: "SELECT 1 AS ID".to_owned(),
+            },
+        )
+        .with_options(CopyIntoOptions {
+            format: ExportFormat::Frame,
+            ..Default::default()
+        });
+        let expected = ExportError::UnsupportedCopyFormat {
+            format: ExportFormat::Frame,
+        };
+        assert_eq!(plan.to_sql(), Err(expected.clone()));
+        assert_eq!(plan.plan_hash(), Err(expected.clone()));
+        assert_eq!(plan.plan_address(), Err(expected.clone()));
+        assert_eq!(plan.plan_receipt(123), Err(expected));
     }
 
     #[test]

@@ -6530,10 +6530,32 @@ fn the_local_store_adapter_conforms_over_what_the_binary_persisted() {
             ],
         );
         assert_eq!(run.exit, 0, "{}", run.context());
-        run.envelope["data"]["export_receipt"]["export_id"]
-            .as_str()
-            .expect("export id")
-            .to_owned()
+        let data = &run.envelope["data"];
+        let receipt: franken_snowflake_export::ExportReceipt =
+            serde_json::from_value(data["export_receipt"].clone()).expect("export receipt");
+        let bytes = fs::read(&out).expect("exported artifact");
+        receipt.content_address.verify(&bytes).expect("exact bytes");
+        assert_eq!(data["export_receipt"]["format"], format);
+        let event: franken_snowflake_export::ExportLogEvent =
+            serde_json::from_str(data["export_log_line"].as_str().expect("event line"))
+                .expect("structured export log event");
+        assert_eq!(
+            event,
+            franken_snowflake_export::ExportLogEvent::from_receipt(&receipt).expect("export event")
+        );
+        #[cfg(feature = "frankenpandas")]
+        if format == "frame" {
+            assert_eq!(data["export_receipt"]["kind"], "local_frame");
+            let frame: franken_snowflake_frame::FrankenPandasFrame =
+                serde_json::from_slice(&bytes).expect("single frame artifact");
+            assert_eq!(receipt.row_count, Some(frame.row_count as u64));
+            let metadata: Vec<_> = frame.columns.iter().map(|col| &col.metadata).collect();
+            let expected = franken_snowflake_export::ContentAddress::blake3(
+                &serde_json::to_vec(&metadata).expect("frame schema"),
+            );
+            assert_eq!(receipt.schema_hash, Some(expected.digest_hex));
+        }
+        receipt.export_id
     };
     let export_id = export("csv", "adapter.csv");
     let frame_id = cfg!(feature = "frankenpandas").then(|| export("frame", "adapter.frame.json"));

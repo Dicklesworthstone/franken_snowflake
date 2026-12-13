@@ -2605,10 +2605,14 @@ pub fn export_run_outcome(
                 return terminal(&error);
             }
         };
-        if rows.rows.len() > max_rows || rows.total_rows > i64::try_from(max_rows).unwrap_or(i64::MAX) {
+        if rows.rows.len() > max_rows
+            || rows.total_rows > i64::try_from(max_rows).unwrap_or(i64::MAX)
+        {
             return terminal(&max_rows_error(max_rows));
         }
-        if rows.completed.is_partial() || usize::try_from(rows.total_rows).ok() != Some(rows.rows.len()) {
+        if rows.completed.is_partial()
+            || usize::try_from(rows.total_rows).ok() != Some(rows.rows.len())
+        {
             return terminal(&SnowflakeError::new(
                 SnowflakeErrorCode::UpstreamError,
                 "frame export requires a complete result with the declared row count",
@@ -2660,38 +2664,13 @@ pub fn export_run_outcome(
                         )
                     };
                     match materialized {
-                        Ok(frame) if usize::try_from(frame.row_count).ok() != Some(rows.rows.len()) => {
+                        Ok(frame) if frame.row_count != rows.rows.len() => {
                             return terminal(&SnowflakeError::new(
                                 SnowflakeErrorCode::UpstreamError,
                                 "materialized frame row count disagrees with the complete result",
                             ));
                         }
-                        Ok(frame) => match serde_json::to_vec_pretty(&frame) {
-                            Ok(bytes) => {
-                                let content_address =
-                                    franken_snowflake_export::ContentAddress::blake3(&bytes);
-                                let receipt = franken_snowflake_export::ExportReceipt::new(
-                                    franken_snowflake_export::ExportReceiptKind::LocalJsonl,
-                                    Some(franken_snowflake_export::ExportFormat::Jsonl),
-                                    target_label.clone(),
-                                    content_address,
-                                    Some(frame.row_count as u64),
-                                    None,
-                                    None,
-                                    created_at_ms,
-                                    vec!["format:frame".to_string()],
-                                );
-                                let log_line = serde_json::to_string(&receipt).unwrap_or_default();
-                                Ok(franken_snowflake_export::LocalExportArtifact {
-                                    bytes,
-                                    receipt,
-                                    log_line,
-                                })
-                            }
-                            Err(err) => Err(franken_snowflake_export::ExportError::Json {
-                                message: err.to_string(),
-                            }),
-                        },
+                        Ok(frame) => frame_artifact(&frame, &target_label, created_at_ms),
                         Err(err) => Err(franken_snowflake_export::ExportError::Json {
                             message: err.to_string(),
                         }),
@@ -2839,6 +2818,40 @@ pub fn export_run_outcome(
         status: CoreExitCode::Success,
         body: Body::Envelope { envelope, format },
     }
+}
+
+#[cfg(feature = "frankenpandas")]
+fn frame_artifact(
+    frame: &franken_snowflake_frame::FrankenPandasFrame,
+    target_label: &str,
+    created_at_ms: u64,
+) -> franken_snowflake_export::ExportResult<franken_snowflake_export::LocalExportArtifact> {
+    use franken_snowflake_export::{
+        ContentAddress, ExportFormat, ExportLogEvent, ExportReceiptKind, LocalExportArtifact,
+    };
+
+    // Preserve column order and logical types without hashing any data buffers
+    // or per-row sidecars into the schema identity.
+    let schema: Vec<_> = frame.columns.iter().map(|column| &column.metadata).collect();
+    let schema_hash = ContentAddress::blake3(&serde_json::to_vec(&schema)?).digest_hex;
+    let bytes = serde_json::to_vec_pretty(frame)?;
+    let receipt = ExportReceipt::new(
+        ExportReceiptKind::LocalFrame,
+        Some(ExportFormat::Frame),
+        redact(target_label).into_owned(),
+        ContentAddress::blake3(&bytes),
+        Some(frame.row_count as u64),
+        Some(schema_hash),
+        None,
+        created_at_ms,
+        Vec::new(),
+    );
+    let log_line = ExportLogEvent::from_receipt(&receipt)?.to_json_line()?;
+    Ok(LocalExportArtifact {
+        bytes,
+        receipt,
+        log_line,
+    })
 }
 
 fn max_rows_error(max_rows: usize) -> SnowflakeError {
