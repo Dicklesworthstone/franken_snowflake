@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::model::{ColumnCatalogEntry, normalize_identifier};
+use crate::model::{ColumnCatalogEntry, DtypeClass, normalize_identifier};
 use crate::operator::{OperatorArity, OperatorCatalogEntry};
 
 /// Structural predicate expression. Values are data, never SQL.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PredicateAst {
     /// `and` / `or` / `not` compound expression.
@@ -19,7 +19,7 @@ pub enum PredicateAst {
 }
 
 /// Compound predicate expression.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompoundPredicate {
     /// Conjunction.
@@ -49,7 +49,7 @@ where
 }
 
 /// Leaf predicate expression.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeafPredicate {
     /// User-supplied column identifier. Validation resolves it to a catalog row.
@@ -101,8 +101,20 @@ pub fn validate_predicate(
     columns: &[ColumnCatalogEntry],
     operators: &[OperatorCatalogEntry],
 ) -> Result<(), Vec<PredicateRefusal>> {
+    validate_predicate_with(predicate, operators, &|name| {
+        resolve_column(name, columns).map(|column| (column.column.as_str(), column.dtype_class))
+    })
+}
+
+/// Share all predicate checks between source rows and grouped results. Only
+/// name resolution changes, so an ungrouped column cannot leak into HAVING.
+pub(crate) fn validate_predicate_with<'a>(
+    predicate: &PredicateAst,
+    operators: &[OperatorCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(&'a str, DtypeClass), PredicateRefusal>,
+) -> Result<(), Vec<PredicateRefusal>> {
     let mut refusals = Vec::new();
-    validate_node(predicate, columns, operators, &mut refusals);
+    validate_node(predicate, resolve, operators, &mut refusals);
     if refusals.is_empty() {
         Ok(())
     } else {
@@ -110,9 +122,9 @@ pub fn validate_predicate(
     }
 }
 
-fn validate_node(
+fn validate_node<'a>(
     predicate: &PredicateAst,
-    columns: &[ColumnCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(&'a str, DtypeClass), PredicateRefusal>,
     operators: &[OperatorCatalogEntry],
     refusals: &mut Vec<PredicateRefusal>,
 ) {
@@ -130,27 +142,24 @@ fn validate_node(
                 });
                 return;
             }
-            for child in &compound.and {
-                validate_node(child, columns, operators, refusals);
-            }
-            for child in &compound.or {
-                validate_node(child, columns, operators, refusals);
+            for child in compound.and.iter().chain(&compound.or) {
+                validate_node(child, resolve, operators, refusals);
             }
             if let Some(child) = &compound.not {
-                validate_node(child, columns, operators, refusals);
+                validate_node(child, resolve, operators, refusals);
             }
         }
-        PredicateAst::Leaf(leaf) => validate_leaf(leaf, columns, operators, refusals),
+        PredicateAst::Leaf(leaf) => validate_leaf(leaf, resolve, operators, refusals),
     }
 }
 
-fn validate_leaf(
+fn validate_leaf<'a>(
     leaf: &LeafPredicate,
-    columns: &[ColumnCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(&'a str, DtypeClass), PredicateRefusal>,
     operators: &[OperatorCatalogEntry],
     refusals: &mut Vec<PredicateRefusal>,
 ) {
-    let column = match resolve_column(&leaf.column, columns) {
+    let column = match resolve(&leaf.column) {
         Ok(column) => Some(column),
         Err(mut refusal) => {
             refusal.operator = Some(leaf.op.clone());
@@ -170,7 +179,7 @@ fn validate_leaf(
         });
     }
 
-    let (Some(column), Some(operator)) = (column, operator) else {
+    let (Some((column, dtype)), Some(operator)) = (column, operator) else {
         return;
     };
 
@@ -182,7 +191,7 @@ fn validate_leaf(
                 operator.id,
                 operator.arity.label()
             ),
-            column: Some(column.column.clone()),
+            column: Some(column.to_owned()),
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
@@ -200,20 +209,17 @@ fn validate_leaf(
                 "operator {:?} {required_shape}; use is_null or is_not_null to test SQL NULL",
                 operator.id
             ),
-            column: Some(column.column.clone()),
+            column: Some(column.to_owned()),
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
     }
 
-    if !operator.accepts_dtype(column.dtype_class) {
+    if !operator.accepts_dtype(dtype) {
         refusals.push(PredicateRefusal {
             code: PredicateRefusalCode::FilterOperatorDtype,
-            message: format!(
-                "operator {:?} does not accept dtype {:?}",
-                operator.id, column.dtype_class
-            ),
-            column: Some(column.column.clone()),
+            message: format!("operator {:?} does not accept dtype {dtype:?}", operator.id),
+            column: Some(column.to_owned()),
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
@@ -865,8 +871,9 @@ mod tests {
     fn validate_predicate_suggests_operators_on_unknown_op() {
         let operators = built_in_operator_catalog();
         let leaf = LeafPredicate::new("id", "betwen", serde_json::json!([1, 10]));
-        let mut refusals = Vec::new();
-        validate_leaf(&leaf, &[], &operators, &mut refusals);
+        let refusals = validate_predicate(&PredicateAst::Leaf(leaf), &[], &operators)
+            .err()
+            .unwrap_or_default();
         let op_refusal = refusals
             .iter()
             .find(|r| r.code == PredicateRefusalCode::OperatorUnknown);

@@ -1410,7 +1410,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "summarize",
-                "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
+                "Dataset aggregation JSON with group_by columns, metrics [{op,column,as}] and optional having predicate on exact output names. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
                 false,
             ),
             ParamSpec::string(
@@ -1585,7 +1585,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string(
                 "summarize",
-                "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
+                "Dataset aggregation JSON with group_by columns, metrics [{op,column,as}] and optional having predicate on exact output names. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
                 false,
             ),
             ParamSpec::string(
@@ -1878,7 +1878,7 @@ mod fastmcp_surface {
                 ParamSpec::string("select", "Comma-separated dataset projection columns.", false),
                 ParamSpec::string(
                     "summarize",
-                    "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
+                    "Dataset aggregation JSON with group_by columns, metrics [{op,column,as}] and optional having predicate on exact output names. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
                     false,
                 ),
                 ParamSpec::string(
@@ -3231,7 +3231,7 @@ mod fastmcp_surface {
 
         #[test]
         fn grouped_summary_arguments_reach_every_dataset_query_entry() -> Result<(), String> {
-            let summary = r#"{"group_by":["region"],"metrics":[{"op":"count","as":"n"}]}"#;
+            let summary = r#"{"group_by":["region"],"metrics":[{"op":"count","as":"n"}],"having":{"column":"n","op":"gte","value":5}}"#;
             for verb in [ReadVerb::QueryPlan, ReadVerb::QueryRun, ReadVerb::QuerySubmit, ReadVerb::ExportRun] {
                 let mut args = json!({"dataset_id":"sales","summarize":summary});
                 if verb == ReadVerb::ExportRun {

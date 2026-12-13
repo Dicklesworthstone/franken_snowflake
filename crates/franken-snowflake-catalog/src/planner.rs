@@ -16,7 +16,7 @@ use crate::model::{ColumnCatalogEntry, DatasetManifest, DtypeClass, FieldRole};
 use crate::operator::OperatorCatalogEntry;
 use crate::predicate::{
     CompoundPredicate, LeafPredicate, PredicateAst, PredicateRefusal, resolve_column,
-    validate_predicate,
+    validate_predicate_with,
 };
 
 #[path = "planner/summary.rs"]
@@ -215,7 +215,7 @@ pub struct PredicatePushdownPlan {
     pub projected_columns: usize,
     /// Number of role-based axis filters pushed into `WHERE`.
     pub axis_filters: usize,
-    /// Number of predicate AST leaves pushed into `WHERE`.
+    /// Number of predicate AST leaves pushed into `WHERE` and `HAVING`.
     pub predicate_filters: usize,
     /// True only when every validated predicate leaf was compiled into SQL.
     pub all_predicates_pushed_down: bool,
@@ -413,10 +413,6 @@ fn plan_dataset_query_bounded(
     }
 
     let dataset_columns = sorted_dataset_columns(&manifest.id, columns);
-    let dataset_columns_owned = dataset_columns
-        .iter()
-        .map(|column| (*column).clone())
-        .collect::<Vec<_>>();
     let summary = match &request.summarize {
         Some(_) if !request.select.is_empty() => return Err(vec![summary::summary_refusal(
             "select and summarize both define the output columns; choose one",
@@ -446,7 +442,7 @@ fn plan_dataset_query_bounded(
     let mut ordered_columns = BTreeSet::new();
     for key in &request.order_by {
         let term = if let Some(summary) = &summary {
-            summary.outputs.iter().position(|output| output == &key.column)
+            summary.outputs.iter().position(|output| output.name == key.column)
                 .map(|index| (index + 1).to_string())
                 .ok_or_else(|| summary::summary_refusal(format!(
                     "summary order_by requires an exact group column or metric alias: {:?}", key.column
@@ -478,10 +474,20 @@ fn plan_dataset_query_bounded(
     validate_axes(manifest, &dataset_columns, request, &mut refusals);
 
     if let Some(predicate) = &request.filter
-        && let Err(predicate_refusals) =
-            validate_predicate(predicate, &dataset_columns_owned, operators)
+        && let Err(errors) = validate_predicate_with(predicate, operators, &|name| {
+            resolve_column(name, dataset_columns.iter().copied())
+                .map(|column| (column.column.as_str(), column.dtype_class))
+        })
     {
-        refusals.extend(predicate_refusals.into_iter().map(PlanRefusal::from));
+        refusals.extend(errors.into_iter().map(PlanRefusal::from));
+    }
+    let having = request.summarize.as_ref().and_then(|spec| spec.having.as_ref());
+    if let (Some(predicate), Some(summary)) = (having, &summary)
+        && let Err(errors) = validate_predicate_with(predicate, operators, &|name| {
+            summary.output(name).map(|output| (output.name.as_str(), output.dtype))
+        })
+    {
+        refusals.extend(errors.into_iter().map(PlanRefusal::from));
     }
 
     let effective_limit = request.limit.unwrap_or(manifest.default_limit);
@@ -524,12 +530,16 @@ fn plan_dataset_query_bounded(
         &mut next_binding,
         &mut where_clauses,
     );
-    let predicate_filters = request.filter.as_ref().map_or(0, count_predicate_leaves);
+    let predicate_filters = request.filter.as_ref().map_or(0, count_predicate_leaves)
+        + having.map_or(0, count_predicate_leaves);
     let mut pushed_predicate_filters = 0usize;
     if let Some(predicate) = &request.filter
         && let Some(compiled) = compile_predicate(
             predicate,
-            &dataset_columns,
+            &|name| {
+                find_column_in_refs(name, &dataset_columns)
+                    .map(|column| (quote_identifier(&column.column), column.dtype_class))
+            },
             &mut bindings,
             &mut next_binding,
         )
@@ -544,9 +554,27 @@ fn plan_dataset_query_bounded(
         sql.push_str(&where_clauses.join(" AND "));
     }
 
-    if let Some(summary) = &summary && !summary.groups.is_empty() {
-        sql.push_str(" GROUP BY ");
-        sql.push_str(&summary.groups.join(", "));
+    if let Some(summary) = &summary {
+        if !summary.groups.is_empty() {
+            sql.push_str(" GROUP BY ");
+            sql.push_str(&summary.groups.join(", "));
+        }
+        if let Some(predicate) = having
+            && let Some(compiled) = compile_predicate(
+                predicate,
+                &|name| {
+                    let output = summary.output(name).map_err(PlanRefusal::from)?;
+                    Ok((output.expression.clone(), output.dtype))
+                },
+                &mut bindings,
+                &mut next_binding,
+            )
+            .map_err(|refusal| vec![refusal])?
+        {
+            sql.push_str(" HAVING ");
+            sql.push_str(&compiled.sql);
+            pushed_predicate_filters += compiled.leaf_count;
+        }
     }
     if !sort_terms.is_empty() {
         sql.push_str(" ORDER BY ");
@@ -1060,15 +1088,15 @@ fn axis_column<'a>(
 
 fn compile_predicate(
     predicate: &PredicateAst,
-    columns: &[&ColumnCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(String, DtypeClass), PlanRefusal>,
     bindings: &mut BTreeMap<String, TypedBinding>,
     next_binding: &mut usize,
 ) -> Result<Option<CompiledPredicate>, PlanRefusal> {
     match predicate {
         PredicateAst::Compound(compound) => {
-            compile_compound(compound, columns, bindings, next_binding)
+            compile_compound(compound, resolve, bindings, next_binding)
         }
-        PredicateAst::Leaf(leaf) => compile_leaf(leaf, columns, bindings, next_binding).map(Some),
+        PredicateAst::Leaf(leaf) => compile_leaf(leaf, resolve, bindings, next_binding).map(Some),
     }
 }
 
@@ -1098,24 +1126,24 @@ fn count_predicate_leaves(predicate: &PredicateAst) -> usize {
 
 fn compile_compound(
     compound: &CompoundPredicate,
-    columns: &[&ColumnCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(String, DtypeClass), PlanRefusal>,
     bindings: &mut BTreeMap<String, TypedBinding>,
     next_binding: &mut usize,
 ) -> Result<Option<CompiledPredicate>, PlanRefusal> {
     let mut parts = Vec::new();
     let mut leaf_count = 0usize;
-    let and = compile_many(" AND ", &compound.and, columns, bindings, next_binding)?;
+    let and = compile_many(" AND ", &compound.and, resolve, bindings, next_binding)?;
     if let Some(compiled) = and {
         leaf_count += compiled.leaf_count;
         parts.push(compiled.sql);
     }
-    let or = compile_many(" OR ", &compound.or, columns, bindings, next_binding)?;
+    let or = compile_many(" OR ", &compound.or, resolve, bindings, next_binding)?;
     if let Some(compiled) = or {
         leaf_count += compiled.leaf_count;
         parts.push(compiled.sql);
     }
     if let Some(not) = &compound.not
-        && let Some(compiled) = compile_predicate(not, columns, bindings, next_binding)?
+        && let Some(compiled) = compile_predicate(not, resolve, bindings, next_binding)?
     {
         leaf_count += compiled.leaf_count;
         parts.push(format!("NOT ({})", compiled.sql));
@@ -1133,14 +1161,14 @@ fn compile_compound(
 fn compile_many(
     joiner: &str,
     predicates: &[PredicateAst],
-    columns: &[&ColumnCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(String, DtypeClass), PlanRefusal>,
     bindings: &mut BTreeMap<String, TypedBinding>,
     next_binding: &mut usize,
 ) -> Result<Option<CompiledPredicate>, PlanRefusal> {
     let mut compiled_sql = Vec::new();
     let mut leaf_count = 0usize;
     for predicate in predicates {
-        if let Some(compiled) = compile_predicate(predicate, columns, bindings, next_binding)? {
+        if let Some(compiled) = compile_predicate(predicate, resolve, bindings, next_binding)? {
             leaf_count += compiled.leaf_count;
             compiled_sql.push(compiled.sql);
         }
@@ -1157,14 +1185,13 @@ fn compile_many(
 
 fn compile_leaf(
     leaf: &LeafPredicate,
-    columns: &[&ColumnCatalogEntry],
+    resolve: &impl Fn(&str) -> Result<(String, DtypeClass), PlanRefusal>,
     bindings: &mut BTreeMap<String, TypedBinding>,
     next_binding: &mut usize,
 ) -> Result<CompiledPredicate, PlanRefusal> {
-    let column = find_column_in_refs(&leaf.column, columns)?;
-    let identifier = quote_identifier(&column.column);
+    let (identifier, dtype) = resolve(&leaf.column)?;
     let values = value_strings(&leaf.value);
-    let mut bind = |value: String| push_binding(bindings, next_binding, column.dtype_class, value);
+    let mut bind = |value: String| push_binding(bindings, next_binding, dtype, value);
 
     let sql = match leaf.op.as_str() {
         "eq" => Some(format!("{identifier} = {}", bind(first_value(&values)))),
@@ -1643,6 +1670,109 @@ mod tests {
                 .map(|b| (b.binding_type.as_str(), b.value.as_str())),
             Some(("BOOLEAN", "true"))
         );
+    }
+
+    #[test]
+    fn having_binds_after_source_filters_and_before_the_sorted_group_limit() -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let plan = |threshold: u64| {
+            let mut request = base_dataset_request(Some(3));
+            request.from = Some("2024-01-01".into());
+            request.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+                "VALUE", "gt", json!(0),
+            )));
+            request.summarize = Some(serde_json::from_value(json!({
+                "group_by": ["entity_id"],
+                "metrics": [
+                    {"op":"count", "as":"rows"},
+                    {"op":"sum", "column":"VALUE", "as":"VALUE"}
+                ],
+                "having": {"and":[
+                    {"column":"rows","op":"gte","value":threshold},
+                    {"or":[
+                        {"column":"VALUE","op":"between","value":["1.25","100.50"]},
+                        {"column":"ENTITY_ID","op":"eq","value":"O'Brien"}
+                    ]}
+                ]}
+            })).map_err(|error| error.to_string())?);
+            request.order_by = vec![DatasetSortKey {
+                column: "VALUE".into(),
+                direction: SortDirection::Desc,
+                nulls: NullPlacement::Last,
+            }];
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+                .map_err(|errors| format!("{errors:?}"))
+        };
+        let grouped = plan(10)?;
+        assert_eq!(grouped.sql, concat!(
+            r#"SELECT "ENTITY_ID", COUNT(*) AS "rows", SUM("VALUE") AS "VALUE" "#,
+            r#"FROM "ANALYTICS"."PUBLIC"."EVENTS_DAILY" WHERE "EVENT_DATE" >= ? AND "VALUE" > ? "#,
+            r#"GROUP BY "ENTITY_ID" HAVING (COUNT(*) >= ? AND (SUM("VALUE") BETWEEN ? AND ? OR "ENTITY_ID" = ?)) "#,
+            "ORDER BY 3 DESC NULLS LAST LIMIT ?"
+        ));
+        for (index, (kind, value)) in [
+            ("TEXT", "2024-01-01"),
+            ("FIXED", "0"),
+            ("FIXED", "10"),
+            ("TEXT", "1.25"),
+            ("TEXT", "100.50"),
+            ("TEXT", "O'Brien"),
+            ("FIXED", "3"),
+        ].iter().enumerate() {
+            let binding = &grouped.bindings[&(index + 1).to_string()];
+            assert_eq!(binding.binding_type, *kind);
+            assert_eq!(binding.value, *value);
+        }
+        assert_eq!(grouped.pushdown.predicate_filters, 4);
+        assert!(grouped.pushdown.all_predicates_pushed_down);
+        let changed = plan(11)?;
+        assert_eq!(changed.sql, grouped.sql);
+        assert_ne!(changed.plan_id, grouped.plan_id);
+        Ok(())
+    }
+
+    #[test]
+    fn whole_selection_having_uses_metric_types_and_rejects_missing_filters() -> Result<(), String> {
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let summary = |having: Value| serde_json::from_value::<DatasetSummary>(json!({
+            "metrics":[
+                {"op":"count","as":"n"},
+                {"op":"min","column":"ENTITY_ID","as":"first"},
+                {"op":"max","column":"EVENT_DATE","as":"latest"}
+            ],
+            "having": having
+        }));
+        assert!(summary(Value::Null).is_err());
+        let plan = |summary: DatasetSummary| {
+            let mut request = base_dataset_request(Some(1));
+            request.summarize = Some(summary);
+            plan_dataset_query(&manifest, &columns, &built_in_operator_catalog(), &request)
+        };
+        let valid = summary(json!({"and":[
+            {"column":"latest","op":"is_not_null"},
+            {"column":"first","op":"contains","value":"a"}
+        ]})).map_err(|e| e.to_string())?;
+        let compiled = plan(valid).map_err(|e| format!("{e:?}"))?;
+        assert!(compiled.sql.ends_with(
+            r#" HAVING (MAX("EVENT_DATE") IS NOT NULL AND POSITION(? IN MIN("ENTITY_ID")) > 0) LIMIT ?"#
+        ));
+        assert!(!compiled.sql.contains(" GROUP BY "));
+        for (having, expected) in [
+            (json!({}), "FSNOW_FILTER_STRUCTURE"),
+            (json!({"column":"VALUE","op":"is_null"}), "FSNOW_COLUMN_UNKNOWN"),
+            (json!({"column":"N","op":"gt","value":1}), "FSNOW_COLUMN_UNKNOWN"),
+            (json!({"column":"n","op":"contains","value":"a"}), "FSNOW_FILTER_OPERATOR_DTYPE"),
+            (json!({"column":"n","op":"in","value":[null]}), "FSNOW_FILTER_VALUE"),
+            (json!({"column":"n","op":"between","value":[1]}), "FSNOW_FILTER_ARITY"),
+            (json!({"column":"first","op":"gt","value":3}), "FSNOW_FILTER_OPERATOR_DTYPE"),
+        ] {
+            let spec = summary(having).map_err(|e| e.to_string())?;
+            let errors = plan(spec).err().ok_or("invalid having reached SQL")?;
+            assert_eq!(errors[0].code, expected, "{errors:?}");
+        }
+        Ok(())
     }
 
     #[test]

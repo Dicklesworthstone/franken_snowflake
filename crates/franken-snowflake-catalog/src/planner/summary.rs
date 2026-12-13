@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{ColumnCatalogEntry, DtypeClass, PlanRefusal, find_column_in_refs, quote_identifier};
+use crate::predicate::{PredicateAst, PredicateRefusal, PredicateRefusalCode};
 
 /// Summary projection. Group columns appear first, followed by named metrics
 /// in the order supplied. Omit `group_by` for a single whole-selection summary.
@@ -16,6 +17,14 @@ pub struct DatasetSummary {
     pub group_by: Vec<String>,
     /// One or more measures to compute for each group.
     pub metrics: Vec<DatasetMetric>,
+    /// Predicate over exact summary output names, applied before sorting and limiting.
+    #[serde(default, deserialize_with = "deserialize_having", skip_serializing_if = "Option::is_none")]
+    pub having: Option<PredicateAst>,
+}
+
+// Only omission means "all groups". A present null must never drop a filter.
+fn deserialize_having<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<PredicateAst>, D::Error> {
+    PredicateAst::deserialize(deserializer).map(Some)
 }
 
 /// An aggregate over one catalog column, or all rows for a columnless count.
@@ -90,7 +99,27 @@ pub(super) struct CompiledSummary {
     pub groups: Vec<String>,
     /// Quoted aliases can also name input columns. ORDER BY output positions
     /// unambiguously orders the selected measure or group key in either case.
-    pub outputs: Vec<String>,
+    pub outputs: Vec<SummaryOutput>,
+}
+
+pub(super) struct SummaryOutput {
+    pub name: String,
+    pub dtype: DtypeClass,
+    // Refer to the expression itself in HAVING. A metric alias may coincide
+    // with a source column, in which case an alias reference is ambiguous.
+    pub expression: String,
+}
+
+impl CompiledSummary {
+    pub fn output(&self, name: &str) -> Result<&SummaryOutput, PredicateRefusal> {
+        self.outputs.iter().find(|item| item.name == name).ok_or_else(|| PredicateRefusal {
+            code: PredicateRefusalCode::ColumnUnknown,
+            message: format!("having requires an exact group column or metric alias: {name:?}"),
+            column: Some(name.to_owned()),
+            operator: None,
+            did_you_mean: self.outputs.iter().take(3).map(|item| item.name.clone()).collect(),
+        })
+    }
 }
 
 impl DatasetSummary {
@@ -109,8 +138,13 @@ impl DatasetSummary {
             if !seen.insert(column.column.as_str()) {
                 return Err(summary_refusal(format!("group_by repeats catalog column {:?}", column.column)));
             }
-            groups.push(quote_identifier(&column.column));
-            outputs.push(column.column.clone());
+            let expression = quote_identifier(&column.column);
+            groups.push(expression.clone());
+            outputs.push(SummaryOutput {
+                name: column.column.clone(),
+                dtype: column.dtype_class,
+                expression,
+            });
         }
         let mut projection = groups.clone();
         for metric in &self.metrics {
@@ -124,7 +158,11 @@ impl DatasetSummary {
             let column = metric.column.as_deref().map(|name| find_column_in_refs(name, columns)).transpose()?;
             let expression = metric.op.expression(column)?;
             projection.push(format!("{expression} AS {}", quote_identifier(alias)));
-            outputs.push(alias.to_owned());
+            let dtype = match (metric.op, column) {
+                (AggregateOp::Min | AggregateOp::Max, Some(source)) => source.dtype_class,
+                _ => DtypeClass::Number,
+            };
+            outputs.push(SummaryOutput { name: alias.to_owned(), dtype, expression });
         }
         Ok(CompiledSummary { projection, groups, outputs })
     }

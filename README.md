@@ -753,6 +753,23 @@ filters apply before grouping, and the limit applies to output groups.
 Use exact group output names or metric aliases in `order_by`. The same
 `summarize` JSON string works for MCP query plan, run, submit, and local export.
 
+To keep only groups with at least ten rows, use a `having` predicate inside
+`--summarize`. For example, this returns the five largest qualifying groups
+by total value.
+
+```sh
+fsnow query run --dataset events_daily \
+  --summarize '{"group_by":["ENTITY_ID"],"metrics":[{"op":"sum","column":"VALUE","as":"total"},{"op":"count","as":"rows"}],"having":{"column":"rows","op":"gte","value":10}}' \
+  --order-by '[{"column":"total","direction":"desc"},{"column":"ENTITY_ID"}]' --limit 5 --json
+```
+
+`--filter` selects source rows. `having` selects groups before ordering and
+limiting. It uses the same predicate syntax and typed bindings as `--filter`,
+including `and`, `or` and `not`. Refer to exact group column names or metric
+aliases. An ungrouped source column, unknown output or invalid predicate is
+refused before submission. Without `group_by`, the predicate can filter the
+whole-selection summary down to zero rows.
+
 The MCP `query_submit` tool uses the same handler: choose `sql` or `dataset_id`.
 Dataset axes and `limit` use string parameters; `statement_timeout` is an integer.
 It returns an accepted handle as ordinary content, including when cancellation

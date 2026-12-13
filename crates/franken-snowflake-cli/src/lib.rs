@@ -4157,7 +4157,7 @@ fn dataset_mode_inputs() -> Vec<InputSpec> {
             "summarize",
             "string",
             false,
-            "Dataset aggregation JSON with optional group_by columns and metrics [{op,column,as}]. Supports count, count_distinct, sum, avg, min, max. Omit column for count(*) (--summarize).",
+            "Dataset aggregation JSON with group_by columns, metrics [{op,column,as}] and optional having predicate on exact output names. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*). (--summarize)",
         ),
         input(
             "order_by",

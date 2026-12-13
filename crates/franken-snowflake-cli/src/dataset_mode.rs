@@ -263,7 +263,7 @@ fn plan_dataset_for(
     };
     let summarize = spec.summarize.as_deref().map(|raw| {
         serde_json::from_str::<DatasetSummary>(raw).map_err(|error| {
-            usage(format!("--summarize requires a JSON object with metrics and optional group_by: {error}"))
+            usage(format!("--summarize requires a JSON object with metrics, optional group_by and an optional having predicate: {error}"))
         })
     }).transpose()?;
     let order_by = match spec.order_by.as_deref() {

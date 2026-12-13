@@ -6906,6 +6906,61 @@ fn scan_export_dataset(harness: &Harness, server: &MockServer) -> String {
         .to_owned()
 }
 
+#[test]
+fn dataset_having_matches_the_offline_plan_and_refuses_source_only_columns() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f259";
+    let cert = TestCert::mint();
+    let server = MockServer::start(&cert, |request, _| {
+        if let Some(discovery) = dataset_export_discovery(request) {
+            return discovery;
+        }
+        if request.is_submit() {
+            return result_set(
+                HANDLE,
+                &[("ENTITY_ID", "TEXT", None, None), ("n", "FIXED", Some(38), Some(0))],
+                &[vec![Some("A"), Some("2")]],
+            );
+        }
+        not_found()
+    });
+    let h = Harness::new("dataset-having", &cert);
+    let dataset = scan_export_dataset(&h, &server);
+    let before = server.seen().len();
+    let summary = r#"{"group_by":["ENTITY_ID"],"metrics":[{"op":"count","as":"n"}],"having":{"column":"n","op":"gte","value":2}}"#;
+    let mut args = [
+        "query", "plan", "--dataset", &dataset, "--from", "2024-01-01",
+        "--summarize", summary, "--order-by", r#"[{"column":"n","direction":"desc"}]"#,
+        "--limit", "4", "--json",
+    ];
+    let plan = h.run(server.port, &args);
+    assert_eq!(plan.exit, 0, "{}", plan.context());
+    assert_eq!(server.seen().len(), before);
+    args[1] = "run";
+    let run = h.run(server.port, &args);
+    assert_eq!(run.exit, 0, "{}", run.context());
+    assert_eq!(run.envelope["data"]["row_count"], 1);
+    let seen = server.seen();
+    assert_eq!(seen.len(), before + 1);
+    let body = seen[before].body_json();
+    assert_eq!(body["statement"], plan.envelope["data"]["sql"]);
+    assert_eq!(body["bindings"], plan.envelope["data"]["bindings"]);
+    assert!(body["statement"].as_str().is_some_and(|sql| sql.ends_with(
+        r#"WHERE "EVENT_DATE" >= ? GROUP BY "ENTITY_ID" HAVING COUNT(*) >= ? ORDER BY 2 DESC NULLS LAST LIMIT ?"#
+    )));
+    assert_eq!(body["bindings"]["2"], serde_json::json!({"type":"FIXED","value":"2"}));
+    assert_eq!(body["bindings"]["3"]["value"], "4");
+
+    // AMOUNT is in the source table but is neither grouped nor a metric alias.
+    args[7] = r#"{"group_by":["ENTITY_ID"],"metrics":[{"op":"count","as":"n"}],"having":{"column":"AMOUNT","op":"gte","value":2}}"#;
+    for operation in ["run", "submit"] {
+        args[1] = operation;
+        let refused = h.run(server.port, &args);
+        assert_ne!(refused.exit, 0, "{}", refused.context());
+        assert!(refused.envelope.to_string().contains("FSNOW_COLUMN_UNKNOWN"));
+        assert_eq!(server.seen().len(), before + 1);
+    }
+}
+
 /// The persisted catalog and offline plan feed the actual async POST. Handoff
 /// retains SQL bounds and provenance without polling or exposing bound values.
 #[test]
