@@ -1654,6 +1654,10 @@ fn every_operator_has_a_schema_and_typos_get_suggestions() {
 fn text_verbs_refuse_or_explain_offline() {
     let h = Harness::new("text");
     let search = h.run(&["text", "search", "notes", "refund", "--json"]);
+    let fetch = h.run(&[
+        "text", "fetch", "notes", "fsnow-text:v1:query:receipt:BODY:0",
+        "--version", "v1", "--max-chars", "400", "--json",
+    ]);
     let index = h.run(&[
         "text",
         "index",
@@ -1670,11 +1674,13 @@ fn text_verbs_refuse_or_explain_offline() {
     if cfg!(feature = "frankensearch") {
         assert_eq!(search.exit, 7, "{}", search.stdout);
         assert_eq!(search.code(), "FSNOW-7002");
+        assert_eq!(fetch.exit, 7, "{}", fetch.stdout);
+        assert_eq!(fetch.code(), "FSNOW-7002");
         assert!(search.stdout.contains("text index"), "{}", search.stdout);
         let traversal = h.run(&["text", "search", "../x", "refund", "--json"]);
         assert_eq!(traversal.exit, 64, "{}", traversal.stdout);
     } else {
-        for (run, command) in [(&search, "text.search"), (&index, "text.index")] {
+        for (run, command) in [(&search, "text.search"), (&index, "text.index"), (&fetch, "text.fetch")] {
             assert_eq!(run.exit, 64, "{}", run.stdout);
             let value = assert_envelope(run, command);
             assert_eq!(value["outcome_kind"], "refusal", "{value}");

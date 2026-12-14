@@ -274,6 +274,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ?","bindings_env":"INVALID_DECFLOAT_BIND"}}}"#,
         r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"catalog_lineage","arguments":{"profile":"column-lineage","object":"DB.PUBLIC.EVENTS.OWNER_ID","direction":"up"}}}"#,
         r#"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"catalog_lineage","arguments":{"profile":"column-lineage","object":"REFERENCE.PUBLIC.PEOPLE.ID","direction":"down"}}}"#,
+        r#"{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"text_fetch","arguments":{"index":"notes","handle":"fsnow-text:v1:query:receipt:BODY:0","version":"v1","max_chars":400}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -337,6 +338,25 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         assert_eq!(nodes[0]["via"], "foreign_key");
         assert_eq!(stable(via_mcp), stable(via_cli));
     }
+    let fetch_cli = Command::new(BIN)
+        .args([
+            "text", "fetch", "notes", "fsnow-text:v1:query:receipt:BODY:0",
+            "--version=v1", "--max-chars=400", "--json",
+        ])
+        .env_clear()
+        .env("HOME", &data_dir)
+        .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("CLI text fetch");
+    let via_cli: serde_json::Value =
+        serde_json::from_slice(&fetch_cli.stdout).expect("CLI text fetch JSON");
+    assert_eq!(fetch_cli.status.code(), Some(if cfg!(feature = "frankensearch") { 7 } else { 64 }));
+    assert_eq!(via_cli["command_id"], "text.fetch");
+    let via_mcp: serde_json::Value = serde_json::from_str(
+        responses[&203]["result"]["content"][0]["text"]
+            .as_str().expect("text fetch shared envelope"),
+    ).expect("MCP text fetch JSON");
+    assert_eq!(stable(via_mcp), stable(via_cli));
     for (id, target, database, expected_exit) in [
         (34, "diff-target", None, 0),
         (35, "diff-other-profile", None, 7),
@@ -481,6 +501,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "profile_doctor",
         "text_index",
         "text_search",
+        "text_fetch",
     ];
     assert_eq!(tools.len(), expected_names.len(), "{names:?}");
     for expected in expected_names {
@@ -506,6 +527,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert_eq!(hint("export_fetch", "idempotentHint"), Some(false.into()));
     assert_eq!(hint("text_index", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("text_search", "readOnlyHint"), Some(true.into()));
+    assert_eq!(hint("text_fetch", "readOnlyHint"), Some(true.into()));
+    assert_eq!(hint("text_fetch", "openWorldHint"), Some(false.into()));
 
     // Catalog navigation reaches the same credential boundary through MCP.
     // Flag-like exact names stay values, and neither path fabricates inventory.

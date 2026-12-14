@@ -1184,12 +1184,15 @@ and lexical (Tantivy BM25) tiers only; nothing downloads a model. <!-- claim:tex
 
 | Command | What it does |
 |---|---|
-| `fsnow text index --profile <p> --sql <select> --column <COL> [--column <COL>]... [--id-column <COL>] --name <index> [--max-rows <n>] --json` | Run one read statement live (the same guard, receipt and `--max-rows` bound as `export run`) and index every non-null, non-blank cell of the named columns. Each document keeps its row, column, `--id-column` value, and the statement's receipt hash. An unknown column is a usage error that lists the result's columns and points at `receipt refetch`, so the rows need not be read again. A rebuild of the same name replaces what `text search` reads; the older version stays on disk under `<data dir>/text-indexes/<name>/` and is never read again. Query text carries no rights label, so documents are `restricted` |
+| `fsnow text index --profile <p> --sql <select> --column <COL> [--column <COL>]... [--id-column <COL>] --name <index> [--max-rows <n>] --json` | Run one read statement live (the same guard, receipt and `--max-rows` bound as `export run`) and index every non-null, non-blank cell of the named columns. Each document keeps its row, column, `--id-column` value, and the statement's receipt hash. An unknown column is a usage error that lists the result's columns and points at `receipt refetch`, so the rows need not be read again. A rebuild of the same name replaces what `text search` reads; the older version stays on disk under `<data dir>/text-indexes/<name>/` and can be retrieved explicitly with `text fetch --version`. Query text carries no rights label, so documents are `restricted` |
 | `fsnow text search <index> "<words>" [--limit <n>] --json` | Rank the index's documents by the query, offline. Each hit has its row, column, id, a snippet of at most 240 characters around the first query word, and a rights class; `data.source` names the receipt, statement handle and SQL preview the text came from. Nothing matching is an empty success; a missing index is `FSNOW-7002` naming `text index` |
+| `fsnow text fetch <index> <handle> [--version <version>] [--max-chars <n>] --json` | Retrieve the stored text behind a search hit offline, with its complete receipt/query/row/column provenance and rights class. Defaults to the current index version; pass the version from a search result to retrieve that immutable version after a rebuild. Returns at most 65,536 Unicode characters by default (explicit maximum 1,000,000), after shared secret redaction. `text_chars`, `returned_chars`, `truncated`, and `text_redacted` describe the returned text; a bounded prefix is `partial_success`. Missing or foreign handles are typed errors, and older versions are never selected implicitly |
 
 ```bash
 fsnow text index --profile demo-prod --sql "select ticket_id, body from support.tickets where opened_at > dateadd(day, -30, current_date)" --column BODY --id-column TICKET_ID --name tickets --json
 fsnow text search tickets "refund policy" --limit 5 --json
+# Use the handle and version returned by search.
+fsnow text fetch tickets '<handle>' --version '<version>' --max-chars 200000 --json
 ```
 
 ### MCP and TUI

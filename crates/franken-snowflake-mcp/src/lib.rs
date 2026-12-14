@@ -285,6 +285,7 @@ mod fastmcp_surface {
         ExportFetch,
         TextIndex,
         TextSearch,
+        TextFetch,
     }
 
     const READ_VERBS: &[ReadVerb] = &[
@@ -324,6 +325,7 @@ mod fastmcp_surface {
         ReadVerb::ExportFetch,
         ReadVerb::TextIndex,
         ReadVerb::TextSearch,
+        ReadVerb::TextFetch,
     ];
 
     #[derive(Clone, Copy)]
@@ -917,6 +919,19 @@ mod fastmcp_surface {
                     ],
                     tags: &["text", "search", "snowflake"],
                 },
+                Self::TextFetch => ToolSpec {
+                    name: "text_fetch",
+                    description: "Retrieve the full indexed document behind a text_search handle without contacting Snowflake. Returns exact row, column, receipt and query provenance. Defaults to the current index version; use the version from a search result to retrieve a retained immutable version. max_chars bounds Unicode text and reports truthful truncation.",
+                    open_world_hint: false,
+                    read_only: true,
+                    params: vec![
+                        ParamSpec::string("index", "Index name.", true),
+                        ParamSpec::string("handle", "Exact document handle returned by text_search.", true),
+                        ParamSpec::string("version", "Immutable version from a search result; defaults to the current version.", false),
+                        ParamSpec::bounded_integer("max_chars", "Maximum Unicode characters to return; partial text reports exact counts and truncation.", 1, 1_000_000, 65_536),
+                    ],
+                    tags: &["text", "retrieval", "offline"],
+                },
                 Self::TextSearch => ToolSpec {
                     name: "text_search",
                     description: "Rank the documents of a local text index (built by `text_index`) by the query's words, offline; each hit names its row, column, id, a snippet, and the index's receipt.",
@@ -1265,6 +1280,21 @@ mod fastmcp_surface {
                         }
                     }
                     args.push("--json".to_string());
+                    Ok(args)
+                }
+                Self::TextFetch => {
+                    let mut args = vec![
+                        "text".to_owned(), "fetch".to_owned(),
+                        required_string(arguments, "index")?,
+                        required_string(arguments, "handle")?,
+                    ];
+                    if let Some(version) = optional_string(arguments, "version")? {
+                        args.push(format!("--version={version}"));
+                    }
+                    if let Some(max_chars) = optional_bounded_integer(arguments, "max_chars", 1, 1_000_000)? {
+                        args.push(format!("--max-chars={max_chars}"));
+                    }
+                    args.push("--json".to_owned());
                     Ok(args)
                 }
                 Self::TextSearch => {
@@ -4119,6 +4149,34 @@ mod fastmcp_surface {
                 }
             };
             assert_eq!(missing_location.code, McpErrorCode::InvalidParams);
+            Ok(())
+        }
+
+        #[test]
+        fn text_fetch_preserves_version_and_output_bound_as_an_offline_read() -> Result<(), String> {
+            let args = ReadVerb::TextFetch.cli_args(&json!({
+                "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0",
+                "version": "v123-old", "max_chars": 400,
+            })).map_err(|error| format!("{error:?}"))?;
+            assert_eq!(args, ["text", "fetch", "notes", "fsnow-text:v1:query:receipt:BODY:0", "--version=v123-old", "--max-chars=400", "--json"]);
+            for invalid in [json!(0), json!(1_000_001), json!(1.5), json!("400")] {
+                assert!(ReadVerb::TextFetch.cli_args(&json!({
+                    "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0", "max_chars": invalid,
+                })).is_err());
+            }
+            assert!(ReadVerb::TextFetch.cli_args(&json!({
+                "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0", "sql": "select 1",
+            })).is_err());
+            let tools = build_mcp_server(fake_runner).tools();
+            let tool = tools.iter().find(|tool| tool.name == "text_fetch").ok_or("missing text_fetch")?;
+            assert_eq!(tool.input_schema["required"], json!(["index", "handle"]));
+            assert_eq!(tool.input_schema["properties"]["max_chars"]["default"], 65_536);
+            assert_eq!(tool.input_schema["properties"]["max_chars"]["maximum"], 1_000_000);
+            let annotations = serde_json::to_value(tool.annotations.as_ref().ok_or("missing annotations")?)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(annotations["readOnlyHint"], true);
+            assert_eq!(annotations["openWorldHint"], false);
+            assert!(read_only_tool_names().contains(&"text_fetch"));
             Ok(())
         }
 

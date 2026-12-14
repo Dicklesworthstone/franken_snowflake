@@ -237,6 +237,9 @@ enum Command {    Help,
         query: String,
         limit: Option<String>,
     },
+    TextFetch {
+        spec: text_surface::TextFetchSpec,
+    },
 }
 
 /// `mcp serve --http` options, parsed without the `mcp` feature so the default
@@ -813,6 +816,16 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         invocation: "franken-snowflake text search <index> <query> [--limit <n>] --json",
         output_contract_id: "fsnow.text.search.v1",
         description: "Rank the documents of a local text index by the query, offline: each hit names its row, column, id-column value, a snippet, and the index's receipt (feature frankensearch).",
+        read_only: true,
+        provider_network: false,
+        mutates_local_state: false,
+        sensitive_output: true,
+    },
+    CommandSpec {
+        id: "text.fetch",
+        invocation: "franken-snowflake text fetch <index> <handle> [--version <version>] [--max-chars <n>] --json",
+        output_contract_id: "fsnow.text.fetch.v1",
+        description: "Retrieve an indexed document and its exact source provenance offline by a text search handle. Defaults to the current index version; an explicit version retrieves a retained immutable version. Text is bounded with truthful character counts and truncation (feature frankensearch).",
         read_only: true,
         provider_network: false,
         mutates_local_state: false,
@@ -1945,6 +1958,26 @@ fn parse_mcp(args: &[String], output: OutputFormat) -> Result<Command, Outcome> 
 
 fn parse_text(args: &[String], output: OutputFormat) -> Result<Command, Outcome> {
     match args.get(1).map(String::as_str) {
+        Some("fetch") => {
+            let positional = |index: usize| {
+                args.get(index).filter(|value| !value.starts_with('-')).cloned()
+            };
+            let (Some(name), Some(handle)) = (positional(2), positional(3)) else {
+                return Err(usage_error(
+                    output, "text.fetch", "fsnow.text.fetch.v1",
+                    "Missing <index> or <handle> for text fetch; use a document handle returned by text search.",
+                    vec!["franken-snowflake text fetch <index> <handle> --json".to_owned()],
+                    vec![],
+                ));
+            };
+            Ok(Command::TextFetch {
+                spec: text_surface::TextFetchSpec {
+                    name, handle,
+                    version: value_after(args, "--version"),
+                    max_chars: value_after(args, "--max-chars"),
+                },
+            })
+        }
         Some("index") => Ok(Command::TextIndex {
             spec: text_surface::TextIndexSpec {
                 profile: resolve_profile(value_after(args, "--profile")),
@@ -1990,14 +2023,15 @@ fn parse_text(args: &[String], output: OutputFormat) -> Result<Command, Outcome>
             "help",
             "fsnow.help.v1",
             &format!(
-                "Unknown `text` subcommand `{}`; use `text index` or `text search`.",
+                "Unknown `text` subcommand `{}`; use `text index`, `text search`, or `text fetch`.",
                 other.unwrap_or("")
             ),
             vec![
                 "franken-snowflake text index --profile <profile> --sql <select> --column <COL> --name <index> --json".to_string(),
                 "franken-snowflake text search <index> <query> --json".to_string(),
+                "franken-snowflake text fetch <index> <handle> --json".to_string(),
             ],
-            did_you_mean(other.unwrap_or(""), &["index", "search"]),
+            did_you_mean(other.unwrap_or(""), &["index", "search", "fetch"]),
         )),
     }
 }
@@ -2307,6 +2341,9 @@ fn dispatch(invocation: Invocation) -> Outcome {
         Command::TextIndex { spec } => text_index_dispatch(invocation.output, request_id, spec),
         Command::TextSearch { name, query, limit } => {
             text_search_dispatch(invocation.output, request_id, name, query, limit)
+        }
+        Command::TextFetch { spec } => {
+            text_surface::text_fetch_outcome(invocation.output, request_id, spec)
         }
         Command::McpServe { http } => {
             #[cfg(feature = "mcp")]
@@ -4082,6 +4119,13 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 false,
                 "Most hits to return, 1-100 (--limit; default 10)",
             ),
+            OUTPUT_INPUT,
+        ],
+        "text.fetch" => vec![
+            input("index", "string", true, "positional: index name"),
+            input("handle", "string", true, "positional: exact document handle returned by text search"),
+            input("version", "string", false, "Retained immutable index version (--version); defaults to the current version"),
+            input("max_chars", "integer", false, "Maximum Unicode characters to return, 1-1000000 (--max-chars; default 65536); partial output reports exact counts and truncation"),
             OUTPUT_INPUT,
         ],
         "mcp.serve" => vec![
@@ -7186,6 +7230,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::McpServe { .. } => "mcp.serve",
         Command::TextIndex { .. } => "text.index",
         Command::TextSearch { .. } => "text.search",
+        Command::TextFetch { .. } => "text.fetch",
     })
 }
 
@@ -7309,6 +7354,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--limit"
             | "--location"
             | "--max-file-size"
+            | "--max-chars"
             | "--max-rows"
             | "--max-stage-refs"
             | "--name"
@@ -7326,6 +7372,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--statement-timeout"
             | "--to"
             | "--wait-timeout"
+            | "--version"
             | "--warehouse"
     )
 }
