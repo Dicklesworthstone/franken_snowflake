@@ -484,16 +484,13 @@ pub(crate) mod frankenpandas {
             SnowflakeLogicalType::Time
             | SnowflakeLogicalType::TimestampNtz
             | SnowflakeLogicalType::TimestampLtz => {
-                let (seconds, nanos) = parse_fractional_seconds(text)
-                    .ok_or_else(|| decode_error(source, "expected fractional epoch seconds"))?;
-                Scalar::Datetime64(seconds_to_nanos(seconds, nanos, source)?)
+                Scalar::Datetime64(temporal_nanos(text, meta.logical_type, source)?)
             }
             SnowflakeLogicalType::TimestampTz => {
                 let (seconds_part, offset_part) = text.split_once(' ').ok_or_else(|| {
                     decode_error(source, "TIMESTAMP_TZ must be \"<seconds> <offset>\"")
                 })?;
-                let (seconds, nanos) = parse_fractional_seconds(seconds_part)
-                    .ok_or_else(|| decode_error(source, "expected fractional epoch seconds"))?;
+                let nanos = temporal_nanos(seconds_part, meta.logical_type, source)?;
                 let encoded_offset = offset_part
                     .parse::<i32>()
                     .map_err(|_| decode_error(source, "TIMESTAMP_TZ offset must be an integer"))?;
@@ -504,7 +501,7 @@ pub(crate) mod frankenpandas {
                     return Err(decode_error(source, "TIMESTAMP_TZ offset is out of range"));
                 }
                 return Ok(MaterializedCell {
-                    scalar: Scalar::Datetime64(seconds_to_nanos(seconds, nanos, source)?),
+                    scalar: Scalar::Datetime64(nanos),
                     missing_kind: None,
                     timestamp_tz_offset_minutes: Some(encoded_offset - 1440),
                 });
@@ -617,7 +614,25 @@ pub(crate) mod frankenpandas {
         !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
     }
 
-    pub(crate) fn parse_fractional_seconds(text: &str) -> Option<(i64, u32)> {
+    /// Decode temporal seconds identically for owned rows and raw partitions.
+    /// Every digit is checked: extra fractional digits are accepted only when
+    /// they are zero, so narrowing to nanoseconds never rounds or truncates.
+    pub(crate) fn temporal_nanos(
+        text: &str,
+        logical_type: SnowflakeLogicalType,
+        source: &SnowflakeColumn,
+    ) -> FrameResult<i64> {
+        let (seconds, nanos) = parse_fractional_seconds(text)
+            .ok_or_else(|| decode_error(source, "expected exact fractional epoch seconds"))?;
+        // Seconds are floored for negative fractions. This also rejects a
+        // negative subsecond TIME while still accepting signed zero.
+        if logical_type == SnowflakeLogicalType::Time && !(0..86_400).contains(&seconds) {
+            return Err(decode_error(source, "TIME must be within a single day"));
+        }
+        seconds_to_nanos(seconds, nanos, source)
+    }
+
+    fn parse_fractional_seconds(text: &str) -> Option<(i64, u32)> {
         let negative = text.starts_with('-');
         let (int_str, frac_nanos) = match text.split_once('.') {
             Some((int_str, frac)) => (int_str, frac_to_nanos(frac)?),
@@ -632,15 +647,24 @@ pub(crate) mod frankenpandas {
     }
 
     fn frac_to_nanos(frac: &str) -> Option<u32> {
-        if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+        if frac.is_empty() {
             return None;
         }
-        let mut nanos = String::with_capacity(9);
-        nanos.extend(frac.chars().take(9));
-        while nanos.len() < 9 {
-            nanos.push('0');
+        let mut nanos = 0_u32;
+        for (index, byte) in frac.bytes().enumerate() {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            if index < 9 {
+                nanos = nanos * 10 + u32::from(byte - b'0');
+            } else if byte != b'0' {
+                return None;
+            }
         }
-        nanos.parse::<u32>().ok()
+        for _ in frac.len()..9 {
+            nanos *= 10;
+        }
+        Some(nanos)
     }
 
     pub(crate) fn days_to_nanos(days: i64, source: &SnowflakeColumn) -> FrameResult<i64> {

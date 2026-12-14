@@ -4,7 +4,7 @@ use fp_types::{DType, Scalar};
 use crate::frankenpandas::{
     FrameColumn, FrameColumnMeta, FrameError, FrameMissingKind, FrameResult, FrameStorageKind,
     FrankenPandasFrame, SnowflakeColumn, SnowflakeLogicalType, days_to_nanos, decode_error,
-    is_decfloat_decimal, is_even_hex, is_fixed_decimal, seconds_to_nanos,
+    is_decfloat_decimal, is_even_hex, is_fixed_decimal, temporal_nanos,
 };
 
 /// A raw result partition referencing uncompressed `jsonv2` bytes directly.
@@ -964,24 +964,20 @@ fn feed_cell(
             | SnowflakeLogicalType::TimestampNtz
             | SnowflakeLogicalType::TimestampLtz,
         ) => {
-            let (seconds, nanos_part) = parse_fractional_seconds_fast(text)
-                .ok_or_else(|| decode_error(source, "expected fractional epoch seconds"))?;
-            let nanos = seconds_to_nanos(seconds, nanos_part, source)?;
+            let nanos = temporal_nanos(text, meta.logical_type, source)?;
             b.push_value(nanos);
         }
         (ColumnBuilderKind::TimestampTz(b), SnowflakeLogicalType::TimestampTz) => {
             let (seconds_part, offset_part) = text.split_once(' ').ok_or_else(|| {
                 decode_error(source, "TIMESTAMP_TZ must be \"<seconds> <offset>\"")
             })?;
-            let (seconds, nanos_part) = parse_fractional_seconds_fast(seconds_part)
-                .ok_or_else(|| decode_error(source, "expected fractional epoch seconds"))?;
+            let nanos = temporal_nanos(seconds_part, meta.logical_type, source)?;
             let encoded_offset = offset_part
                 .parse::<i32>()
                 .map_err(|_| decode_error(source, "TIMESTAMP_TZ offset must be an integer"))?;
             if !(0..=2880).contains(&encoded_offset) {
                 return Err(decode_error(source, "TIMESTAMP_TZ offset is out of range"));
             }
-            let nanos = seconds_to_nanos(seconds, nanos_part, source)?;
             b.push_value(nanos, encoded_offset - 1440);
         }
         (ColumnBuilderKind::Utf8(b), SnowflakeLogicalType::Fixed) => {
@@ -1042,42 +1038,6 @@ fn parse_scale0_int_fast(text: &str) -> Option<i64> {
         return None;
     }
     text.parse::<i64>().ok()
-}
-
-#[inline(always)]
-fn parse_fractional_seconds_fast(text: &str) -> Option<(i64, u32)> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let negative = bytes[0] == b'-';
-    let (int_str, frac_nanos) = match text.split_once('.') {
-        Some((int_str, frac)) => (int_str, frac_to_nanos_fast(frac.as_bytes())?),
-        None => (text, 0),
-    };
-    let int_part = int_str.parse::<i64>().ok()?;
-    if !negative || frac_nanos == 0 {
-        Some((int_part, frac_nanos))
-    } else {
-        Some((int_part.checked_sub(1)?, 1_000_000_000 - frac_nanos))
-    }
-}
-
-#[inline(always)]
-fn frac_to_nanos_fast(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut nanos: u32 = 0;
-    let mut factor: u32 = 100_000_000;
-    for &b in bytes.iter().take(9) {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        nanos = nanos.checked_add((b - b'0') as u32 * factor)?;
-        factor /= 10;
-    }
-    Some(nanos)
 }
 
 #[inline(always)]
