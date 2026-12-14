@@ -395,6 +395,23 @@ impl std::fmt::Display for LifecycleError {
 
 impl std::error::Error for LifecycleError {}
 
+/// Partition downloads accept only completed responses after transport retries
+/// and credential refresh. This check is independent of assembly order, so a
+/// rejected HTTP response can stop a concurrent window before slower siblings.
+pub(crate) fn validate_partition_status(
+    class: ResponseClass,
+    partition: u32,
+) -> Result<(), LifecycleError> {
+    if matches!(class, ResponseClass::Completed) {
+        Ok(())
+    } else {
+        Err(LifecycleError::new(
+            LifecycleErrorCode::UnexpectedStatus,
+            format!("partition {partition} returned a non-200 status"),
+        ))
+    }
+}
+
 /// Internal phase of the lifecycle.
 // `Assembling` holds the in-flight `ResultSet`; `Pending`/`Done` are unit-like.
 // The machine transitions once per network round-trip, so boxing the result set
@@ -779,12 +796,9 @@ impl StatementMachine {
         partition: u32,
         body: &[u8],
     ) -> Result<Progress, LifecycleError> {
-        if !matches!(class, ResponseClass::Completed) {
+        if let Err(error) = validate_partition_status(class, partition) {
             self.phase = Phase::Done;
-            return Err(LifecycleError::new(
-                LifecycleErrorCode::UnexpectedStatus,
-                format!("partition {partition} returned a non-200 status"),
-            ));
+            return Err(error);
         }
         let Phase::Assembling {
             result_set,

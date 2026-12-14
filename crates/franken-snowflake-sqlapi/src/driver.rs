@@ -1970,13 +1970,12 @@ impl<T: StatementTransport> StatementTransport for CancelRecorder<'_, T> {
         cx: &Cx,
         request: PartitionHttpRequest,
     ) -> TransportOutcome<PartitionBody> {
-        if self.owns_statement {
-            self.inner.fetch_partition(cx, request).await
-        } else {
-            match answered_before_cancel(cx, self.inner.fetch_partition(cx, request)).await {
-                Some(outcome) => outcome,
-                None => TransportOutcome::cancelled(local_cancel_reason(cx)),
-            }
+        // Result GETs cannot create a statement. An owned download must also
+        // stop waiting for an unanswered GET when its caller cancels, so the
+        // driver can reach the separately bounded remote cleanup promptly.
+        match answered_before_cancel(cx, self.inner.fetch_partition(cx, request)).await {
+            Some(outcome) => outcome,
+            None => TransportOutcome::cancelled(local_cancel_reason(cx)),
         }
     }
 
@@ -2910,38 +2909,43 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 stats.partitions_fetched = stats
                     .partitions_fetched
                     .saturating_add(window_end.saturating_sub(next));
+                if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                    return guard
+                        .cancel_locally(cx, provider, &auth, &handle, reason)
+                        .await;
+                }
+                let fetched = match fetched {
+                    SnowflakeOutcome::Ok(responses) => responses,
+                    SnowflakeOutcome::Err(error) => {
+                        return guard
+                            .abandon_with_error(cx, provider, &auth, &handle, error)
+                            .await;
+                    }
+                    SnowflakeOutcome::Cancelled(reason) => {
+                        return guard
+                            .cancel_locally(cx, provider, &auth, &handle, reason)
+                            .await;
+                    }
+                    SnowflakeOutcome::Panicked(payload) => {
+                        return guard
+                            .abandon_with_outcome(
+                                cx,
+                                provider,
+                                &auth,
+                                &handle,
+                                SnowflakeOutcome::panicked(payload),
+                            )
+                            .await;
+                    }
+                };
                 let mut after_window = None;
-                for (offset, fetch) in fetched.into_iter().enumerate() {
-                    if let Some(bounds) = observation_bounds.as_mut()
-                        && let Some(reason) = bounds.interruption(cx)
-                    {
-                        return SnowflakeOutcome::cancelled(reason);
+                for (offset, mut response) in fetched.into_iter().enumerate() {
+                    if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                        return guard
+                            .cancel_locally(cx, provider, &auth, &handle, reason)
+                            .await;
                     }
                     let index = next.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
-                    let mut response = match fetch {
-                        SnowflakeOutcome::Ok(response) => response,
-                        SnowflakeOutcome::Err(error) => {
-                            return guard
-                                .abandon_with_error(cx, provider, &auth, &handle, error)
-                                .await;
-                        }
-                        SnowflakeOutcome::Cancelled(reason) => {
-                            return guard
-                                .cancel_locally(cx, provider, &auth, &handle, reason)
-                                .await;
-                        }
-                        SnowflakeOutcome::Panicked(payload) => {
-                            return guard
-                                .abandon_with_outcome(
-                                    cx,
-                                    provider,
-                                    &auth,
-                                    &handle,
-                                    SnowflakeOutcome::panicked(payload),
-                                )
-                                .await;
-                        }
-                    };
                     if response.status == StatusClass::Unauthorized {
                         // A prior partition's progress callback may have
                         // cancelled this window. Do not refresh credentials or
@@ -3318,17 +3322,17 @@ impl<T: StatementTransport> Drop for DropGuard<'_, T> {
     }
 }
 
-/// Fetch `partitions` with every request in flight at once and return the
-/// outcomes in partition order. Nothing is abandoned mid-window: each fetch runs
-/// to its own terminal outcome, so a cancellation surfaces as `Cancelled` for
-/// that partition rather than as a dropped request.
+/// Fetch `partitions` concurrently, returning successful bodies in partition
+/// order. A terminal transport outcome stops the window; its remaining GET
+/// futures are owned here and dropped before the driver performs remote cleanup.
+/// HTTP responses such as 401 remain available for the driver's bounded retry.
 async fn fetch_window<T: StatementTransport>(
     cx: &Cx,
     client: &T,
     auth: &AuthorizationDescriptor,
     handle: &StatementHandle,
     partitions: std::ops::Range<u32>,
-) -> Vec<TransportOutcome<PartitionBody>> {
+) -> TransportOutcome<Vec<PartitionBody>> {
     let pending: Vec<_> = partitions
         .map(|partition| {
             let request = PartitionHttpRequest {
@@ -3336,46 +3340,77 @@ async fn fetch_window<T: StatementTransport>(
                 statement_handle: handle.clone(),
                 partition,
             };
-            Some(Box::pin(client.fetch_partition(cx, request)))
+            Some(Box::pin(async move {
+                let outcome = client.fetch_partition(cx, request).await;
+                if let SnowflakeOutcome::Ok(response) = &outcome
+                    && response.status != StatusClass::Unauthorized
+                    && let Err(error) = crate::lifecycle::validate_partition_status(
+                        response_class(response.status),
+                        partition,
+                    )
+                {
+                    return SnowflakeOutcome::err(error.into_snowflake_error());
+                }
+                outcome
+            }))
         })
         .collect();
     let done = pending.iter().map(|_| None).collect();
     JoinInOrder { pending, done }.await
 }
 
-/// Drives a fixed set of futures inside the current task: every still-pending
-/// future is polled on each wake, and the join resolves once all have completed,
-/// yielding their outputs in the original order. It holds the futures by their
-/// own type (no trait object), so the join is `Send` whenever they are.
-struct JoinInOrder<F: Future> {
+/// Drives a fixed set of transport futures inside the current task. Poll every
+/// sibling once per wake so ready exchanges settle, then stop on the first
+/// terminal outcome without waiting for unrelated, unanswered GETs. Successful
+/// windows retain their original order. No partition task outlives this join.
+struct JoinInOrder<F, T> {
     pending: Vec<Option<Pin<Box<F>>>>,
-    done: Vec<Option<F::Output>>,
+    done: Vec<Option<T>>,
 }
 
-impl<F: Future> Future for JoinInOrder<F>
+impl<F, T> Future for JoinInOrder<F, T>
 where
-    F::Output: Unpin,
+    F: Future<Output = TransportOutcome<T>>,
+    T: Unpin,
 {
-    type Output = Vec<F::Output>;
+    type Output = TransportOutcome<Vec<T>>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let mut all_done = true;
+        let mut terminal = None;
         for (slot, done) in this.pending.iter_mut().zip(this.done.iter_mut()) {
             if let Some(future) = slot.as_mut() {
                 match future.as_mut().poll(context) {
                     Poll::Ready(value) => {
-                        *done = Some(value);
                         *slot = None;
+                        let failure = match value {
+                            SnowflakeOutcome::Ok(value) => {
+                                *done = Some(value);
+                                None
+                            }
+                            SnowflakeOutcome::Err(error) => Some(SnowflakeOutcome::err(error)),
+                            SnowflakeOutcome::Cancelled(reason) => {
+                                Some(SnowflakeOutcome::cancelled(reason))
+                            }
+                            SnowflakeOutcome::Panicked(payload) => {
+                                Some(SnowflakeOutcome::panicked(payload))
+                            }
+                        };
+                        if terminal.is_none() {
+                            terminal = failure;
+                        }
                     }
                     Poll::Pending => all_done = false,
                 }
             }
         }
-        if all_done {
-            Poll::Ready(this.done.iter_mut().filter_map(Option::take).collect())
-        } else {
-            Poll::Pending
+        match terminal {
+            Some(outcome) => Poll::Ready(outcome),
+            None if all_done => Poll::Ready(SnowflakeOutcome::ok(
+                this.done.iter_mut().filter_map(Option::take).collect(),
+            )),
+            None => Poll::Pending,
         }
     }
 }
@@ -3701,6 +3736,9 @@ mod tests {
         /// Per-partition answer queues (a partition may be scripted more than
         /// once, e.g. `401` then the body).
         partitions: RefCell<BTreeMap<u32, VecDeque<Scripted>>>,
+        /// Empty answer queues for these partitions remain pending until the
+        /// test supplies an answer, or until their owned GET future is dropped.
+        pending_partitions: RefCell<Vec<u32>>,
         cancels_after_local: RefCell<Vec<(StatementHandle, CancelKind)>>,
         local_cancel_auth: RefCell<Vec<String>>,
         orphan_cancels: RefCell<Vec<StatementHandle>>,
@@ -3746,6 +3784,7 @@ mod tests {
                 polls: RefCell::new(Vec::new()),
                 polled: RefCell::new(Vec::new()),
                 partitions: RefCell::new(BTreeMap::new()),
+                pending_partitions: RefCell::new(Vec::new()),
                 cancels_after_local: RefCell::new(Vec::new()),
                 local_cancel_auth: RefCell::new(Vec::new()),
                 orphan_cancels: RefCell::new(Vec::new()),
@@ -3884,17 +3923,42 @@ mod tests {
             if self.yield_once.get() {
                 YieldOnce { yielded: false }.await;
             }
+            let mut next = self
+                .partitions
+                .borrow_mut()
+                .get_mut(&request.partition)
+                .and_then(VecDeque::pop_front);
+            if next.is_none()
+                && self
+                    .pending_partitions
+                    .borrow()
+                    .contains(&request.partition)
+            {
+                let mut pending = PendingPartition {
+                    events: &self.partition_events,
+                    partition: request.partition,
+                    answered: false,
+                };
+                next = std::future::poll_fn(|_| {
+                    match self
+                        .partitions
+                        .borrow_mut()
+                        .get_mut(&request.partition)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        Some(answer) => Poll::Ready(Some(answer)),
+                        None => Poll::Pending,
+                    }
+                })
+                .await;
+                pending.answered = true;
+            }
             if self.cancel_with_partition_response.get() == Some(request.partition) {
                 cx.cancel_with(CancelKind::User, Some("cancelled during partition fetch"));
             }
             self.partition_events
                 .borrow_mut()
                 .push(("done", request.partition));
-            let next = self
-                .partitions
-                .borrow_mut()
-                .get_mut(&request.partition)
-                .and_then(VecDeque::pop_front);
             match next {
                 Some(Scripted::Ok(status, body)) => TransportOutcome::ok(PartitionBody {
                     status,
@@ -3965,6 +4029,22 @@ mod tests {
 
         fn cancel_pending_submit_on_drop(&self, request: SubmitHttpRequest) {
             self.dropped_submits.borrow_mut().push(request);
+        }
+    }
+
+    /// Records release of an unanswered GET without relying on a timer or
+    /// background task to make a hanging-window regression finish.
+    struct PendingPartition<'a> {
+        events: &'a RefCell<Vec<(&'static str, u32)>>,
+        partition: u32,
+        answered: bool,
+    }
+
+    impl Drop for PendingPartition<'_> {
+        fn drop(&mut self) {
+            if !self.answered {
+                self.events.borrow_mut().push(("drop", self.partition));
+            }
         }
     }
 
@@ -5205,6 +5285,271 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn partition_window_terminal_outcomes_release_unanswered_siblings() {
+        for passive in [false, true] {
+            for failed_partition in [1, 3] {
+                for failure in ["network", "cancelled", "panic", "http404", "http503"] {
+                    let transport = windowed_transport(1, &[1, 1, 1, 1]);
+                    let unanswered = 4 - failed_partition;
+                    transport.partitions.borrow_mut().remove(&unanswered);
+                    transport.pending_partitions.borrow_mut().push(unanswered);
+                    let answer = match failure {
+                        "network" => Scripted::Err,
+                        "cancelled" => {
+                            Scripted::Cancelled(CancelReason::user("partition download stopped"))
+                        }
+                        "panic" => Scripted::Panicked("partition download panic"),
+                        "http404" => Scripted::Ok(
+                            StatusClass::Unexpected,
+                            b"untrusted partition error body".to_vec(),
+                        ),
+                        "http503" => Scripted::Ok(
+                            StatusClass::ServerErrorRetryable,
+                            b"untrusted partition error body".to_vec(),
+                        ),
+                        _ => unreachable!("enumerated failure"),
+                    };
+                    transport
+                        .partitions
+                        .borrow_mut()
+                        .insert(failed_partition, VecDeque::from([answer]));
+                    if passive {
+                        transport.polls.borrow_mut().push(Scripted::Ok(
+                            StatusClass::Completed,
+                            multi_partition_body(1, &[1, 1, 1, 1]),
+                        ));
+                    }
+                    let cx = Cx::for_testing();
+                    let mut auth = fake_auth();
+                    let mut sink = CollectingSink {
+                        batches: Vec::new(),
+                        refuse: false,
+                    };
+                    let (outcome, stats) = {
+                        let running = std::pin::pin!(async {
+                            let plan = fast_poll_plan(5).with_partition_concurrency(3);
+                            if passive {
+                                fetch_statement_streaming(
+                                    &cx,
+                                    &transport,
+                                    &mut auth,
+                                    fixture_handle(),
+                                    plan,
+                                    &mut sink,
+                                )
+                                .await
+                            } else {
+                                run_statement_streaming(
+                                    &cx,
+                                    &transport,
+                                    &mut auth,
+                                    SubmitStatementRequest::new("select 1"),
+                                    SubmitQueryParams::default(),
+                                    plan,
+                                    &mut sink,
+                                )
+                                .await
+                            }
+                        });
+                        let Poll::Ready(result) = poll_once(running) else {
+                            panic!(
+                                "{failure} in partition {failed_partition} waited for an unanswered sibling (passive={passive})"
+                            );
+                        };
+                        result
+                    };
+                    match (&outcome, failure) {
+                        (SnowflakeOutcome::Err(error), "network") => {
+                            let expected = FakeTransport::transport_error();
+                            assert_eq!(error.code, expected.code);
+                            assert_eq!(error.message, expected.message);
+                        }
+                        (SnowflakeOutcome::Err(error), "http404" | "http503") => {
+                            assert_eq!(error.code, SnowflakeErrorCode::UpstreamError);
+                            assert_eq!(
+                                error.message,
+                                format!("partition {failed_partition} returned a non-200 status")
+                            );
+                        }
+                        (SnowflakeOutcome::Cancelled(reason), "cancelled") => {
+                            assert_eq!(reason.kind, CancelKind::User);
+                        }
+                        (SnowflakeOutcome::Panicked(payload), "panic") => {
+                            assert_eq!(payload.message(), "partition download panic");
+                        }
+                        _ => panic!("lost the original {failure} outcome: {outcome:?}"),
+                    }
+                    assert_eq!(stats.partitions_fetched, 3);
+                    let events = transport.events();
+                    assert!(events.contains(&format!("drop{unanswered}")), "{events:?}");
+                    assert!(!events.contains(&"start4".to_owned()), "{events:?}");
+                    assert_eq!(sink.batches, [vec![vec![Some("p0".to_owned())]]]);
+                    if passive {
+                        assert_no_statement_mutation(&transport);
+                    } else if failure == "cancelled" {
+                        assert_eq!(
+                            *transport.cancels_after_local.borrow(),
+                            [(fixture_handle(), CancelKind::User)]
+                        );
+                        assert!(transport.orphan_cancels.borrow().is_empty());
+                    } else {
+                        assert_eq!(*transport.orphan_cancels.borrow(), [fixture_handle()]);
+                        assert!(transport.orphan_cleanup_finished.get());
+                        assert!(transport.cancels_after_local.borrow().is_empty());
+                    }
+                    assert!(transport.dropped_cancels.borrow().is_empty());
+                    assert!(transport.dropped_submits.borrow().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_window_cancellation_releases_pending_gets_and_authentication_refetch() {
+        for passive in [false, true] {
+            for refetch in [false, true] {
+                let transport = windowed_transport(1, &[1, 1, 1, 1]);
+                if refetch {
+                    transport
+                        .partitions
+                        .borrow_mut()
+                        .insert(1, VecDeque::from([unauthorized()]));
+                    transport.pending_partitions.borrow_mut().push(1);
+                } else {
+                    for partition in 1..=3 {
+                        transport.partitions.borrow_mut().remove(&partition);
+                        transport.pending_partitions.borrow_mut().push(partition);
+                    }
+                }
+                if passive {
+                    transport.polls.borrow_mut().push(Scripted::Ok(
+                        StatusClass::Completed,
+                        multi_partition_body(1, &[1, 1, 1, 1]),
+                    ));
+                }
+                let cx = Cx::for_testing();
+                let mut auth = FakeAuth::resigning();
+                let mut sink = CollectingSink {
+                    batches: Vec::new(),
+                    refuse: false,
+                };
+                let (outcome, stats) = {
+                    let mut running = std::pin::pin!(async {
+                        let plan = fast_poll_plan(5).with_partition_concurrency(3);
+                        if passive {
+                            fetch_statement_streaming(
+                                &cx,
+                                &transport,
+                                &mut auth,
+                                fixture_handle(),
+                                plan,
+                                &mut sink,
+                            )
+                            .await
+                        } else {
+                            run_statement_streaming(
+                                &cx,
+                                &transport,
+                                &mut auth,
+                                SubmitStatementRequest::new("select 1"),
+                                SubmitQueryParams::default(),
+                                plan,
+                                &mut sink,
+                            )
+                            .await
+                        }
+                    });
+                    assert!(poll_once(running.as_mut()).is_pending());
+                    cx.cancel_with(CancelKind::User, Some("stop the result download"));
+                    let Poll::Ready(result) = poll_once(running) else {
+                        panic!(
+                            "cancellation waited for an unanswered partition GET (passive={passive}, refetch={refetch})"
+                        );
+                    };
+                    result
+                };
+                assert!(
+                    matches!(outcome, SnowflakeOutcome::Cancelled(reason) if reason.kind == CancelKind::User)
+                );
+                assert_eq!(stats.partitions_fetched, if refetch { 4 } else { 3 });
+                assert_eq!(auth.resigns, if refetch { 1 } else { 0 });
+                let dropped = transport
+                    .partition_events
+                    .borrow()
+                    .iter()
+                    .filter_map(|(event, partition)| (*event == "drop").then_some(*partition))
+                    .collect::<Vec<_>>();
+                assert_eq!(dropped, if refetch { vec![1] } else { vec![1, 2, 3] });
+                assert!(!transport.events().contains(&"start4".to_owned()));
+                assert_eq!(sink.batches, [vec![vec![Some("p0".to_owned())]]]);
+                if passive {
+                    assert_no_statement_mutation(&transport);
+                } else {
+                    assert_eq!(
+                        *transport.cancels_after_local.borrow(),
+                        [(fixture_handle(), CancelKind::User)]
+                    );
+                    assert_eq!(
+                        *transport.local_cancel_auth.borrow(),
+                        [if refetch { "cred_gen1" } else { "cred_gen0" }]
+                    );
+                    assert!(transport.orphan_cancels.borrow().is_empty());
+                }
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                assert!(transport.dropped_submits.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn partition_window_unauthorized_response_preserves_pending_siblings_and_row_order() {
+        let transport = windowed_transport(1, &[1, 1, 1]);
+        transport
+            .partitions
+            .borrow_mut()
+            .insert(1, VecDeque::from([unauthorized(), partition_body(1, 1)]));
+        transport.partitions.borrow_mut().remove(&3);
+        transport.pending_partitions.borrow_mut().push(3);
+        let cx = Cx::for_testing();
+        let mut auth = FakeAuth::resigning();
+        let (outcome, stats) = {
+            let mut running = std::pin::pin!(run_statement_with_auth(
+                &cx,
+                &transport,
+                &mut auth,
+                SubmitStatementRequest::new("select 1"),
+                SubmitQueryParams::default(),
+                fast_poll_plan(5).with_partition_concurrency(3),
+            ));
+            assert!(poll_once(running.as_mut()).is_pending());
+            assert_eq!(
+                transport.events(),
+                ["start1", "done1", "start2", "done2", "start3"]
+            );
+            transport.script_partition(3, partition_body(3, 1));
+            let Poll::Ready(result) = poll_once(running) else {
+                panic!("the released sibling and the single authentication retry both answered");
+            };
+            result
+        };
+        let SnowflakeOutcome::Ok(done) = outcome else {
+            panic!("401 must remain recoverable: {outcome:?}");
+        };
+        assert_eq!(column_values(&done), ["p0", "p1", "p2", "p3"]);
+        assert_eq!(stats.partitions_fetched, 4);
+        assert_eq!(auth.resigns, 1);
+        assert_eq!(
+            transport.events(),
+            [
+                "start1", "done1", "start2", "done2", "start3", "done3", "start1", "done1"
+            ]
+        );
+        assert!(transport.cancels_after_local.borrow().is_empty());
+        assert!(transport.orphan_cancels.borrow().is_empty());
+        assert!(transport.dropped_cancels.borrow().is_empty());
     }
 
     #[test]
@@ -6953,7 +7298,7 @@ mod tests {
     }
 
     #[test]
-    fn partition_panic_drains_the_window_and_yielding_cleanup_before_returning() {
+    fn partition_panic_settles_ready_siblings_and_awaits_yielding_cleanup() {
         let transport = windowed_transport(1, &[1, 1, 1]);
         transport.yield_once.set(true);
         transport
@@ -6975,8 +7320,8 @@ mod tests {
         assert_eq!(transport.events(), vec!["start1", "start2", "start3"]);
         assert!(transport.orphan_cancels.borrow().is_empty());
 
-        // The failed partition does not abandon its sibling. Cleanup starts
-        // only after all three fetches settle, and itself needs another poll.
+        // Every sibling ready on this wake settles before cleanup, which
+        // itself needs another poll. Unanswered siblings need not delay it.
         assert!(driver.as_mut().poll(&mut context).is_pending());
         assert_eq!(
             transport.events(),
