@@ -763,12 +763,14 @@ impl StatementMachine {
     }
 
     /// Feed the response to a partition `GET ...?partition=N`. `body` is the
-    /// **decoded** (post-gzip) partition payload: a bare JSON array of rows.
+    /// **decoded** (post-gzip) partition payload: a bare JSON array of rows or
+    /// an object containing `data` and optional repeated result metadata.
     ///
     /// # Errors
     /// [`LifecycleError`] on an exhausted result-byte allowance, decode failure,
     /// a non-`200` status, an out-of-order partition, a row width that disagrees
-    /// with `rowType`, a per-partition row count that disagrees with
+    /// with `rowType`, contradictory response identity or metadata, an explicit
+    /// incomplete-result code, a per-partition row count that disagrees with
     /// `partitionInfo[*].rowCount`, or a final row count that disagrees with
     /// `numRows`.
     pub fn on_partition(
@@ -814,10 +816,7 @@ impl StatementMachine {
         }
 
         self.accept_result_bytes(body.len())?;
-        let raw_slice = franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body)
-            .map_err(|error| {
-                LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string())
-            })?;
+        let raw_slice = checked_partition_data(body, &result_set, partition)?;
         let received_rows = if self.raw_row_buffers {
             validate_raw_rows(&result_set, partition, raw_slice)?
         } else {
@@ -983,12 +982,7 @@ impl StatementMachine {
         // consulted 2026-09-27). Its counts may still agree with its rows, so
         // refuse it by code rather than pass part of a result as the whole.
         if result_set.code == RESULT_SET_TOO_LARGE {
-            return Err(LifecycleError::new(
-                LifecycleErrorCode::ResultTooLarge,
-                "Snowflake returned code 391908: the result set is too large and the response \
-                 does not include all of it; narrow the query (filters or LIMIT) or export it \
-                 server-side with COPY INTO",
-            ));
+            return Err(incomplete_result_error());
         }
         let handle = result_set.statement_handle.clone();
         // A multi-statement parent's rows are only a status message ("Multiple
@@ -1093,6 +1087,201 @@ pub fn parse_partition_rows(body: &[u8]) -> Result<Vec<Vec<Option<String>>>, Lif
     scanner
         .decode_partition_rows(body)
         .map_err(|error| LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string()))
+}
+
+fn incomplete_result_error() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleErrorCode::ResultTooLarge,
+        "Snowflake returned code 391908: the result set is too large and the response \
+         does not include all of it; narrow the query (filters or LIMIT) or export it \
+         server-side with COPY INTO",
+    )
+}
+
+/// Later partitions normally contain only data, but the SQL API reference also
+/// shows GET responses with repeated result metadata. Preserve both shapes while
+/// refusing explicit incompleteness or a contradictory identity/schema before
+/// these bytes enter a raw sink or decoded row buffer. The first response remains
+/// authoritative; repeated metadata never changes how already delivered rows are
+/// interpreted. Unknown extension fields remain forward-compatible.
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses>
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/reference>
+/// (consulted 2026-12-14).
+fn checked_partition_data<'a>(
+    body: &'a [u8],
+    result_set: &ResultSet,
+    partition: u32,
+) -> Result<&'a [u8], LifecycleError> {
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return franken_snowflake_core::jsonv2_scanner::extract_jsonv2_data_array(body).map_err(
+            |error| LifecycleError::new(LifecycleErrorCode::DecodeFailed, error.to_string()),
+        );
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope<'a> {
+        #[serde(borrow, default)]
+        data: Option<&'a serde_json::value::RawValue>,
+        #[serde(default, deserialize_with = "present_partition_field")]
+        code: Option<String>,
+        #[serde(default, deserialize_with = "present_partition_field")]
+        statement_handle: Option<StatementHandle>,
+        #[serde(default)]
+        statement_handles: Option<Vec<StatementHandle>>,
+        #[serde(default, deserialize_with = "present_partition_field")]
+        result_set_meta_data: Option<PartitionMetadata>,
+    }
+
+    let envelope: Envelope<'_> = serde_json::from_slice(body).map_err(|_| {
+        LifecycleError::new(
+            LifecycleErrorCode::DecodeFailed,
+            format!("partition {partition} has an invalid response envelope or metadata"),
+        )
+    })?;
+    if envelope.code.as_deref() == Some(RESULT_SET_TOO_LARGE) {
+        return Err(incomplete_result_error());
+    }
+    if envelope
+        .statement_handle
+        .as_ref()
+        .is_some_and(|handle| handle != &result_set.statement_handle)
+    {
+        return Err(LifecycleError::new(
+            LifecycleErrorCode::UnexpectedStatus,
+            format!("partition {partition} statementHandle does not match the requested statement"),
+        ));
+    }
+    if envelope
+        .statement_handles
+        .as_ref()
+        .is_some_and(|handles| !handles.is_empty())
+    {
+        return Err(LifecycleError::new(
+            LifecycleErrorCode::UnexpectedStatus,
+            format!("partition {partition} returned a multi-statement result instead of rows"),
+        ));
+    }
+    if let Some(metadata) = envelope.result_set_meta_data {
+        metadata.validate(&result_set.result_set_meta_data, partition)?;
+    }
+    let data = envelope
+        .data
+        .ok_or_else(|| {
+            LifecycleError::new(
+                LifecycleErrorCode::DecodeFailed,
+                format!("partition {partition} response is missing its data array"),
+            )
+        })?
+        .get()
+        .as_bytes();
+    if data.first() != Some(&b'[') {
+        return Err(LifecycleError::new(
+            LifecycleErrorCode::DecodeFailed,
+            format!("partition {partition} data must be a jsonv2 row array"),
+        ));
+    }
+    Ok(data)
+}
+
+/// Optional fields may be absent, but explicitly supplied null is not a valid
+/// statement identity, response code, row count or result schema.
+fn present_partition_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartitionMetadata {
+    #[serde(default, deserialize_with = "present_partition_field")]
+    partition: Option<u32>,
+    #[serde(default, deserialize_with = "present_partition_field")]
+    num_rows: Option<i64>,
+    #[serde(default, deserialize_with = "present_partition_field")]
+    format: Option<String>,
+    #[serde(default, deserialize_with = "present_partition_field")]
+    row_type: Option<Vec<crate::response::ColumnType>>,
+    #[serde(default, deserialize_with = "present_partition_field")]
+    partition_info: Option<Vec<crate::response::PartitionInfo>>,
+}
+
+impl PartitionMetadata {
+    fn validate(
+        &self,
+        expected: &crate::response::ResultSetMetaData,
+        partition: u32,
+    ) -> Result<(), LifecycleError> {
+        let inconsistent = if self.partition.is_some_and(|index| index != partition) {
+            Some("partition")
+        } else if self.num_rows.is_some_and(|rows| rows != expected.num_rows) {
+            Some("numRows")
+        } else if self
+            .format
+            .as_ref()
+            .is_some_and(|format| !format.eq_ignore_ascii_case(&expected.format))
+        {
+            Some("format")
+        } else if self.row_type.as_ref().is_some_and(|columns| {
+            columns.len() != expected.row_type.len()
+                || columns
+                    .iter()
+                    .zip(&expected.row_type)
+                    .any(|(actual, expected)| !repeated_column_matches(actual, expected))
+        }) {
+            Some("rowType")
+        } else if self.partition_info.as_ref().is_some_and(|partitions| {
+            partitions.len() != expected.partition_info.len()
+                || partitions
+                    .iter()
+                    .zip(&expected.partition_info)
+                    .any(|(actual, expected)| actual.row_count != expected.row_count)
+        }) {
+            Some("partitionInfo")
+        } else {
+            None
+        };
+        if let Some(field) = inconsistent {
+            return Err(LifecycleError::new(
+                LifecycleErrorCode::UnexpectedStatus,
+                format!("partition {partition} {field} does not match the initial result metadata"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn repeated_column_matches(
+    actual: &crate::response::ColumnType,
+    expected: &crate::response::ColumnType,
+) -> bool {
+    // A supplied rowType keeps the same required name/type/nullable fields as
+    // the initial response. Logical types are case-insensitive on the wire.
+    // Column names and their order are not. Optional attributes may be omitted;
+    // when both responses report one, it must agree. Byte sizes of partitions
+    // are transport evidence, not a replacement schema or row layout.
+    fn agrees<T: PartialEq>(actual: &Option<T>, expected: &Option<T>) -> bool {
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => actual == expected,
+            _ => true,
+        }
+    }
+    actual.name == expected.name
+        && actual
+            .column_type
+            .eq_ignore_ascii_case(&expected.column_type)
+        && actual.nullable == expected.nullable
+        && agrees(&actual.scale, &expected.scale)
+        && agrees(&actual.precision, &expected.precision)
+        && agrees(&actual.length, &expected.length)
+        && agrees(&actual.byte_length, &expected.byte_length)
+        && agrees(&actual.database, &expected.database)
+        && agrees(&actual.schema, &expected.schema)
+        && agrees(&actual.table, &expected.table)
+        && agrees(&actual.collation, &expected.collation)
 }
 
 /// Validate all advertised counts before exposing even the inline partition:
@@ -2250,7 +2439,9 @@ mod tests {
             assert_eq!(result.result_set.total_rows(), 8);
             assert!(result.result_set.data.is_empty());
             assert_eq!(
-                result.rows.iter()
+                result
+                    .rows
+                    .iter()
                     .map(|r| r[0].as_deref().unwrap_or_default())
                     .collect::<Vec<_>>(),
                 expected,
@@ -2361,6 +2552,214 @@ mod tests {
                 assert!(machine.drain_rows().is_empty());
                 assert!(machine.drain_raw_partitions().is_empty());
                 assert!(machine.complete_early().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn later_partition_envelopes_cannot_replace_identity_schema_or_completeness() {
+        let mut initial: serde_json::Value = serde_json::from_slice(&integrity_result_body(
+            3,
+            Some(&[1, 1, 1]),
+            2,
+            serde_json::json!([["1.00", "first"]]),
+        ))
+        .expect("initial result fixture");
+        initial["resultSetMetaData"]["rowType"] = serde_json::json!([
+            {"name":"AMOUNT", "type":"FIXED", "nullable":false, "scale":2, "precision":10},
+            {"name":"LABEL", "type":"TEXT", "nullable":true, "length":8}
+        ]);
+        let mut partition = serde_json::json!({
+            "data": [["2.00", "private-cell"]],
+            "code": "090001",
+            "statementHandle": "h",
+            "statementHandles": [],
+            "resultSetMetaData": initial["resultSetMetaData"].clone()
+        });
+        partition["resultSetMetaData"]["partition"] = serde_json::json!(1);
+        let initial = serde_json::to_vec(&initial).expect("initial result fixture");
+        for (pointer, replacement) in [
+            ("/code", serde_json::json!("391908")),
+            (
+                "/statementHandle",
+                serde_json::json!("private-other-statement"),
+            ),
+            ("/statementHandles", serde_json::json!(["private-child"])),
+            ("/resultSetMetaData/partition", serde_json::json!(2)),
+            ("/resultSetMetaData/numRows", serde_json::json!(4)),
+            ("/resultSetMetaData/format", serde_json::json!("arrow")),
+            (
+                "/resultSetMetaData/rowType/0/name",
+                serde_json::json!("OTHER"),
+            ),
+            (
+                "/resultSetMetaData/rowType/0/type",
+                serde_json::json!("TEXT"),
+            ),
+            (
+                "/resultSetMetaData/rowType/0/nullable",
+                serde_json::json!(true),
+            ),
+            ("/resultSetMetaData/rowType/0/scale", serde_json::json!(3)),
+            (
+                "/resultSetMetaData/rowType/0/precision",
+                serde_json::json!(12),
+            ),
+            ("/resultSetMetaData/rowType/1/length", serde_json::json!(16)),
+            ("/resultSetMetaData/rowType", serde_json::json!([])),
+            (
+                "/resultSetMetaData/partitionInfo",
+                serde_json::json!([
+                    {"rowCount":0}, {"rowCount":2}, {"rowCount":1}
+                ]),
+            ),
+            ("/resultSetMetaData/partitionInfo", serde_json::json!([])),
+        ] {
+            let mut response = partition.clone();
+            *response.pointer_mut(pointer).expect("known fixture field") = replacement;
+            let response = serde_json::to_vec(&response).expect("partition fixture");
+            for raw in [false, true] {
+                let mut machine = StatementMachine::new(PollPlan::default().with_row_cap(Some(2)))
+                    .with_raw_row_buffers(raw);
+                assert!(matches!(
+                    machine.on_submit(ResponseClass::Completed, &initial),
+                    Ok(Progress::FetchPartition { partition: 1, .. })
+                ));
+                machine.drain_rows();
+                machine.drain_raw_partitions();
+                let error = machine
+                    .on_partition(ResponseClass::Completed, 1, &response)
+                    .expect_err("contradictory partition metadata must not expose any rows");
+                assert_eq!(
+                    error.code,
+                    if pointer == "/code" {
+                        LifecycleErrorCode::ResultTooLarge
+                    } else {
+                        LifecycleErrorCode::UnexpectedStatus
+                    },
+                    "{pointer}, raw={raw}: {error:?}",
+                );
+                assert!(!error.message.contains("private-"));
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
+                assert!(machine.complete_early().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn partial_repeated_metadata_and_data_only_partitions_remain_compatible() {
+        let initial = integrity_result_body(2, Some(&[1, 1]), 1, serde_json::json!([["first"]]));
+        let result: ResultSet = serde_json::from_slice(&initial).expect("initial result fixture");
+        let mut repeated =
+            serde_json::to_value(&result.result_set_meta_data).expect("metadata fixture");
+        repeated["format"] = serde_json::json!("JSONV2");
+        repeated["partition"] = serde_json::json!(1);
+        repeated["rowType"][0]["type"] = serde_json::json!("text");
+        repeated["partitionInfo"] = serde_json::json!([
+            {"rowCount":1}, {"rowCount":1, "compressedSize":42}
+        ]);
+        for response in [
+            serde_json::json!([["last"]]),
+            serde_json::json!({"data":[["last"]]}),
+            serde_json::json!({
+                "data":[["last"]], "statementHandle":"h", "code":"090001",
+                "resultSetMetaData": repeated,
+                "newProviderField": {"version":2}
+            }),
+            serde_json::json!({"data":[["last"]], "resultSetMetaData":{"numRows":2}}),
+            serde_json::json!({"data":[["last"]], "resultSetMetaData":{}}),
+        ] {
+            let response = serde_json::to_vec(&response).expect("partition fixture");
+            for raw in [false, true] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default()).with_raw_row_buffers(raw);
+                assert!(matches!(
+                    machine.on_submit(ResponseClass::Completed, &initial),
+                    Ok(Progress::FetchPartition { partition: 1, .. })
+                ));
+                let Progress::Complete(done) = machine
+                    .on_partition(ResponseClass::Completed, 1, &response)
+                    .expect("compatible partition")
+                else {
+                    panic!("partition did not complete the result");
+                };
+                assert_eq!(
+                    done.result_set.result_set_meta_data,
+                    result.result_set_meta_data
+                );
+                assert_eq!(done.fetched_partitions, 2);
+                let rows: Vec<_> = done
+                    .raw_partitions
+                    .iter()
+                    .flat_map(|body| parse_partition_rows(body).expect("validated rows"))
+                    .collect();
+                assert_eq!(
+                    rows,
+                    vec![
+                        vec![Some("first".to_owned())],
+                        vec![Some("last".to_owned())]
+                    ]
+                );
+                if !raw {
+                    assert_eq!(done.rows, rows);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_optional_partition_fields_are_not_treated_as_absent() {
+        let initial = integrity_result_body(2, Some(&[1, 1]), 1, serde_json::json!([["first"]]));
+        for response in [
+            br#"{"data":[["last"]],"code":"391908"}"#.as_slice(),
+            br#"{"data":[["last"]],"statementHandle":null}"#,
+            br#"{"data":[["last"]],"code":391908}"#,
+            br#"{"data":[["last"]],"resultSetMetaData":null}"#,
+            br#"{"data":[["last"]],"resultSetMetaData":{"numRows":null}}"#,
+            br#"{"data":[["last"]],"resultSetMetaData":{"rowType":null}}"#,
+            br#"{"data":[["last"]],"resultSetMetaData":{"partition":null}}"#,
+            br#"{"data":[["last"]],"resultSetMetaData":{"partition":-1}}"#,
+            br#"{"data":[["last"]],"statementHandle":"h","statementHandle":"h"}"#,
+            br#"{"data":[["last"]],"code":"090001","code":"391908"}"#,
+            br#"{"data":[["last"]],"resultSetMetaData":{"numRows":2,"numRows":2}}"#,
+        ] {
+            let mut machine = StatementMachine::new(PollPlan::default());
+            assert!(matches!(
+                machine.on_submit(ResponseClass::Completed, &initial),
+                Ok(Progress::FetchPartition { partition: 1, .. })
+            ));
+            assert!(
+                machine
+                    .on_partition(ResponseClass::Completed, 1, response)
+                    .is_err()
+            );
+            assert!(machine.drain_rows().is_empty());
+            assert!(machine.drain_raw_partitions().is_empty());
+        }
+    }
+
+    #[test]
+    fn incomplete_partition_without_data_keeps_actionable_error() {
+        let initial = integrity_result_body(2, Some(&[1, 1]), 1, serde_json::json!([["first"]]));
+        for response in [
+            br#"{"code":"391908"}"#.as_slice(),
+            br#"{"code":"391908","data":null}"#,
+        ] {
+            for raw in [false, true] {
+                let mut machine =
+                    StatementMachine::new(PollPlan::default()).with_raw_row_buffers(raw);
+                assert!(matches!(
+                    machine.on_submit(ResponseClass::Completed, &initial),
+                    Ok(Progress::FetchPartition { partition: 1, .. })
+                ));
+                let error = machine
+                    .on_partition(ResponseClass::Completed, 1, response)
+                    .expect_err("explicit incomplete response must fail");
+                assert_eq!(error.code, LifecycleErrorCode::ResultTooLarge);
+                assert!(error.message.contains("391908"));
+                assert!(machine.drain_rows().is_empty());
+                assert!(machine.drain_raw_partitions().is_empty());
             }
         }
     }

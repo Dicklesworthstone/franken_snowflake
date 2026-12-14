@@ -8390,6 +8390,124 @@ mod tests {
         });
     }
 
+    #[test]
+    fn contradictory_partition_envelopes_never_reach_streaming_sinks() {
+        asupersync::test_utils::run_test(|| async {
+            for invalid in [
+                "identity",
+                "schema",
+                "partition",
+                "incomplete",
+                "incomplete without data",
+                "batch",
+            ] {
+                for passive in [false, true] {
+                    for raw in [false, true] {
+                        let initial = multi_partition_body(1, &[1, 1]);
+                        let transport = FakeTransport::new(Scripted::Ok(
+                            StatusClass::Completed,
+                            initial.clone(),
+                        ));
+                        if passive {
+                            transport
+                                .polls
+                                .borrow_mut()
+                                .push(Scripted::Ok(StatusClass::Completed, initial));
+                        }
+                        let mut response = serde_json::json!({"data":[["private-cell"]]});
+                        match invalid {
+                            "identity" => {
+                                response["statementHandle"] = serde_json::json!("private-other")
+                            }
+                            "schema" => {
+                                response["resultSetMetaData"] = serde_json::json!({
+                                    "rowType": [{"name":"P", "type":"FIXED", "nullable":false}]
+                                })
+                            }
+                            "incomplete" => response["code"] = serde_json::json!("391908"),
+                            "incomplete without data" => {
+                                response = serde_json::json!({"code":"391908"})
+                            }
+                            "partition" => {
+                                response["resultSetMetaData"] = serde_json::json!({"partition":2})
+                            }
+                            "batch" => {
+                                response["statementHandles"] = serde_json::json!(["private-child"])
+                            }
+                            _ => unreachable!("all cases are listed above"),
+                        }
+                        transport.script_partition(
+                            1,
+                            Scripted::Ok(
+                                StatusClass::Completed,
+                                serde_json::to_vec(&response).expect("partition fixture"),
+                            ),
+                        );
+                        let cx = Cx::for_testing();
+                        let mut auth = fake_auth();
+                        let mut sink = IntegritySink {
+                            batches: Vec::new(),
+                            raw,
+                        };
+                        let mut observer = CollectingObserver::default();
+                        let plan = fast_poll_plan(5)
+                            .with_partition_concurrency(1)
+                            .with_row_cap(Some(2));
+                        let hooks = StatementHooks {
+                            sink: Some(&mut sink),
+                            observer: Some(&mut observer),
+                        };
+                        let (outcome, stats) = if passive {
+                            fetch_statement_hooked(
+                                &cx,
+                                &transport,
+                                &mut auth,
+                                fixture_handle(),
+                                plan,
+                                hooks,
+                            )
+                            .await
+                        } else {
+                            run_statement_hooked(
+                                &cx,
+                                &transport,
+                                &mut auth,
+                                SubmitStatementRequest::new("select 1"),
+                                SubmitQueryParams::default(),
+                                plan,
+                                hooks,
+                            )
+                            .await
+                        };
+                        let SnowflakeOutcome::Err(error) = outcome else {
+                            panic!("{invalid}, passive={passive}, raw={raw}: {outcome:?}");
+                        };
+                        assert_eq!(error.code, SnowflakeErrorCode::UpstreamError);
+                        assert!(!error.message.contains("private-"));
+                        assert_eq!(
+                            sink.batches,
+                            vec![1],
+                            "only validated inline rows may be delivered"
+                        );
+                        assert_eq!(stats.partitions_fetched, 1);
+                        assert_eq!(transport.events(), vec!["start1", "done1"]);
+                        assert!(transport.cancels_after_local.borrow().is_empty());
+                        assert_eq!(
+                            transport.orphan_cancels.borrow().len(),
+                            usize::from(!passive)
+                        );
+                        assert!(transport.dropped_cancels.borrow().is_empty());
+                        assert!(observer.0.iter().all(|event| !matches!(
+                            event,
+                            DriverEvent::PartitionFetched { index: 1.., .. }
+                                | DriverEvent::Completed { .. }
+                        )));
+                    }
+                }
+            }
+        });
+    }
+
     /// Negative: a sink that fails stops the fetch and cancels the statement.
     #[test]
     fn a_failing_sink_cancels_the_statement() {
