@@ -8,6 +8,7 @@
 //! is a `jsonv2` JSON **string** decoded later by [`crate::wire`] per its
 //! [`ColumnType`]; a SQL `NULL` is JSON `null` → `None`.
 
+use franken_snowflake_core::error::{SnowflakeError, SnowflakeErrorCode};
 use franken_snowflake_core::ids::{RequestId, StatementHandle};
 use franken_snowflake_core::write_intent::WriteStatementKind;
 use serde::{Deserialize, Serialize};
@@ -262,9 +263,133 @@ pub struct StatementCancelResponse {
     pub statement_handle: Option<StatementHandle>,
 }
 
+impl StatementCancelResponse {
+    /// Validate a cancellation acknowledgement received with HTTP 200.
+    ///
+    /// Snowflake documents success codes `000604` and `0`. Other codes leave
+    /// remote termination unconfirmed. An echoed handle must identify the
+    /// requested statement; the echo itself is optional.
+    /// Untrusted response fields are never included in validation errors.
+    ///
+    /// Source: <https://docs.snowflake.com/en/developer-guide/sql-api/reference>,
+    /// "CancelStatus", consulted 2026-12-14.
+    pub fn parse_acknowledgement(
+        body: &[u8],
+        expected_handle: &StatementHandle,
+    ) -> Result<Self, SnowflakeError> {
+        let response: Self = serde_json::from_slice(body).map_err(|_| {
+            SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "Snowflake returned an invalid cancellation acknowledgement; remote termination is unconfirmed",
+            )
+        })?;
+        if !matches!(response.code.as_str(), "000604" | "0") {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "Snowflake's response did not acknowledge cancellation; remote termination is unconfirmed",
+            ));
+        }
+        if expected_handle.as_str().is_empty()
+            || response
+                .statement_handle
+                .as_ref()
+                .is_some_and(|actual| actual != expected_handle)
+        {
+            return Err(SnowflakeError::new(
+                SnowflakeErrorCode::UpstreamError,
+                "Snowflake returned a cancellation acknowledgement with an invalid statement identity; remote termination is unconfirmed",
+            ));
+        }
+        Ok(response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documented_cancel_codes_accept_matching_or_absent_handle_echoes() {
+        const HANDLE: &str = "019c07bc-0000-df4f-0000-001000067c3e";
+        let handle = StatementHandle::new(HANDLE);
+        for code in ["000604", "0"] {
+            for echoed_handle in [Some(HANDLE), None] {
+                let body = serde_json::json!({
+                    "code": code,
+                    "message": "SQL execution canceled",
+                    "statementHandle": echoed_handle,
+                    "sqlState": if code == "000604" { "57014" } else { "" },
+                    "additionalFutureField": true,
+                })
+                .to_string();
+                assert!(
+                    StatementCancelResponse::parse_acknowledgement(body.as_bytes(), &handle)
+                        .is_ok(),
+                    "documented cancellation code {code} must be accepted"
+                );
+            }
+        }
+        assert!(
+            StatementCancelResponse::parse_acknowledgement(br#"{"code":"0"}"#, &handle).is_ok()
+        );
+    }
+
+    #[test]
+    fn incomplete_or_unrelated_cancel_responses_cannot_acknowledge_success() {
+        const CANARY: &str = "sfpat_cancelAcknowledgementCanary0123456789";
+        let handle = StatementHandle::new("019c07bc-0000-df4f-0000-001000067c3e");
+        let mut bodies = vec![
+            Vec::new(),
+            CANARY.as_bytes().to_vec(),
+            b"[]".to_vec(),
+            b"{}".to_vec(),
+            br#"{"code":0}"#.to_vec(),
+            br#"{"code":"000604","statementHandle":7}"#.to_vec(),
+            br#"{"code":"000604","code":"0"}"#.to_vec(),
+            vec![0xff],
+        ];
+        for code in ["", "090001", "333334", "000709", "000000", CANARY] {
+            bodies.push(
+                serde_json::json!({"code": code, "message": CANARY})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        for wrong_handle in ["", "a-different-statement", CANARY] {
+            bodies.push(
+                serde_json::json!({
+                    "code": "000604",
+                    "statementHandle": wrong_handle,
+                    "message": CANARY,
+                })
+                .to_string()
+                .into_bytes(),
+            );
+        }
+        for body in bodies {
+            let error = StatementCancelResponse::parse_acknowledgement(&body, &handle).err();
+            assert!(
+                error.as_ref().is_some_and(|error| {
+                    error.code == SnowflakeErrorCode::UpstreamError
+                        && error.message.contains("remote termination is unconfirmed")
+                        && !error.message.contains(CANARY)
+                        && !error.message.contains("a-different-statement")
+                }),
+                "untrusted cancellation bodies must produce a sanitized upstream error"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_cannot_be_acknowledged_without_a_target_handle() {
+        assert!(
+            StatementCancelResponse::parse_acknowledgement(
+                br#"{"code":"000604"}"#,
+                &StatementHandle::new(""),
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn dml_counts_follow_the_statement_and_server_statistics() -> Result<(), serde_json::Error> {
@@ -503,12 +628,12 @@ mod tests {
     #[test]
     fn statement_cancel_response_serde_roundtrip() -> Result<(), serde_json::Error> {
         let json = r#"{
-            "code": "090001",
+            "code": "000604",
             "message": "Statement cancelled successfully.",
             "statementHandle": "01b5a2e4-0000-0123-0000-000000000003"
         }"#;
         let cancel: StatementCancelResponse = serde_json::from_str(json)?;
-        assert_eq!(cancel.code, "090001");
+        assert_eq!(cancel.code, "000604");
         assert_eq!(
             cancel.message.as_deref(),
             Some("Statement cancelled successfully.")

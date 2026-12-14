@@ -1453,7 +1453,7 @@ impl RaceServerState {
                 handle,
                 scenarios::for_statement(scenarios::running(), handle),
                 scenarios::ok_multi_partition(),
-                scenarios::cancel(),
+                scenarios::for_statement(scenarios::cancel(), handle),
             )
             .immediate()
             .with_partition(

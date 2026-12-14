@@ -166,7 +166,7 @@ pub fn default_async_lifecycle() -> MockSqlApi {
         DEFAULT_HANDLE,
         running(),
         for_statement(ok_single_partition(), DEFAULT_HANDLE),
-        cancel(),
+        for_statement(cancel(), DEFAULT_HANDLE),
     )
     .with_polls_before_complete(2)
     .with_partition(1, gzip_partition())

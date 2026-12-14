@@ -435,6 +435,7 @@ pub struct TerminalFailure<'a> {
 #[cfg(feature = "live")]
 pub fn record_execution(store: &Store, facts: &ExecutionFacts<'_>) -> Result<String, CacheError> {
     record_execution_with_origin(store, facts, ReceiptOrigin::Submission)
+        .map(|(receipt, _audit)| receipt)
 }
 
 /// Record an explicitly handed-off read. Submission succeeded, but a running
@@ -489,6 +490,7 @@ pub(crate) fn record_statement_submission(
             statement_count,
         },
     )
+    .map(|(receipt, _audit)| receipt)
 }
 
 /// A catalog scan can finish with incomplete metadata even when its individual
@@ -507,6 +509,7 @@ pub(crate) fn record_catalog_scan(
         });
     }
     record_execution_with_origin(store, facts, ReceiptOrigin::CatalogScan { incomplete })
+        .map(|(receipt, _audit)| receipt)
 }
 
 /// Record a passive GET of an existing statement without inventing its original
@@ -542,6 +545,52 @@ pub(crate) fn record_handle_observation(
             running,
         },
     )
+    .map(|(receipt, _audit)| receipt)
+}
+
+/// Record an explicit cancellation separately from execution and observation.
+/// Acknowledging the cancel request does not prove the statement's final status,
+/// original SQL, execution time, or result. Returns the receipt and audit IDs.
+#[cfg(feature = "live")]
+pub(crate) fn record_handle_cancellation(
+    store: &Store,
+    facts: &ExecutionFacts<'_>,
+    target_fingerprint: &str,
+    acknowledged: bool,
+) -> Result<(String, String), CacheError> {
+    if facts.command_id != "query.cancel"
+        || facts
+            .statement_handle
+            .is_none_or(|handle| handle.trim().is_empty())
+        || target_fingerprint.trim().is_empty()
+    {
+        return Err(CacheError::InvalidRow {
+            field: "cancellation",
+            message:
+                "cancellation requires query.cancel, its target handle, and authority fingerprint"
+                    .to_owned(),
+        });
+    }
+    if acknowledged != facts.terminal_failure.is_none()
+        || facts.row_count != 0
+        || !facts.partitions.is_empty()
+        || !facts.columns.is_empty()
+        || facts.result_completeness.is_some()
+    {
+        return Err(CacheError::InvalidRow {
+            field: "cancellation",
+            message: "cancellation must retain its acknowledgement or failure without claiming result rows"
+                .to_owned(),
+        });
+    }
+    record_execution_with_origin(
+        store,
+        facts,
+        ReceiptOrigin::Cancellation {
+            target_fingerprint,
+            acknowledged,
+        },
+    )
 }
 
 #[cfg(feature = "live")]
@@ -559,6 +608,10 @@ enum ReceiptOrigin<'a> {
         target_fingerprint: &'a str,
         running: bool,
     },
+    Cancellation {
+        target_fingerprint: &'a str,
+        acknowledged: bool,
+    },
 }
 
 #[cfg(feature = "live")]
@@ -566,7 +619,7 @@ fn record_execution_with_origin(
     store: &Store,
     facts: &ExecutionFacts<'_>,
     origin: ReceiptOrigin<'_>,
-) -> Result<String, CacheError> {
+) -> Result<(String, String), CacheError> {
     use franken_snowflake_cache::{
         PartitionMetadataRecord, QueryPlanRecord, QueryReceiptRecord, VerifiedPayload,
     };
@@ -579,8 +632,12 @@ fn record_execution_with_origin(
             target_fingerprint,
             running,
         } => Some((target_fingerprint, running)),
+        ReceiptOrigin::Cancellation {
+            target_fingerprint, ..
+        } => Some((target_fingerprint, false)),
     };
     let passive = observation.is_some();
+    let cancellation = matches!(origin, ReceiptOrigin::Cancellation { .. });
     let handed_off = matches!(origin, ReceiptOrigin::SubmissionHandoff { .. });
     let running = (observation.is_some_and(|(_, running)| running)
         || matches!(
@@ -608,7 +665,9 @@ fn record_execution_with_origin(
     } else {
         facts.sql_api_request_id
     };
-    let statement_status = if let Some(failure) = facts.terminal_failure {
+    let statement_status = if cancellation {
+        "unknown"
+    } else if let Some(failure) = facts.terminal_failure {
         failure
             .provider
             .and_then(|provider| match facts.statement_handle {
@@ -622,7 +681,13 @@ fn record_execution_with_origin(
     } else {
         "completed"
     };
-    let receipt_state = if passive {
+    let receipt_state = if let ReceiptOrigin::Cancellation { acknowledged, .. } = origin {
+        if acknowledged {
+            "cancellation_acknowledged"
+        } else {
+            "cancellation_unconfirmed"
+        }
+    } else if passive {
         match statement_status {
             "running" => "running",
             // Observing a completed handle now does not establish the original
@@ -794,7 +859,7 @@ fn record_execution_with_origin(
         },
     });
     if let (Some((target_fingerprint, _)), Some(body)) = (observation, receipt.as_object_mut()) {
-        body.insert("passive".to_owned(), serde_json::json!(true));
+        body.insert("passive".to_owned(), serde_json::json!(!cancellation));
         body.insert("statements_submitted".to_owned(), serde_json::json!(0));
         body.insert("accepted_by_snowflake".to_owned(), serde_json::Value::Null);
         body.insert(
@@ -827,6 +892,9 @@ fn record_execution_with_origin(
             receipt_state,
             statement_count,
         );
+    }
+    if let ReceiptOrigin::Cancellation { acknowledged, .. } = origin {
+        stamp_cancellation(&mut receipt, acknowledged);
     }
     if let (Some(completeness), Some(body)) = (result_completeness, receipt.as_object_mut()) {
         body.insert(
@@ -865,7 +933,11 @@ fn record_execution_with_origin(
             error["provider_failure"] = serde_json::json!(provider);
         }
         if passive {
-            error["scope"] = serde_json::json!("observation");
+            error["scope"] = serde_json::json!(if cancellation {
+                "cancellation"
+            } else {
+                "observation"
+            });
         }
         body.insert("error".to_owned(), error);
         crashpack_pointer = Some((failure, pointer));
@@ -957,7 +1029,7 @@ fn record_execution_with_origin(
             "target_fingerprint".to_owned(),
             serde_json::json!(target_fingerprint),
         );
-        body.insert("passive".to_owned(), serde_json::json!(true));
+        body.insert("passive".to_owned(), serde_json::json!(!cancellation));
         body.insert("statements_submitted".to_owned(), serde_json::json!(0));
         body.insert(
             "statement_status".to_owned(),
@@ -971,13 +1043,23 @@ fn record_execution_with_origin(
     {
         stamp_submission_handoff(&mut audit, statement_status, receipt_state, statement_count);
     }
+    if let ReceiptOrigin::Cancellation { acknowledged, .. } = origin {
+        stamp_cancellation(&mut audit, acknowledged);
+        if let Some(status) = facts
+            .extra
+            .get("cancel_status")
+            .and_then(serde_json::Value::as_str)
+        {
+            audit["cancel_status"] = serde_json::json!(status);
+        }
+    }
     if let (Some(completeness), Some(body)) = (result_completeness, audit.as_object_mut()) {
         body.insert(
             "result_completeness".to_owned(),
             serde_json::json!(completeness),
         );
     }
-    append_audit(
+    let audit_event_id = append_audit(
         store,
         facts.command_id,
         facts.trace_id,
@@ -985,7 +1067,15 @@ fn record_execution_with_origin(
         &audit,
         Some(&receipt_id),
     )?;
-    Ok(receipt_id)
+    Ok((receipt_id, audit_event_id))
+}
+
+#[cfg(feature = "live")]
+fn stamp_cancellation(payload: &mut serde_json::Value, acknowledged: bool) {
+    payload["acknowledged"] = serde_json::json!(acknowledged);
+    payload["operation"] = serde_json::json!("cancel");
+    payload["statement_status"] = serde_json::json!("unknown");
+    payload["original_execution_time_known"] = serde_json::json!(false);
 }
 
 #[cfg(feature = "live")]
@@ -1737,6 +1827,125 @@ mod tests {
                 .is_some()
         );
         Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn explicit_cancellation_receipts_preserve_unknown_execution_and_link_the_audit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = observation_store("explicit-cancellation");
+        for acknowledged in [true, false] {
+            let facts = ExecutionFacts {
+                command_id: "query.cancel",
+                trace_id: if acknowledged {
+                    "cancel-ack"
+                } else {
+                    "cancel-timeout"
+                },
+                row_count: 0,
+                partitions: &[],
+                columns: &[],
+                polls: 0,
+                event_kind: "statement_cancel_requested",
+                extra: serde_json::json!({
+                    "cancel_status": if acknowledged { "completed" } else { "unconfirmed" },
+                }),
+                result_completeness: None,
+                terminal_failure: (!acknowledged).then_some(TerminalFailure {
+                    provider: None,
+                    outcome_kind: "timeout",
+                    error_code: "FSNOW-5004",
+                    message: "cancel acknowledgement did not arrive",
+                    cancel_kind: Some("Deadline"),
+                }),
+                ..observation_facts("cancel-target")
+            };
+            let (hash, audit_id) =
+                record_handle_cancellation(&store, &facts, "target-a", acknowledged)?;
+            let record = store.cache.query_receipt(&hash)?.ok_or("cancel receipt")?;
+            record.receipt.verify("query_receipt")?;
+            let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical)?;
+            let expected_state = if acknowledged {
+                "cancellation_acknowledged"
+            } else {
+                "cancellation_unconfirmed"
+            };
+            assert_eq!(record.command_id, "query.cancel");
+            assert_eq!(record.receipt_state, expected_state);
+            assert_eq!(record.statement_handle.as_deref(), Some("cancel-target"));
+            assert_eq!(record.request_id, None);
+            assert_eq!(record.row_count, None);
+            assert!(!record.is_successful_result_scan_candidate());
+            assert!(
+                store
+                    .cache
+                    .latest_successful_receipt(&record.plan_id)?
+                    .is_none()
+            );
+            assert!(store.cache.partitions_for_receipt(&hash)?.is_empty());
+            assert_eq!(body["acknowledged"], acknowledged);
+            assert_eq!(body["operation"], "cancel");
+            assert_eq!(body["statement_status"], "unknown");
+            assert_eq!(body["receipt_state"], expected_state);
+            assert_eq!(body["passive"], false);
+            assert_eq!(body["statements_submitted"], 0);
+            assert_eq!(body["original_execution_time_known"], false);
+            assert!(body["sql_api_request_id"].is_null());
+            assert!(body["request_fingerprint"].is_null());
+            assert!(body["sql_preview_redacted"].is_null());
+            assert!(body["normalized_sql_hash"].is_null());
+            assert!(body["accepted_by_snowflake"].is_null());
+            assert!(
+                body["session"]
+                    .as_object()
+                    .ok_or("session")?
+                    .values()
+                    .all(serde_json::Value::is_null)
+            );
+            if !acknowledged {
+                assert_eq!(body["error"]["scope"], "cancellation");
+                assert_eq!(body["error"]["cancel_kind"], "Deadline");
+                assert_eq!(body["outcome_kind"], "timeout");
+            }
+            let audit = store.cache.audit_events()?;
+            let event = audit
+                .iter()
+                .find(|event| event.event_id == audit_id)
+                .ok_or("cancel audit")?;
+            assert_eq!(event.receipt_id.as_deref(), Some(hash.as_str()));
+            assert_eq!(event.command_id, "query.cancel");
+            let event: serde_json::Value = serde_json::from_str(&event.event_json)?;
+            assert_eq!(event["acknowledged"], acknowledged);
+            assert_eq!(event["cancel_status"], facts.extra["cancel_status"]);
+            assert_eq!(event["statement_status"], "unknown");
+            assert_eq!(event["passive"], false);
+            assert_eq!(event["statements_submitted"], 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn explicit_cancellation_rejects_invented_results_and_inconsistent_acknowledgements() {
+        let store = observation_store("invalid-cancellation");
+        let mut facts = ExecutionFacts {
+            command_id: "query.cancel",
+            row_count: 0,
+            partitions: &[],
+            columns: &[],
+            result_completeness: None,
+            ..observation_facts("cancel-target")
+        };
+        assert!(record_handle_cancellation(&store, &facts, "", true).is_err());
+        assert!(record_handle_cancellation(&store, &facts, "target-a", false).is_err());
+        facts.row_count = 1;
+        assert!(record_handle_cancellation(&store, &facts, "target-a", true).is_err());
+        facts.row_count = 0;
+        facts.command_id = "query.fetch";
+        assert!(record_handle_cancellation(&store, &facts, "target-a", true).is_err());
+        facts.command_id = "query.cancel";
+        facts.statement_handle = None;
+        assert!(record_handle_cancellation(&store, &facts, "target-a", true).is_err());
     }
 
     #[test]

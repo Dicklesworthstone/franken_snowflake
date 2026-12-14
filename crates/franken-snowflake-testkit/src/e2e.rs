@@ -10,6 +10,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use franken_snowflake_core::ids::StatementHandle;
 use franken_snowflake_core::redact::redact;
 use franken_snowflake_sqlapi::lifecycle::{PollPlan, Progress, StatementMachine};
 use franken_snowflake_sqlapi::response::{QueryFailureStatus, StatementCancelResponse};
@@ -146,7 +147,7 @@ pub fn run_mock_sqlapi_e2e(config: &E2eHarnessConfig) -> Result<E2eHarnessReport
         scenarios::DEFAULT_HANDLE,
         scenarios::running(),
         two_partition_terminal(),
-        scenarios::cancel(),
+        scenarios::for_statement(scenarios::cancel(), scenarios::DEFAULT_HANDLE),
     )
     .with_polls_before_complete(2)
     .with_partition(1, scenarios::gzip_partition());
@@ -385,7 +386,12 @@ fn run_cancel_lane(
     let cancel_path = format!("/api/v2/statements/{handle}/cancel");
     let cancel_response = cancel_mock
         .respond(&MockHttpRequest::post(cancel_path, Vec::<u8>::new()).with_bearer(raw_token));
-    let typed: StatementCancelResponse = serde_json::from_slice(&cancel_response.body)?;
+    let acknowledged = cancel_response.status == 200
+        && StatementCancelResponse::parse_acknowledgement(
+            &cancel_response.body,
+            &StatementHandle::new(handle.clone()),
+        )
+        .is_ok();
     let cancelled = cancel_mock.is_cancelled(&handle);
     let post_cancel_poll = cancel_mock.respond(
         &MockHttpRequest::get(format!("/api/v2/statements/{handle}")).with_bearer(raw_token),
@@ -395,11 +401,11 @@ fn run_cancel_lane(
         logger,
         failures,
         "cancel-endpoint",
-        cancel_response.status == 200 && cancelled && !typed.code.is_empty(),
-        "typed 200 cancel response and recorded cancellation",
+        acknowledged && cancelled,
+        "validated 200 cancel acknowledgement for the requested statement",
         &format!(
-            "status={}, code={}, cancelled={cancelled}",
-            cancel_response.status, typed.code
+            "status={}, acknowledged={acknowledged}, cancelled={cancelled}",
+            cancel_response.status
         ),
     )?;
     log_check(
@@ -413,9 +419,8 @@ fn run_cancel_lane(
             post_cancel_poll.status, failure.code, failure.sql_state
         ),
     )?;
-    Ok(cancel_response.status == 200
+    Ok(acknowledged
         && cancelled
-        && !typed.code.is_empty()
         && post_cancel_poll.status == 422
         && failure.sql_state.as_deref() == Some("57014"))
 }

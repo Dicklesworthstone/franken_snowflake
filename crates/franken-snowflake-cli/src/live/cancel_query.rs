@@ -10,6 +10,7 @@ use franken_snowflake_http::{
     StatusClass, TransportRouteKind,
 };
 use franken_snowflake_sqlapi::driver::AuthProvider;
+use franken_snowflake_sqlapi::response::StatementCancelResponse;
 
 /// Allow the same single authentication refresh as submit/poll/partition calls.
 /// The caller's context stays authoritative: this explicit request does not use
@@ -51,6 +52,9 @@ pub(super) async fn cancel_with_auth<A: AuthProvider>(
             ensure_active(cx, deadline)?;
             let response = super::outcome_into_result(outcome, "the cancel request", false)?;
             if response.status != StatusClass::Unauthorized {
+                if response.status == StatusClass::Completed {
+                    StatementCancelResponse::parse_acknowledgement(&response.body, &handle)?;
+                }
                 return Ok(response);
             }
             if refreshed {

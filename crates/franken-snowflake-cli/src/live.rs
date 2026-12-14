@@ -107,6 +107,7 @@ use crate::{
 };
 
 mod cancel_query;
+mod cancel_receipt;
 mod catalog_list;
 mod export_fetch;
 mod handle_query;
@@ -123,9 +124,6 @@ const DEFAULT_MAX_POLLS: u32 = 120;
 /// How long past the statement timeout the client waits before cancelling on
 /// its own: a healthy server reports its own timeout first.
 const CLIENT_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
-/// Longest cancel-endpoint body preview echoed into an envelope.
-const CANCEL_BODY_PREVIEW_BYTES: usize = 512;
-
 #[derive(Default)]
 struct QueryRequestOptions {
     /// A fixed SQL API `requestId` (all authorized writes); a fresh one otherwise.
@@ -2088,19 +2086,25 @@ pub fn run_query_cancel_outcome(
         Box::pin(cancel_query::cancel_with_auth(cx, client, auth, handle))
     }) {
         Ok(response) => response,
-        Err(error) => return fail(&error),
+        Err(error) => {
+            let mut outcome = fail(&error);
+            cancel_receipt::attach(
+                &mut outcome,
+                &conn,
+                &statement_handle,
+                "unconfirmed",
+                Some(&error),
+            );
+            return outcome;
+        }
     };
     let status_label = status_class_label(response.status);
-    // Authentication rejection bodies can echo an opaque credential that a
-    // generic secret-pattern redactor cannot recognize. Keep the status and
-    // audited handle, but never copy that body into user-visible output.
-    let preview = if response.status == StatusClass::Unauthorized {
-        "authentication rejection body omitted".to_owned()
-    } else {
-        redact(&String::from_utf8_lossy(
-            &response.body[..response.body.len().min(CANCEL_BODY_PREVIEW_BYTES)],
-        ))
-        .into_owned()
+    // CancelStatus bodies can echo opaque credentials or unrelated account
+    // details. Retain the established field without copying untrusted text.
+    let preview = match response.status {
+        StatusClass::Completed => "cancellation acknowledgement validated",
+        StatusClass::Unauthorized => "authentication rejection body omitted",
+        _ => "cancellation response body omitted",
     };
     let failure_code = if response.status == StatusClass::Unauthorized {
         SnowflakeErrorCode::CredentialExpired
@@ -2108,22 +2112,6 @@ pub fn run_query_cancel_outcome(
         SnowflakeErrorCode::UpstreamError
     };
     let acknowledged = matches!(response.status, StatusClass::Completed);
-    let audit = local_store::open_store().ok().and_then(|store| {
-        local_store::append_audit(
-            &store,
-            "query.cancel",
-            &request_id,
-            "statement_cancel_requested",
-            &serde_json::json!({
-                "profile_id": profile,
-                "statement_handle": statement_handle,
-                "cancel_status": status_label,
-                "acknowledged": acknowledged,
-            }),
-            None,
-        )
-        .ok()
-    });
     let mut envelope = base_envelope(
         acknowledged,
         if acknowledged { "success" } else { "error" },
@@ -2135,21 +2123,23 @@ pub fn run_query_cancel_outcome(
             ("statement_handle", json_string(statement_handle.clone())),
             ("cancel_status", json_string(status_label)),
             ("acknowledged", Json::Bool(acknowledged)),
-            ("response_preview", json_string(preview.clone())),
-            ("audit_event_id", option_json(audit)),
+            ("response_preview", json_string(preview)),
+            ("audit_event_id", Json::Null),
         ]),
     );
     envelope.data_source = "live";
     envelope.profile_id = Some(profile.clone());
     envelope.query_id = Some(statement_handle.clone());
-    envelope.statement_handle = Some(statement_handle);
+    envelope.statement_handle = Some(statement_handle.clone());
     if !acknowledged {
         envelope.error = Some(error_info(
             failure_code,
             if failure_code == SnowflakeErrorCode::CredentialExpired {
                 "cancel endpoint rejected the credential after its permitted refresh; obtain a valid credential and retry cancellation".to_owned()
             } else {
-                format!("cancel endpoint returned {status_label}: {preview}")
+                format!(
+                    "cancel endpoint returned {status_label}; remote termination is unconfirmed"
+                )
             },
             vec![json_string("live SQL API transport")],
         ));
@@ -2160,14 +2150,16 @@ pub fn run_query_cancel_outcome(
     envelope.safe_next_commands = vec![format!(
         "franken-snowflake profile doctor {profile} --online --json"
     )];
-    crate::Outcome {
+    let mut outcome = crate::Outcome {
         status: if acknowledged {
             CoreExitCode::Success
         } else {
             failure_code.exit_code()
         },
         body: Body::Envelope { envelope, format },
-    }
+    };
+    cancel_receipt::attach(&mut outcome, &conn, &statement_handle, status_label, None);
+    outcome
 }
 
 fn status_class_label(status: StatusClass) -> &'static str {
@@ -11121,7 +11113,7 @@ mod tests {
                 self.cleanup_finished.set(true);
                 TransportOutcome::ok(CancelHttpResponse {
                     status: StatusClass::Completed,
-                    body: b"{}".to_vec(),
+                    body: br#"{"code":"000604"}"#.to_vec(),
                 })
             }
 

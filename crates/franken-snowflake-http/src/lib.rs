@@ -5052,7 +5052,7 @@ mod tests {
         let reason = CancelReason::user("partition stream cancelled");
         let cleanup = TransportOutcome::ok(CancelHttpResponse {
             status: StatusClass::Completed,
-            body: br#"{"code":"090001"}"#.to_vec(),
+            body: br#"{"code":"000604"}"#.to_vec(),
         });
 
         let outcome = stream_cancel_cleanup_outcome(cleanup, reason.clone());

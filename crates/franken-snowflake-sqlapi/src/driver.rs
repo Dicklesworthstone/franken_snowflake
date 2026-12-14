@@ -42,7 +42,7 @@ use crate::lifecycle::{
     CompletedStatement, CostQuota, MIN_POLL_INTERVAL, PollPlan, Progress, StatementMachine,
 };
 use crate::request::{SubmitQueryParams, SubmitStatementRequest};
-use crate::response::{QueryStatus, ResultSet};
+use crate::response::{QueryStatus, ResultSet, StatementCancelResponse};
 use crate::status::ResponseClass;
 
 /// The driver outcome: a fully-assembled [`CompletedStatement`] or one of the
@@ -1859,10 +1859,15 @@ impl<'t, T> CancelRecorder<'t, T> {
 
     fn record(&self, handle: &StatementHandle, outcome: &TransportOutcome<CancelHttpResponse>) {
         let (acknowledged, detail) = match outcome {
-            SnowflakeOutcome::Ok(response) => (
-                response.status == StatusClass::Completed,
-                status_class_label(response.status).to_owned(),
-            ),
+            SnowflakeOutcome::Ok(response) if response.status == StatusClass::Completed => {
+                match StatementCancelResponse::parse_acknowledgement(&response.body, handle) {
+                    Ok(_) => (true, status_class_label(response.status).to_owned()),
+                    Err(error) => (false, redact(&error.message).into_owned()),
+                }
+            }
+            SnowflakeOutcome::Ok(response) => {
+                (false, status_class_label(response.status).to_owned())
+            }
             SnowflakeOutcome::Err(error) => (false, redact(&error.message).into_owned()),
             SnowflakeOutcome::Cancelled(reason) => (
                 false,
@@ -3661,6 +3666,7 @@ mod tests {
         include_bytes!("../tests/fixtures/resp_200_resultset_multi_partition.json");
     const RESP_200_SINGLE: &[u8] =
         include_bytes!("../tests/fixtures/resp_200_resultset_single_partition.json");
+    const CANCEL_ACK: &[u8] = br#"{"code":"000604"}"#;
 
     /// The standalone protocol fixtures describe different statements. Bind a
     /// terminal fixture explicitly when composing one running lifecycle.
@@ -3744,7 +3750,7 @@ mod tests {
                 local_cancel_auth: RefCell::new(Vec::new()),
                 orphan_cancels: RefCell::new(Vec::new()),
                 orphan_cancel_auth: RefCell::new(Vec::new()),
-                orphan_cancel_result: Scripted::Ok(StatusClass::Completed, Vec::new()),
+                orphan_cancel_result: Scripted::Ok(StatusClass::Completed, CANCEL_ACK.to_vec()),
                 cleanup_replies: RefCell::new(VecDeque::new()),
                 orphan_cleanup_finished: Cell::new(false),
                 auth_seen: RefCell::new(Vec::new()),
@@ -5548,7 +5554,7 @@ mod tests {
                 transport.cleanup_replies.borrow_mut().extend([
                     unauthorized(),
                     unauthorized(),
-                    Scripted::Ok(StatusClass::Completed, Vec::new()),
+                    Scripted::Ok(StatusClass::Completed, CANCEL_ACK.to_vec()),
                 ]);
                 let mut provider = FakeAuth::resigning();
                 provider.can_resign = can_refresh;
@@ -5685,6 +5691,95 @@ mod tests {
     }
 
     #[test]
+    fn automatic_cleanup_validates_acknowledgements_without_replacing_poll_quota() {
+        const CANARY: &str = "sfpat_cleanupAcknowledgementCanary0123456789";
+        for (body, expected_acknowledgement) in [
+            (CANCEL_ACK.to_vec(), true),
+            (
+                serde_json::json!({"code": "0", "statementHandle": fixture_handle()})
+                    .to_string()
+                    .into_bytes(),
+                true,
+            ),
+            (Vec::new(), false),
+            (CANARY.as_bytes().to_vec(), false),
+            (
+                serde_json::json!({"code": "090001", "message": CANARY})
+                    .to_string()
+                    .into_bytes(),
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "code": "000604",
+                    "statementHandle": "a-different-statement",
+                    "message": CANARY,
+                })
+                .to_string()
+                .into_bytes(),
+                false,
+            ),
+        ] {
+            asupersync::test_utils::run_test(move || async move {
+                let transport =
+                    FakeTransport::new(Scripted::Ok(StatusClass::Running, RESP_202.to_vec()));
+                transport
+                    .cleanup_replies
+                    .borrow_mut()
+                    .push_back(Scripted::Ok(StatusClass::Completed, body));
+                let cx = Cx::for_testing();
+                let mut provider = RotatingAuth::default();
+                let mut observer = CollectingObserver::default();
+                let outcome = run_statement_hooked(
+                    &cx,
+                    &transport,
+                    &mut provider,
+                    SubmitStatementRequest::new("select 1"),
+                    SubmitQueryParams::default(),
+                    fast_poll_plan(0),
+                    StatementHooks {
+                        sink: None,
+                        observer: Some(&mut observer),
+                    },
+                )
+                .await
+                .0;
+                assert!(matches!(outcome, SnowflakeOutcome::Cancelled(reason)
+                    if reason.kind == CancelKind::PollQuota));
+                assert_eq!(
+                    transport.cancels_after_local.borrow().as_slice(),
+                    [(fixture_handle(), CancelKind::PollQuota)]
+                );
+                assert_eq!(provider.resigns, 0);
+                assert!(transport.cleanup_replies.borrow().is_empty());
+                assert!(transport.dropped_cancels.borrow().is_empty());
+                let events = observer
+                    .0
+                    .iter()
+                    .filter_map(|event| match event {
+                        DriverEvent::RemoteCancel {
+                            statement_handle,
+                            acknowledged,
+                            detail,
+                        } => Some((statement_handle.as_str(), *acknowledged, detail.as_str())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(events.len(), 1);
+                let (handle, acknowledged, detail) = events[0];
+                assert_eq!(handle, fixture_handle().as_str());
+                assert_eq!(acknowledged, expected_acknowledgement);
+                if !acknowledged {
+                    assert!(detail.contains("remote termination is unconfirmed"));
+                }
+                let evidence = format!("{:?}", observer.0);
+                assert!(!evidence.contains(CANARY));
+                assert!(!evidence.contains("a-different-statement"));
+            });
+        }
+    }
+
+    #[test]
     fn automatic_cleanup_refreshes_once_and_preserves_the_original_outcome() {
         fn without_value<R>(outcome: SnowflakeOutcome<R>) -> SnowflakeOutcome<()> {
             match outcome {
@@ -5715,7 +5810,7 @@ mod tests {
                         StatusClass::Unauthorized,
                         br#"{"message":"Bearer cleanup-secret-canary"}"#.to_vec(),
                     ),
-                    Scripted::Ok(StatusClass::Completed, Vec::new()),
+                    Scripted::Ok(StatusClass::Completed, CANCEL_ACK.to_vec()),
                 ]);
                 let cx = Cx::for_testing();
                 let mut provider = RotatingAuth::default();
@@ -5834,7 +5929,7 @@ mod tests {
         transport.script_partition(1, Scripted::Err);
         transport.cleanup_replies.borrow_mut().extend([
             unauthorized(),
-            Scripted::Ok(StatusClass::Completed, Vec::new()),
+            Scripted::Ok(StatusClass::Completed, CANCEL_ACK.to_vec()),
         ]);
         transport.yield_once.set(true);
         let cx = Cx::for_testing();
@@ -5907,14 +6002,15 @@ mod tests {
                 Some(_) => {}
                 None => std::future::pending().await,
             }
+            let unauthorized = attempt == 1 || empty_bearer;
             Ok(asupersync::http::Response::new(
-                if attempt == 1 || empty_bearer {
-                    401
-                } else {
-                    200
-                },
+                if unauthorized { 401 } else { 200 },
                 "scripted cleanup",
-                b"{}".to_vec(),
+                if unauthorized {
+                    b"{}".to_vec()
+                } else {
+                    CANCEL_ACK.to_vec()
+                },
             ))
         }
     }
@@ -6567,7 +6663,7 @@ mod tests {
                 if method == Method::Post {
                     if url.ends_with("/cancel") {
                         self.cancels.fetch_add(1, Ordering::Relaxed);
-                        return Ok(Response::new(200, "cancelled", b"{}".to_vec()));
+                        return Ok(Response::new(200, "cancelled", CANCEL_ACK.to_vec()));
                     }
                     return Ok(Response::new(202, "accepted", RESP_202.to_vec()));
                 }
@@ -6808,7 +6904,7 @@ mod tests {
     fn poll_panic_awaits_cleanup_and_preserves_the_original_payload() {
         asupersync::test_utils::run_test(|| async {
             for cleanup in [
-                Scripted::Ok(StatusClass::Completed, Vec::new()),
+                Scripted::Ok(StatusClass::Completed, CANCEL_ACK.to_vec()),
                 Scripted::Err,
                 Scripted::Panicked("secondary cleanup panic"),
             ] {
@@ -8732,7 +8828,7 @@ mod tests {
                 .push((handle, reason.kind));
             TransportOutcome::ok(CancelHttpResponse {
                 status: StatusClass::Completed,
-                body: Vec::new(),
+                body: CANCEL_ACK.to_vec(),
             })
         }
 

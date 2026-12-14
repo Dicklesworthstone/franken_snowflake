@@ -878,6 +878,21 @@ retains the statement handle and cancellation audit, and omits the rejection
 body. A timeout or local cancellation reports that remote termination is
 unconfirmed and preserves the handle for a later status check.
 
+HTTP 200 counts as acknowledgement only when the response contains a valid
+cancellation code and any echoed statement handle matches the requested one.
+Malformed or unrelated replies leave cancellation unconfirmed. Cancellation
+response bodies are omitted from diagnostics, including successful replies.
+
+Once a valid handle and target profile are resolved, acknowledged and
+unconfirmed attempts produce a durable receipt and linked audit event. The
+envelope supplies `receipt_hash`, `data.audit_event_id`, and exact follow-up
+commands; a local storage failure produces a warning. Receipts use
+`cancellation_acknowledged` or `cancellation_unconfirmed`, record zero submitted
+statements, and leave the original SQL, session, result, and execution time
+unknown. The existing statement's final status stays `unknown`; use
+`query status` to observe it. A cancellation receipt cannot authorize
+`RESULT_SCAN` reuse.
+
 The protocol follows Snowflake's [SQL API reference](https://docs.snowflake.com/en/developer-guide/sql-api/reference).
 
 ### Result cells

@@ -663,8 +663,8 @@ async fn cancel_lane(
             response.status
         ));
     }
-    let _ack: StatementCancelResponse = serde_json::from_slice(&response.body)
-        .map_err(|error| format!("async_cancel: failed to decode cancel response: {error}"))?;
+    StatementCancelResponse::parse_acknowledgement(&response.body, &handle)
+        .map_err(|error| format!("async_cancel: invalid cancellation acknowledgement: {error}"))?;
     Ok(handle)
 }
 

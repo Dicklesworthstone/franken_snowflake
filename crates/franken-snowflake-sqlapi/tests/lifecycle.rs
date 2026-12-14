@@ -89,7 +89,7 @@ fn immediate_submit_fetches_and_assembles_all_partitions() -> Result<(), String>
         handle,
         scenarios::running(),
         scenarios::ok_multi_partition(),
-        scenarios::cancel(),
+        scenarios::for_statement(scenarios::cancel(), handle),
     )
     .immediate()
     .with_partition(
@@ -128,7 +128,7 @@ fn gzip_partition_fixture_is_assembled_after_transport_decode() -> Result<(), St
         handle,
         scenarios::running(),
         scenarios::ok_multi_partition(),
-        scenarios::cancel(),
+        scenarios::for_statement(scenarios::cancel(), handle),
     )
     .immediate()
     .with_partition(1, scenarios::gzip_partition())

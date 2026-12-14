@@ -336,6 +336,16 @@ fn completed_single(handle: &str) -> MockHttpResponse {
     json(200, &body)
 }
 
+/// Bind the cancellation fixture to the statement addressed by this request.
+fn cancelled(request: &Seen) -> MockHttpResponse {
+    let handle = request
+        .path()
+        .strip_prefix("/api/v2/statements/")
+        .and_then(|path| path.strip_suffix("/cancel"))
+        .expect("a statement cancellation request");
+    scenarios::for_statement(scenarios::cancel(), handle)
+}
+
 /// A completed single-partition result with the given rowType
 /// (`(name, type, precision, scale)`) and rows.
 fn result_set(
@@ -2127,7 +2137,7 @@ fn aggregate_result_byte_limits_bound_queries_and_exports_over_tls() {
                     return completed_multi(HANDLE);
                 }
                 if request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-                    return scenarios::cancel();
+                    return cancelled(request);
                 }
                 if request.path() == format!("{SUBMIT_PATH}/{HANDLE}") {
                     return match request.query("partition") {
@@ -2424,7 +2434,7 @@ fn query_cancel_ignores_unrelated_execution_and_retrieval_settings() {
     let cert = TestCert::mint();
     let server = MockServer::start(&cert, |request, _| {
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -2471,6 +2481,148 @@ fn query_cancel_ignores_unrelated_execution_and_retrieval_settings() {
 }
 
 #[test]
+fn query_cancel_requires_a_valid_acknowledgement_for_the_requested_statement() {
+    const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f258";
+    const OTHER_HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f259";
+    const OPAQUE_CANARY: &str = "R7vmpQ2nB9zW4cDx6HjT3kLf8sEa5uGq";
+    let cert = TestCert::mint();
+    for (scenario, http_status, body, acknowledged) in [
+        (
+            "matching-handle",
+            200,
+            scenarios::for_statement(scenarios::cancel(), HANDLE).body,
+            true,
+        ),
+        ("zero-code", 200, br#"{"code":"0"}"#.to_vec(), true),
+        ("empty-body", 200, Vec::new(), false),
+        ("malformed-body", 200, CANARY_PAT.as_bytes().to_vec(), false),
+        (
+            "wrong-handle",
+            200,
+            serde_json::json!({
+                "code": "000604", "statementHandle": OTHER_HANDLE, "message": CANARY_PAT,
+            })
+            .to_string()
+            .into_bytes(),
+            false,
+        ),
+        (
+            "execution-code",
+            200,
+            serde_json::json!({
+                "code": "090001", "statementHandle": HANDLE, "message": CANARY_PAT,
+            })
+            .to_string()
+            .into_bytes(),
+            false,
+        ),
+        (
+            "opaque-success-message",
+            200,
+            serde_json::json!({
+                "code": "000604", "statementHandle": HANDLE, "message": OPAQUE_CANARY,
+            })
+            .to_string()
+            .into_bytes(),
+            true,
+        ),
+        (
+            "opaque-failure-message",
+            422,
+            serde_json::json!({
+                "code": "000709", "statementHandle": OTHER_HANDLE, "message": OPAQUE_CANARY,
+            })
+            .to_string()
+            .into_bytes(),
+            false,
+        ),
+    ] {
+        let server = MockServer::start(&cert, move |request, _| {
+            if request.method == "POST"
+                && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
+            {
+                return MockHttpResponse::json(http_status, body.clone());
+            }
+            not_found()
+        });
+        let h = Harness::new(&format!("cancel-acknowledgement-{scenario}"), &cert);
+        let run = h.run(
+            server.port,
+            &["query", "cancel", HANDLE, "--profile", "sock", "--json"],
+        );
+        assert_eq!(
+            run.exit,
+            if acknowledged { 0 } else { 4 },
+            "{}",
+            run.context()
+        );
+        assert_eq!(run.envelope["ok"], acknowledged, "{}", run.context());
+        assert_eq!(run.envelope["data"]["acknowledged"], acknowledged);
+        assert_eq!(run.envelope["statement_handle"], HANDLE);
+        if !acknowledged {
+            assert_eq!(run.envelope["error"]["code"], "FSNOW-4001");
+            assert!(
+                run.envelope["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("remote termination is unconfirmed"))
+            );
+        }
+        let output = run.envelope.to_string();
+        assert!(!output.contains(CANARY_PAT) && !run.stderr.contains(CANARY_PAT));
+        assert!(!output.contains(OPAQUE_CANARY) && !run.stderr.contains(OPAQUE_CANARY));
+        assert!(!output.contains(OTHER_HANDLE));
+        assert!(run.envelope["data"]["audit_event_id"].is_string());
+        let hash = run.envelope["receipt_hash"]
+            .as_str()
+            .expect("every cancellation attempt has durable evidence");
+        let shown = h.run(server.port, &["receipt", "show", hash, "--json"]);
+        assert_eq!(shown.exit, 0, "{}", shown.context());
+        let state = if acknowledged {
+            "cancellation_acknowledged"
+        } else {
+            "cancellation_unconfirmed"
+        };
+        assert_eq!(shown.envelope["data"]["receipt_state"], state);
+        let receipt = &shown.envelope["data"]["receipt"];
+        assert_eq!(receipt["receipt_state"], state);
+        assert_eq!(receipt["operation"], "cancel");
+        assert_eq!(receipt["acknowledged"], acknowledged);
+        assert_eq!(receipt["statement_handle"], HANDLE);
+        assert_eq!(receipt["statement_status"], "unknown");
+        assert_eq!(receipt["identity_basis"], "existing_statement.v1");
+        assert_eq!(receipt["passive"], false);
+        assert_eq!(receipt["statements_submitted"], 0);
+        assert_eq!(receipt["original_execution_time_known"], false);
+        for field in [
+            "sql_preview_redacted",
+            "sql_api_request_id",
+            "accepted_by_snowflake",
+            "row_count",
+        ] {
+            assert!(
+                receipt[field].is_null(),
+                "{field} must remain unknown: {receipt}"
+            );
+        }
+        if !acknowledged {
+            assert_eq!(receipt["error"]["scope"], "cancellation");
+        }
+        let stored = receipt.to_string();
+        assert!(!stored.contains(CANARY_PAT) && !stored.contains(OTHER_HANDLE));
+        assert!(!stored.contains(OPAQUE_CANARY) && !shown.stderr.contains(OPAQUE_CANARY));
+        let seen = server.seen();
+        assert_eq!(
+            seen.len(),
+            1,
+            "cancellation acknowledgement cannot trigger a retry"
+        );
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path(), format!("{SUBMIT_PATH}/{HANDLE}/cancel"));
+        assert!(seen[0].body.is_empty(), "cancel must never submit SQL");
+    }
+}
+
+#[test]
 fn query_cancel_still_requires_valid_credentials_endpoint_and_tls() {
     const HANDLE: &str = "01b2c3d4-0000-0000-0000-00000000f253";
     for (setting, value, code) in [
@@ -2481,7 +2633,7 @@ fn query_cancel_still_requires_valid_credentials_endpoint_and_tls() {
         ("CA_BUNDLE", "missing-cancel-ca-bundle.pem", "FSNOW-2002"),
     ] {
         let cert = TestCert::mint();
-        let server = MockServer::start(&cert, |_, _| scenarios::cancel());
+        let server = MockServer::start(&cert, |request, _| cancelled(request));
         let h = Harness::new("invalid-cancel-authority", &cert);
         let args = ["query", "cancel", HANDLE, "--profile", "sock", "--json"];
         let run = h.finish(
@@ -2575,7 +2727,7 @@ fn query_cancel_refreshes_jwt_at_most_once_on_unauthorized() {
                         &serde_json::json!({"code": "390144", "message": "JWT token is invalid."}),
                     )
                 } else {
-                    scenarios::cancel()
+                    cancelled(request)
                 };
             }
             not_found()
@@ -2645,7 +2797,7 @@ fn sigint_cancels_the_statement_in_flight() {
             return running(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -2737,7 +2889,7 @@ fn sigint_mid_submit_cancels_a_read_without_waiting_for_the_answer() {
             return unanswered();
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -2983,7 +3135,7 @@ fn assert_abandoned_read_submit_cleanup(await_timeout: bool) {
             };
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -3095,7 +3247,7 @@ fn ctrl_c_cancels_the_statement_in_flight_on_windows() {
             return running(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -3172,7 +3324,7 @@ fn an_mcp_cancel_notification_cancels_the_running_statement() {
             return running(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -3396,7 +3548,7 @@ fn mcp_over_http_matches_the_cli_and_a_cancel_notification_cancels_the_call() {
             if request.method == "POST"
                 && request.path() == format!("{SUBMIT_PATH}/{handle}/cancel")
             {
-                return scenarios::cancel();
+                return cancelled(request);
             }
         }
         not_found()
@@ -3654,7 +3806,7 @@ fn exhausted_poll_receipts_include_http_retries_for_owned_and_existing_handles()
             } else if request.is_poll_of(HANDLE) {
                 scenarios::rate_limited()
             } else if request.path().ends_with("/cancel") {
-                scenarios::cancel()
+                cancelled(request)
             } else {
                 not_found()
             }
@@ -3715,7 +3867,7 @@ fn statement_timeout_on_poll_is_typed() {
             return scenarios::for_statement(scenarios::statement_timeout(), HANDLE);
         }
         if request.path().ends_with("/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -3754,7 +3906,7 @@ fn a_statement_past_its_timeout_is_cancelled_by_the_client() {
             return running(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -3880,7 +4032,7 @@ fn a_credit_cap_cancels_a_statement_that_would_exceed_it() {
             return running(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -3949,7 +4101,7 @@ fn a_credit_cap_interrupts_unanswered_submit_and_poll_with_a_terminal_receipt() 
             if request.method == "POST"
                 && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
             {
-                return scenarios::cancel();
+                return cancelled(request);
             }
             not_found()
         });
@@ -4160,7 +4312,7 @@ fn a_failed_partition_fetch_cancels_the_statement() {
             return completed_multi(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         match request.query("partition") {
             Some("1") => scenarios::gzip_partition(),
@@ -5264,7 +5416,7 @@ fn catalog_navigation_refuses_wrong_scope_and_cleans_up_owned_running_show() {
             return running(HANDLE);
         }
         if request.method == "POST" && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -7557,7 +7709,7 @@ fn dataset_export_probes_overflow_and_refuses_invalid_requests_before_submit() {
             );
         }
         if request.method == "POST" && request.path().ends_with("/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         not_found()
     });
@@ -7720,7 +7872,7 @@ fn export_run_streams_csv_and_max_rows_refuses_without_a_file() {
             return completed_multi(HANDLE);
         }
         if request.method == "POST" && request.path().ends_with("/cancel") {
-            return scenarios::cancel();
+            return cancelled(request);
         }
         match request.query("partition") {
             Some("1") => scenarios::gzip_partition(),
@@ -8238,7 +8390,7 @@ mod workload_identity {
             if request.method == "POST"
                 && request.path() == format!("{SUBMIT_PATH}/{HANDLE}/cancel")
             {
-                return scenarios::cancel();
+                return cancelled(request);
             }
             not_found()
         });
@@ -8362,7 +8514,7 @@ mod workload_identity {
                 return unauthorized(request);
             }
             match response {
-                RefreshedCancel::Acknowledge => scenarios::cancel(),
+                RefreshedCancel::Acknowledge => cancelled(request),
                 RefreshedCancel::Reject => unauthorized(request),
                 RefreshedCancel::Stall => unanswered(),
             }
