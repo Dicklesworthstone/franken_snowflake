@@ -133,11 +133,71 @@ fn seed_catalog_diff_history(dir: &std::path::Path) {
     }
 }
 
+fn seed_column_lineage(dir: &std::path::Path) {
+    use franken_snowflake_cache::FileCache;
+    use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
+    use franken_snowflake_catalog::model::{
+        CatalogDiscoveryScope, CatalogSnapshot, DataSourceClass, DatasetKind, DatasetManifest,
+        ForeignKey, ForeignKeyColumnPair, ObjectRef, RightsClass,
+    };
+    let cache = FileCache::open(dir).expect("column lineage store");
+    let input = CatalogDiscoveryInput {
+        profile_id: "column-lineage".to_owned(),
+        profile_fingerprint: "column-lineage-authority".to_owned(),
+        database: Some("DB".to_owned()),
+        schema: Some("PUBLIC".to_owned()),
+        object: None,
+        snapshot_id: "column-lineage-snapshot".to_owned(),
+        discovered_at: "2026-12-14T00:00:00Z".to_owned(),
+        data_source: DataSourceClass::Fixture,
+        command_id: "catalog.scan".to_owned(),
+        trace_id: "column-lineage-fixture".to_owned(),
+        redactions_applied: Vec::new(),
+    };
+    let mut snapshot = CatalogSnapshot::empty(input.provenance());
+    snapshot.discovery_scope = Some(CatalogDiscoveryScope {
+        database: input.database.clone(),
+        schema: input.schema.clone(),
+        object: None,
+        tables_complete: true,
+        columns_complete: Some(false),
+    });
+    snapshot.datasets.push(DatasetManifest {
+        id: "lineage-events".to_owned(),
+        profile: input.profile_id.clone(),
+        database: "DB".to_owned(),
+        schema: "PUBLIC".to_owned(),
+        object: "EVENTS".to_owned(),
+        kind: DatasetKind::Table,
+        rights_class: RightsClass::Restricted,
+        default_limit: 1_000,
+        max_rows_without_export: 50_000,
+        approx_row_count: None,
+        bytes: None,
+        description: None,
+        provenance: input.provenance(),
+        fields: Vec::new(),
+    });
+    snapshot.relations_discovered = true;
+    snapshot.foreign_keys.push(ForeignKey {
+        from: ObjectRef::new("DB", "PUBLIC", "EVENTS"),
+        to: ObjectRef::new("REFERENCE", "PUBLIC", "PEOPLE"),
+        constraint: "FK_EVENT_OWNER".to_owned(),
+        referenced_constraint: None,
+        columns: vec![ForeignKeyColumnPair {
+            from_column: "OWNER_ID".to_owned(),
+            to_column: "ID".to_owned(),
+        }],
+    });
+    persist_snapshot(&cache, &input, &snapshot, 1).expect("seed column mappings");
+}
+
 #[test]
 fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     let data_dir = temp_dir("stdio");
     seed_receipt_history(&data_dir);
     seed_catalog_diff_history(&data_dir);
+    seed_column_lineage(&data_dir);
     let mut child = Command::new(BIN)
         .args(["mcp", "serve", "--stdio"])
         .env_clear()
@@ -212,6 +272,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","database":"WRONG","base_snapshot":"diff-base","target_snapshot":"diff-target"}}}"#,
         r#"{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ?, ?, ?, ?, ?","bindings_env":"NUMERIC_BINDS"}}}"#,
         r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ?","bindings_env":"INVALID_DECFLOAT_BIND"}}}"#,
+        r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"catalog_lineage","arguments":{"profile":"column-lineage","object":"DB.PUBLIC.EVENTS.OWNER_ID","direction":"up"}}}"#,
+        r#"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"catalog_lineage","arguments":{"profile":"column-lineage","object":"REFERENCE.PUBLIC.PEOPLE.ID","direction":"down"}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -241,6 +303,40 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    for (id, object, direction, expected) in [
+        (
+            201,
+            "DB.PUBLIC.EVENTS.OWNER_ID",
+            "--up",
+            "REFERENCE.PUBLIC.PEOPLE.ID",
+        ),
+        (
+            202,
+            "REFERENCE.PUBLIC.PEOPLE.ID",
+            "--down",
+            "DB.PUBLIC.EVENTS.OWNER_ID",
+        ),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("column lineage envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("MCP lineage JSON");
+        let cli = Command::new(BIN)
+            .args(["catalog", "lineage", "column-lineage", object, direction, "--json"])
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI column lineage");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI lineage JSON");
+        assert!(cli.status.success(), "{via_cli}");
+        let nodes = via_cli["data"]["nodes"].as_array().expect("lineage nodes");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["node"]["qualified_name"], expected);
+        assert_eq!(nodes[0]["via"], "foreign_key");
+        assert_eq!(stable(via_mcp), stable(via_cli));
+    }
     for (id, target, database, expected_exit) in [
         (34, "diff-target", None, 0),
         (35, "diff-other-profile", None, 7),

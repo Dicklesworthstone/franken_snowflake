@@ -76,7 +76,9 @@ pub enum CatalogEdgeKind {
     DatasetObject,
     /// Dataset field points at a backing column.
     FieldColumn,
-    /// Referencing table -> table owning the referenced key.
+    /// Referencing table or column -> the referenced table or column. Column
+    /// pairs come only from observed imported-key mappings; table-level
+    /// relationships remain available when column mappings are unknown.
     ForeignKey,
     /// View object -> source object.
     ViewDependsOn,
@@ -1056,6 +1058,12 @@ impl CatalogGraph {
             );
         }
         for relation in &snapshot.relations {
+            let provenance = match relation {
+                CatalogRelation::ForeignKey { from, .. } => {
+                    foreign_key_provenance(snapshot, profile, from)
+                }
+                _ => provenance,
+            };
             let (source, kind, target, detail) = match relation {
                 CatalogRelation::ViewDependsOn {
                     view,
@@ -1110,6 +1118,40 @@ impl CatalogGraph {
                 ),
             };
             self.add_edge(edge(&source, kind, &target, detail, provenance));
+        }
+        // Imported keys identify exact columns, including references outside
+        // the scanned database. Inventory completeness proves absence, not
+        // whether an observed mapping exists: retain these positive facts even
+        // when another relation source was skipped, failed, or truncated.
+        let mut foreign_keys = snapshot.foreign_keys.iter().collect::<Vec<_>>();
+        foreign_keys.sort_unstable();
+        for key in foreign_keys {
+            let provenance = foreign_key_provenance(snapshot, profile, &key.from);
+            let source = self.ensure_object(profile, &key.from, provenance);
+            let target = self.ensure_object(profile, &key.to, provenance);
+            self.add_edge(edge(
+                &source,
+                CatalogEdgeKind::ForeignKey,
+                &target,
+                Some(key.constraint.clone()),
+                provenance,
+            ));
+            for (position, pair) in key.columns.iter().enumerate() {
+                let source = self.ensure_column(profile, &key.from, &pair.from_column, provenance);
+                let target = self.ensure_column(profile, &key.to, &pair.to_column, provenance);
+                self.add_edge(edge(
+                    &source,
+                    CatalogEdgeKind::ForeignKey,
+                    &target,
+                    Some(format!(
+                        "{} [{}/{}]",
+                        key.constraint,
+                        position + 1,
+                        key.columns.len()
+                    )),
+                    provenance,
+                ));
+            }
         }
         for tag in &snapshot.tags {
             let tag_node = tag_key(profile, &tag.tag);
@@ -1184,6 +1226,41 @@ impl CatalogGraph {
                 provenance,
             ));
         }
+        key
+    }
+
+    /// An exact column named by relation evidence. Preserve any discovered
+    /// column node and its provenance; an external endpoint gets only its
+    /// observed identity and containment, without inferred type or role facts.
+    fn ensure_column(
+        &mut self,
+        profile: &str,
+        object: &ObjectRef,
+        column: &str,
+        provenance: &Provenance,
+    ) -> NodeKey {
+        let owner = self.ensure_object(profile, object, provenance);
+        let key = column_key(
+            profile,
+            &object.database,
+            &object.schema,
+            &object.name,
+            column,
+        );
+        self.ensure_node(node(
+            key.clone(),
+            CatalogNodeKind::Column,
+            format!("column:{column}"),
+            Some(format!("{}.{column}", object.qualified())),
+            provenance,
+        ));
+        self.add_edge(edge(
+            &owner,
+            CatalogEdgeKind::Contains,
+            &key,
+            None,
+            provenance,
+        ));
         key
     }
 
@@ -1495,6 +1572,25 @@ fn key_component(value: &str) -> String {
         }
     }
     escaped
+}
+
+/// Composed inventory may keep an owner's earlier scan while its envelope
+/// describes a later scope. Attribute the owner's imported keys to that scan.
+fn foreign_key_provenance<'a>(
+    snapshot: &'a CatalogSnapshot,
+    profile: &str,
+    owner: &ObjectRef,
+) -> &'a Provenance {
+    snapshot
+        .datasets
+        .iter()
+        .find(|dataset| {
+            dataset.profile == profile
+                && dataset.database == owner.database
+                && dataset.schema == owner.schema
+                && dataset.object == owner.name
+        })
+        .map_or(&snapshot.provenance, |dataset| &dataset.provenance)
 }
 
 fn node(

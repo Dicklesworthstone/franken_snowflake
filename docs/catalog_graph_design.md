@@ -169,6 +169,24 @@ Required edge kinds:
 | `uses_stage` | object or export plan -> stage |
 | `uses_file_format` | stage or export plan -> file format |
 
+Imported-key column mappings are now part of the graph, using the exact
+`foreign_keys` observations in each catalog snapshot. Each ordered column pair
+adds a `foreign_key` edge whose detail is `<constraint> [<position>/<count>]`,
+with positions starting at one. For example, the second pair in a two-column
+key is labeled `FK_CUSTOMER [2/2]`. Parallel constraints between the same tables
+retain separate edges even when they share a column pair.
+
+The table-to-table edge remains available for object-level lineage and legacy
+snapshots that have no column mappings. A table-level constraint or primary key
+alone never implies column relationships. Referenced columns outside the
+scanned database receive exact identity nodes and their container chain, without
+guessing types or field roles. Existing discovered column nodes retain their
+own provenance. Foreign-key edges and newly observed endpoints use the declaring
+dataset's scan provenance when available, including for composed inventories.
+A partial inventory still exposes observed mappings; its
+completeness flags and discovery gaps govern what can be inferred from missing
+relationships, rather than suppressing known edges.
+
 Every node and edge carries provenance: source artifact, snapshot ID, data source
 class, and redaction markers.
 

@@ -3448,7 +3448,7 @@ mod dataset_identity_tests {
     use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
     use franken_snowflake_catalog::model::{
         CatalogDiscoveryScope, DataSourceClass, DatasetKind, DiscoveryGap, DiscoveryGapKind,
-        Provenance, ProvenanceSource, RightsClass,
+        ForeignKey, ForeignKeyColumnPair, Provenance, ProvenanceSource, RightsClass,
     };
 
     fn memory_store() -> Store {
@@ -3640,6 +3640,101 @@ mod dataset_identity_tests {
         let output = crate::execute_cli_contract(args);
         let envelope = serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
         Ok((output.exit_code, envelope))
+    }
+
+    #[test]
+    fn catalog_column_lineage_uses_observed_composite_keys_across_scopes() -> Result<(), String> {
+        let profile = "graph-column-lineage-profile";
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let (input, mut snapshot) = inventory(
+            profile,
+            "graph-column-lineage-snapshot",
+            Some(scan_scope(Some("PUBLIC"), None)),
+            true,
+        );
+        snapshot.datasets[0].id = "graph-column-lineage-events".to_owned();
+        // Observed mappings are useful even when other foreign keys could not
+        // be discovered. The parent is intentionally outside the scanned DB.
+        snapshot.relations_discovered = true;
+        snapshot.foreign_key_inventory_complete = false;
+        snapshot.foreign_keys.push(ForeignKey {
+            from: ObjectRef::new("DB", "PUBLIC", "EVENTS"),
+            to: ObjectRef::new("WAREHOUSE_DB", "Quoted.Schema", "People"),
+            constraint: "FK_EVENT_OWNER".to_owned(),
+            referenced_constraint: Some("PK_PEOPLE".to_owned()),
+            columns: vec![
+                ForeignKeyColumnPair {
+                    from_column: "OWNER_ID".to_owned(),
+                    to_column: "person id".to_owned(),
+                },
+                ForeignKeyColumnPair {
+                    from_column: "TENANT".to_owned(),
+                    to_column: "TenantID".to_owned(),
+                },
+            ],
+        });
+        persist_snapshot(&*store.cache, &input, &snapshot, 1).map_err(|error| error.to_string())?;
+        let child =
+            franken_snowflake_graph::column_key(profile, "DB", "PUBLIC", "EVENTS", "OWNER_ID");
+        let parent = franken_snowflake_graph::column_key(
+            profile,
+            "WAREHOUSE_DB",
+            "Quoted.Schema",
+            "People",
+            "person id",
+        );
+        for (object, direction, expected) in [
+            ("DB.PUBLIC.EVENTS.OWNER_ID", "--up", &parent),
+            (parent.as_str(), "--down", &child),
+        ] {
+            let (status, envelope) = graph_cli(profile, "lineage", object, &[direction])?;
+            assert_eq!(status, 0, "{envelope}");
+            assert_eq!(envelope["data_source"], "cache");
+            let nodes = envelope["data"]["nodes"]
+                .as_array()
+                .ok_or("missing lineage nodes")?;
+            assert_eq!(
+                nodes.len(),
+                1,
+                "containment and the other key position are not lineage"
+            );
+            assert_eq!(nodes[0]["node"]["key"], expected.as_str());
+            assert_eq!(nodes[0]["node"]["kind"], "column");
+            assert_eq!(nodes[0]["via"], "foreign_key");
+            assert_eq!(nodes[0]["depth"], 1);
+        }
+        let (status, related) = graph_cli(profile, "relates", &child, &["--depth", "1"])?;
+        assert_eq!(status, 0, "{related}");
+        assert!(related["data"]["related"].as_array().is_some_and(|nodes| {
+            nodes.iter().any(|node| {
+                node["node"]["key"] == parent && node["outgoing"] == true
+            })
+        }));
+
+        let output = crate::execute_cli_contract(
+            ["catalog", "graph", profile, "--database", "DB", "--json"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        let rendered: serde_json::Value =
+            serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
+        assert_eq!(output.exit_code, 0, "{rendered}");
+        let edges = rendered["data"]["edges"]
+            .as_array()
+            .ok_or("missing rendered edges")?;
+        assert!(edges.iter().any(|edge| {
+            edge["source"] == child
+                && edge["target"] == parent
+                && edge["kind"] == "foreign_key"
+                && edge["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("FK_EVENT_OWNER"))
+        }));
+        assert!(rendered["data"]["mermaid"]
+            .as_str()
+            .is_some_and(|diagram| diagram.contains("foreign_key")));
+        Ok(())
     }
 
     #[test]
