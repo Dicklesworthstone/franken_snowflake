@@ -221,22 +221,7 @@ impl Harness {
     /// the planted defaults). Only for offline commands: overriding the account
     /// with a canonical Snowflake host must never reach a live command.
     fn run_with(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
-        let mut command = Command::new(BIN);
-        command
-            .args(args)
-            .env_clear()
-            .env("HOME", &self.data_dir)
-            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &self.data_dir)
-            // Planted profile `e2e`: complete handle set, loopback account so
-            // the live build refuses before any network I/O (FSNOW-2002).
-            .env("FRANKEN_SNOWFLAKE_E2E_ACCOUNT", "https://127.0.0.1:9")
-            .env("FRANKEN_SNOWFLAKE_E2E_USER", "E2E_USER")
-            .env("FRANKEN_SNOWFLAKE_E2E_AUTH", "pat")
-            .env("FRANKEN_SNOWFLAKE_E2E_WAREHOUSE", "E2E_WH")
-            .env("FRANKEN_SNOWFLAKE_E2E_PAT", CANARY_PAT)
-            .env("FRANKEN_SNOWFLAKE_E2E_OAUTH_BEARER", CANARY_OAUTH)
-            .env("FRANKEN_SNOWFLAKE_E2E_PRIVATE_KEY_PEM", CANARY_PEM)
-            .env("FRANKEN_SNOWFLAKE_E2E_WRITE_ENABLED", "true");
+        let mut command = self.command(args);
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -255,6 +240,26 @@ impl Harness {
             );
         }
         run
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &self.data_dir)
+            // Planted profile `e2e`: complete handle set, loopback account so
+            // the live build refuses before any network I/O (FSNOW-2002).
+            .env("FRANKEN_SNOWFLAKE_E2E_ACCOUNT", "https://127.0.0.1:9")
+            .env("FRANKEN_SNOWFLAKE_E2E_USER", "E2E_USER")
+            .env("FRANKEN_SNOWFLAKE_E2E_AUTH", "pat")
+            .env("FRANKEN_SNOWFLAKE_E2E_WAREHOUSE", "E2E_WH")
+            .env("FRANKEN_SNOWFLAKE_E2E_PAT", CANARY_PAT)
+            .env("FRANKEN_SNOWFLAKE_E2E_OAUTH_BEARER", CANARY_OAUTH)
+            .env("FRANKEN_SNOWFLAKE_E2E_PRIVATE_KEY_PEM", CANARY_PEM)
+            .env("FRANKEN_SNOWFLAKE_E2E_WRITE_ENABLED", "true");
+        command
     }
 }
 
@@ -844,6 +849,70 @@ fn dataset_submit_preserves_the_persisted_plan_and_truthfully_refuses_without_tr
 }
 
 #[test]
+fn dataset_operand_refusals_precede_live_resolution_for_plan_run_and_submit() {
+    let h = Harness::new("dataset-operand-refusal");
+    let dataset = "db_public_events_b3_operand_refusal";
+    h.seed_dataset(dataset);
+    let cases = [
+        ("--filter", r#"{"column":"VALUE","op":"eq","value":true}"#),
+        (
+            "--filter",
+            r#"{"column":"VALUE","op":"in","value":[1,"invalid-numeric-bound-canary"]}"#,
+        ),
+        (
+            "--filter",
+            r#"{"column":"EVENT_DATE","op":"eq","value":false}"#,
+        ),
+        (
+            "--summarize",
+            r#"{"metrics":[{"op":"count","as":"rows"}],"having":{"column":"rows","op":"gte","value":"invalid-numeric-bound-canary"}}"#,
+        ),
+    ];
+    for verb in ["plan", "run", "submit"] {
+        for (flag, value) in cases {
+            let run = h.run(&["query", verb, "--dataset", dataset, flag, value, "--json"]);
+            let envelope = assert_envelope(&run, &format!("query.{verb}"));
+            assert_eq!(run.exit, 64, "{verb} {flag}: {envelope}");
+            assert_eq!(envelope["error"]["code"], "FSNOW-1002");
+            assert!(
+                envelope["data"]["refusals"]
+                    .as_array()
+                    .expect("typed planner refusals")
+                    .iter()
+                    .any(|refusal| refusal["code"] == "FSNOW_FILTER_VALUE"),
+                "{envelope}"
+            );
+            for key in ["statement_handle", "query_id", "receipt_hash"] {
+                assert!(envelope[key].is_null(), "{key}: {envelope}");
+            }
+            assert!(!run.stdout.contains("invalid-numeric-bound-canary"));
+            assert!(!run.stderr.contains("invalid-numeric-bound-canary"));
+        }
+    }
+
+    let exact = "12345678901234567890.123456789012345678";
+    let filter = serde_json::json!({"column":"VALUE","op":"gte","value":exact}).to_string();
+    let run = h.run(&[
+        "query",
+        "plan",
+        "--dataset",
+        dataset,
+        "--from",
+        "2024-01-01",
+        "--filter",
+        &filter,
+        "--limit",
+        "7",
+        "--json",
+    ]);
+    let plan = assert_envelope(&run, "query.plan");
+    assert_eq!(run.exit, 0, "{plan}");
+    assert_eq!(plan["data"]["bindings"]["1"]["value"], "2024-01-01");
+    assert_eq!(plan["data"]["bindings"]["2"]["value"], exact);
+    assert_eq!(plan["data"]["guardrails"]["result_row_cap"], 7);
+}
+
+#[test]
 fn raw_batch_plan_uses_execution_guards_and_counts_only_real_statements() {
     let h = Harness::new("raw-batch-plan");
     let sql = "SELECT ';' AS \"semi;colon\"; -- keep this ; comment\nSELECT $$literal;value$$; SHOW TABLES";
@@ -947,6 +1016,131 @@ fn raw_batch_plan_uses_execution_guards_and_counts_only_real_statements() {
     ]);
     assert_eq!(dataset.exit, 64, "{}", dataset.stdout);
     assert!(dataset.stderr.contains("require raw --sql mode"));
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn dataset_operand_refusals_match_cli_over_mcp_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let h = Harness::new("dataset-operand-mcp");
+    let dataset = "db_public_events_b3_operand_mcp";
+    h.seed_dataset(dataset);
+    let filter = r#"{"column":"VALUE","op":"eq","value":"invalid-numeric-bound-canary"}"#;
+    let summary = r#"{"metrics":[{"op":"count","as":"rows"}],"having":{"column":"rows","op":"gte","value":false}}"#;
+    let cases = [
+        ("plan", "filter", filter),
+        ("run", "filter", filter),
+        ("submit", "filter", filter),
+        ("plan", "summarize", summary),
+        ("submit", "summarize", summary),
+    ];
+    let mut child = h
+        .command(&["mcp", "serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn MCP stdio server");
+    let stdout = child.stdout.take().expect("MCP stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().expect("MCP stdin");
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2024-11-05","capabilities":{},
+                    "clientInfo":{"name":"dataset-operand-test","version":"1"}}
+            })
+        )
+        .expect("initialize");
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc":"2.0","method":"notifications/initialized"
+            })
+        )
+        .expect("initialized notification");
+        for (index, (verb, flag, value)) in cases.iter().enumerate() {
+            let mut arguments = serde_json::json!({"dataset_id":dataset});
+            arguments[*flag] = serde_json::Value::String((*value).to_owned());
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":index + 2,"method":"tools/call",
+                    "params":{"name":format!("query_{verb}"),"arguments":arguments}
+                })
+            )
+            .expect("tool call");
+        }
+        stdin.flush().expect("flush MCP requests");
+    }
+    let mut responses = std::collections::BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while responses.len() < cases.len() + 1 && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(line) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                    && let Some(id) = value["id"].as_u64()
+                {
+                    responses.insert(id, value);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("reap MCP server");
+    assert_eq!(responses.len(), cases.len() + 1, "{responses:?}");
+    let stable = |mut envelope: serde_json::Value| {
+        for key in ["request_id", "started_at", "finished_at", "duration_ms"] {
+            envelope.as_object_mut().expect("envelope").remove(key);
+        }
+        envelope
+    };
+    for (index, (verb, flag, value)) in cases.iter().enumerate() {
+        let response = &responses[&(index as u64 + 2)];
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("MCP envelope JSON");
+        let cli = h.run(&[
+            "query",
+            verb,
+            "--dataset",
+            dataset,
+            &format!("--{flag}"),
+            value,
+            "--json",
+        ]);
+        assert_eq!(cli.exit, 64, "{}", cli.stdout);
+        assert_eq!(stable(via_mcp), stable(cli.json()));
+        for canary in [
+            CANARY_PAT,
+            CANARY_OAUTH,
+            "e2eCanaryKeyBody",
+            "invalid-numeric-bound-canary",
+        ] {
+            assert!(!text.contains(canary));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(canary));
+        }
+    }
 }
 
 #[test]

@@ -183,7 +183,7 @@ fn validate_leaf<'a>(
         return;
     };
 
-    if !operator.arity.accepts(value_count(&leaf.value)) {
+    let valid_shape = if !operator.arity.accepts(value_count(&leaf.value)) {
         refusals.push(PredicateRefusal {
             code: PredicateRefusalCode::FilterArity,
             message: format!(
@@ -195,6 +195,7 @@ fn validate_leaf<'a>(
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
+        false
     } else if !value_shape_matches_arity(operator.arity, leaf.value.as_ref()) {
         let required_shape = match operator.arity {
             OperatorArity::Exact { count: 0 } => "requires the value property to be omitted",
@@ -213,7 +214,10 @@ fn validate_leaf<'a>(
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
-    }
+        false
+    } else {
+        true
+    };
 
     if !operator.accepts_dtype(dtype) {
         refusals.push(PredicateRefusal {
@@ -223,6 +227,118 @@ fn validate_leaf<'a>(
             operator: Some(operator.id.clone()),
             did_you_mean: Vec::new(),
         });
+    } else if valid_shape {
+        let values: &[Value] = match &leaf.value {
+            Some(Value::Array(values)) => values,
+            Some(value) => std::slice::from_ref(value),
+            None => &[],
+        };
+        if let Some(expected) = values
+            .iter()
+            .find_map(|value| validate_scalar_operand(dtype, value).err())
+        {
+            refusals.push(PredicateRefusal {
+                code: PredicateRefusalCode::FilterValue,
+                message: format!(
+                    "operator {:?} requires {expected} for dtype {dtype:?}",
+                    operator.id
+                ),
+                column: Some(column.to_owned()),
+                operator: Some(operator.id.clone()),
+                did_you_mean: Vec::new(),
+            });
+        }
+    }
+}
+
+/// Validate the value that will become a SQL API binding, without parsing an
+/// exact number through floating point or echoing potentially private input.
+/// The same contract applies to source predicates, HAVING and axis shortcuts.
+///
+/// TEXT intentionally retains scalar-to-string coercion. Temporal strings keep
+/// Snowflake's AUTO input formats; calendar validity, numeric range/scale and
+/// the concrete logical type remain server checks. `Number` includes FLOAT, so
+/// its documented special values must remain usable alongside exact decimals.
+/// Official sources consulted 2026-12-14:
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests>
+/// <https://docs.snowflake.com/en/sql-reference/data-types-numeric>
+/// <https://docs.snowflake.com/en/sql-reference/functions/to_decimal>
+/// <https://docs.snowflake.com/en/sql-reference/binary-input-output>
+pub(crate) fn validate_scalar_operand(
+    dtype: DtypeClass,
+    value: &Value,
+) -> Result<(), &'static str> {
+    let (valid, expected) = match dtype {
+        DtypeClass::String => (
+            matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)),
+            "a string, number, or boolean",
+        ),
+        DtypeClass::Number => (
+            match value {
+                Value::Number(_) => true,
+                Value::String(text) => numeric_operand(text),
+                _ => false,
+            },
+            "a number or a numeric string",
+        ),
+        DtypeClass::Boolean => (
+            matches!(value, Value::Bool(_))
+                || value.as_str().is_some_and(|text| {
+                    text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false")
+                }),
+            "a boolean or a true/false string",
+        ),
+        DtypeClass::Date | DtypeClass::Time | DtypeClass::Timestamp => (
+            value.as_str().is_some_and(|text| !text.trim().is_empty()),
+            "a nonempty date/time string in a Snowflake-supported input format",
+        ),
+        DtypeClass::Binary => (
+            value.as_str().is_some_and(|text| {
+                text.len().is_multiple_of(2) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }),
+            "a hexadecimal string with two characters per byte (or an empty string)",
+        ),
+        DtypeClass::Variant | DtypeClass::Unknown => (false, "a known scalar column type"),
+    };
+    if valid { Ok(()) } else { Err(expected) }
+}
+
+fn numeric_operand(text: &str) -> bool {
+    let text = text.trim();
+    if ["nan", "inf", "-inf"]
+        .iter()
+        .any(|special| text.eq_ignore_ascii_case(special))
+    {
+        return true;
+    }
+    fn unsigned(part: &str) -> &str {
+        part.strip_prefix('+')
+            .or_else(|| part.strip_prefix('-'))
+            .unwrap_or(part)
+            .trim_start()
+    }
+    let decimal = |part: &str| {
+        let part = unsigned(part);
+        let mut digits = 0usize;
+        let mut point = false;
+        for byte in part.bytes() {
+            match byte {
+                b'0'..=b'9' => digits += 1,
+                b'.' if !point => point = true,
+                _ => return false,
+            }
+        }
+        digits > 0
+    };
+    match text.split_once(['e', 'E']) {
+        // Snowflake permits omitted mantissa or exponent, interpreting either
+        // as zero. Accept those documented TEXT coercions without normalizing
+        // the original value or computing an exponent in a bounded integer.
+        Some((mantissa, exponent)) => {
+            (mantissa.is_empty() || decimal(mantissa))
+                && unsigned(exponent).bytes().all(|byte| byte.is_ascii_digit())
+        }
+        None => decimal(text),
     }
 }
 
@@ -701,6 +817,158 @@ mod tests {
     }
 
     #[test]
+    fn scalar_dtype_mismatches_never_reach_dataset_sql_or_echo_values()
+    -> Result<(), serde_json::Error> {
+        use serde_json::json;
+        const PRIVATE_VALUE: &str = "private-operand-never-print";
+        for (dtype, op, value) in [
+            (DtypeClass::Number, "eq", json!(true)),
+            (DtypeClass::Number, "neq", json!(false)),
+            (DtypeClass::Number, "gt", json!(PRIVATE_VALUE)),
+            (DtypeClass::Number, "lt", json!("1.2.3")),
+            (DtypeClass::Number, "gte", json!("1_000")),
+            (DtypeClass::Number, "lte", json!("1e2e3")),
+            (DtypeClass::Number, "between", json!(["1.0", PRIVATE_VALUE])),
+            (DtypeClass::Number, "in", json!([1, true])),
+            (DtypeClass::Number, "eq", json!("")),
+            (DtypeClass::Number, "eq", json!("   ")),
+            (DtypeClass::Number, "eq", json!(".")),
+            (DtypeClass::Number, "eq", json!("+")),
+            (DtypeClass::Number, "eq", json!("--1")),
+            (DtypeClass::Number, "eq", json!("1 2")),
+            (DtypeClass::Boolean, "eq", json!(17)),
+            (DtypeClass::Boolean, "neq", json!(PRIVATE_VALUE)),
+            (DtypeClass::Boolean, "in", json!([true, 0])),
+            (DtypeClass::Date, "eq", json!(false)),
+            (DtypeClass::Date, "eq", json!("")),
+            (DtypeClass::Time, "between", json!(["12:00:00", 13])),
+            (DtypeClass::Timestamp, "in", json!(["2024-01-01", true])),
+            (DtypeClass::Binary, "eq", json!(42)),
+            (DtypeClass::Binary, "eq", json!("abc")),
+            (DtypeClass::Binary, "eq", json!("0x00")),
+            (DtypeClass::Binary, "in", json!(["00", PRIVATE_VALUE])),
+        ] {
+            // Nest the leaf so AND/OR/NOT cannot bypass the same preflight.
+            let request = DatasetQueryRequest {
+                dataset_id: "filter-values".to_owned(),
+                filter: Some(serde_json::from_value(json!({
+                    "not": {"or": [{"column":"VALUE", "op":op, "value":value}]}
+                }))?),
+                limit: Some(10),
+                ..DatasetQueryRequest::default()
+            };
+            let result = plan_dataset_query(
+                &value_manifest(dtype),
+                &[value_column(dtype)],
+                &built_in_operator_catalog(),
+                &request,
+            );
+            assert!(
+                result.is_err(),
+                "{dtype:?} {op} accepted an invalid operand"
+            );
+            if let Err(refusals) = result {
+                assert_eq!(refusals.len(), 1, "{refusals:?}");
+                assert_eq!(refusals[0].code, "FSNOW_FILTER_VALUE");
+                assert!(!serde_json::to_string(&refusals)?.contains(PRIVATE_VALUE));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn axis_shortcuts_validate_values_against_the_resolved_catalog_type() -> Result<(), String> {
+        for (dtype, axis, invalid, valid, binding_type, expected) in [
+            (
+                DtypeClass::Number,
+                "entity",
+                "private-axis-never-print",
+                "9007199254740993.125",
+                "TEXT",
+                "9007199254740993.125",
+            ),
+            (
+                DtypeClass::Boolean,
+                "entity",
+                "17",
+                "FALSE",
+                "BOOLEAN",
+                "false",
+            ),
+            (
+                DtypeClass::Binary,
+                "entity",
+                "xyz",
+                "00aAFF",
+                "TEXT",
+                "00aAFF",
+            ),
+            (
+                DtypeClass::Number,
+                "from",
+                "private-axis-never-print",
+                "1.234567890123456789e-12",
+                "TEXT",
+                "1.234567890123456789e-12",
+            ),
+            (
+                DtypeClass::Date,
+                "from",
+                "",
+                "2024-01-01",
+                "TEXT",
+                "2024-01-01",
+            ),
+            (
+                DtypeClass::Timestamp,
+                "to",
+                "   ",
+                "2024-12-31T23:59:59Z",
+                "TEXT",
+                "2024-12-31T23:59:59Z",
+            ),
+        ] {
+            let mut manifest = value_manifest(dtype);
+            manifest.fields[0].role = if axis == "entity" {
+                FieldRole::EntityKey
+            } else {
+                FieldRole::TimeIndex
+            };
+            let plan = |value: &str| {
+                let mut request = DatasetQueryRequest {
+                    dataset_id: manifest.id.clone(),
+                    limit: Some(10),
+                    ..DatasetQueryRequest::default()
+                };
+                match axis {
+                    "entity" => request.entity = Some(value.to_owned()),
+                    "from" => request.from = Some(value.to_owned()),
+                    _ => request.to = Some(value.to_owned()),
+                }
+                plan_dataset_query(
+                    &manifest,
+                    &[value_column(dtype)],
+                    &built_in_operator_catalog(),
+                    &request,
+                )
+            };
+            let refusals = plan(invalid)
+                .err()
+                .ok_or("invalid axis value reached SQL")?;
+            assert_eq!(refusals.len(), 1);
+            assert_eq!(refusals[0].code, "FSNOW_FILTER_VALUE");
+            assert!(refusals[0].message.contains(axis));
+            assert!(!refusals[0].message.contains("private-axis-never-print"));
+            let accepted = plan(valid).map_err(|errors| format!("{errors:?}"))?;
+            let binding = accepted.bindings.get("1").ok_or("axis binding missing")?;
+            assert_eq!(binding.binding_type, binding_type);
+            assert_eq!(binding.value, expected);
+            assert_eq!(accepted.pushdown.axis_filters, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn valid_scalar_shapes_preserve_exact_planner_bindings() -> Result<(), String> {
         use serde_json::json;
         for (dtype, op, value, expected) in [
@@ -715,6 +983,28 @@ mod tests {
                 "gt",
                 json!(["123456789012345678901234567890.12345678"]),
                 vec![("TEXT", "123456789012345678901234567890.12345678")],
+            ),
+            (
+                DtypeClass::Number,
+                "in",
+                json!([
+                    "  +1.234567890123456789e-12  ",
+                    ".125",
+                    "1.",
+                    "1e",
+                    "E",
+                    "NaN",
+                    "-INF"
+                ]),
+                vec![
+                    ("TEXT", "  +1.234567890123456789e-12  "),
+                    ("TEXT", ".125"),
+                    ("TEXT", "1."),
+                    ("TEXT", "1e"),
+                    ("TEXT", "E"),
+                    ("TEXT", "NaN"),
+                    ("TEXT", "-INF"),
+                ],
             ),
             (
                 DtypeClass::Boolean,
@@ -733,6 +1023,24 @@ mod tests {
                 "between",
                 json!(["2024-01-01", "2024-12-31"]),
                 vec![("TEXT", "2024-01-01"), ("TEXT", "2024-12-31")],
+            ),
+            (
+                DtypeClass::Time,
+                "eq",
+                json!("12:34:56.123456789"),
+                vec![("TEXT", "12:34:56.123456789")],
+            ),
+            (
+                DtypeClass::Timestamp,
+                "eq",
+                json!("2024-01-01 12:34:56 +02:00"),
+                vec![("TEXT", "2024-01-01 12:34:56 +02:00")],
+            ),
+            (
+                DtypeClass::Binary,
+                "in",
+                json!(["00aAFF", ""]),
+                vec![("TEXT", "00aAFF"), ("TEXT", "")],
             ),
             (
                 DtypeClass::String,
@@ -769,7 +1077,11 @@ mod tests {
                     binding.map(|binding| (binding.binding_type.as_str(), binding.value.as_str())),
                     Some((*kind, *value))
                 );
-                assert!(!plan.sql.contains(value), "values must remain bound");
+                // Empty binary and the documented numeric spelling "E" also
+                // occur in SQL syntax itself; every other value stays absent.
+                if !value.is_empty() && *value != "E" {
+                    assert!(!plan.sql.contains(value), "values must remain bound");
+                }
             }
         }
         Ok(())

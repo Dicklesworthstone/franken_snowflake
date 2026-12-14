@@ -79,6 +79,20 @@ Keeping operator legality separate from filters is intentional. Filters are a
 dumb predicate AST over column names; a validation pass consults the column and
 operator catalogs and emits typed refusals.
 
+The same pass checks operand types before constructing SQL for `--filter`,
+summary `having`, and the `--entity` / `--from` / `--to` shortcuts. Incompatible
+values return `FSNOW_FILTER_VALUE` before authentication or submission. The
+diagnostic identifies the column and expected type without echoing the operand.
+
+Numeric columns accept JSON numbers or numeric strings, preserving decimal and
+scientific spellings without converting through floating point. Boolean
+columns accept JSON booleans or case-insensitive `true`/`false` strings.
+Temporal operands must be nonempty strings; Snowflake still validates its AUTO
+input formats and calendar values. Binary operands are hexadecimal strings
+with two characters per byte, including the empty string. String columns keep
+their existing scalar-to-text conversion. Numeric range, scale, and rules for
+the concrete Snowflake logical type remain server checks.
+
 ## Dataset Manifest Schema
 
 The persisted hand-editable form is TOML. The CLI/MCP wire form is the same
