@@ -515,13 +515,23 @@ cannot be presented as a complete page. The MCP tools `catalog_databases` and
 
 Both `--database` and `--schema` are required for `catalog scan`. `catalog
 graph` requires `--database` and takes `--schema` optionally. `catalog diff`
-audits schema drift offline across stored snapshots. Exactly one output
-format may be chosen for `catalog graph`; mixing `--mermaid` with `--json` (or
-two raw formats) is a usage error. Information Schema scope values are passed
-to Snowflake as positional bindings, never interpolated. `catalog scan` requires the `live`
-feature plus credentials (the default build returns a typed "live transport
-required" envelope); `catalog graph`, `catalog diff`, `dataset inspect`, and `dataset profile`
-then work offline from the persisted snapshot.
+audits schema drift offline across stored snapshots with the same profile,
+account/user/role authority, and exact database/schema/object scan scope.
+Provided scope filters also apply to explicit snapshot IDs. Without `--base`,
+the baseline is the nearest earlier scan of that scope before any intervening
+authority change; with no compatible baseline, the target is an initial scan.
+Explicit `--base` and `--target` can compare historical snapshots in either
+direction, even after later authority changes. Unknown legacy scope cannot be
+mixed with explicitly recorded scope. Inconsistent dataset identities or
+provenance produce a typed metadata error instead of a drift report.
+
+Exactly one output format may be chosen for `catalog graph`; mixing `--mermaid`
+with `--json` (or two raw formats) is a usage error. Information Schema scope
+values are passed to Snowflake as positional bindings, never interpolated.
+`catalog scan` requires the `live` feature plus credentials (the default build
+returns a typed "live transport required" envelope); `catalog graph`,
+`catalog diff`, `dataset inspect`, and `dataset profile` then work offline from
+the persisted snapshot.
 
 The relation pass reads `SHOW PRIMARY KEYS IN SCHEMA` and `SHOW IMPORTED KEYS`
 (exact, quoted scope identifiers), plus `INFORMATION_SCHEMA` `TABLE_CONSTRAINTS`

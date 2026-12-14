@@ -5,10 +5,10 @@
 //! operator catalog. The live build reuses the same renderers after a scan.
 
 mod current_inventory;
+mod historical_diff;
 pub use current_inventory::current_catalog_snapshot;
 
 use franken_snowflake_cache::{CacheError, CatalogSnapshotRecord};
-use franken_snowflake_catalog::diff::CatalogDiff;
 use franken_snowflake_catalog::model::{
     CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetManifest, DtypeClass, FieldRole,
     ObjectRef,
@@ -2849,194 +2849,54 @@ pub fn catalog_diff_outcome(
         }
     };
 
-    // 1. Resolve target snapshot record.
-    let target_record = match &target_snapshot_id {
-        Some(id) => match store.cache.catalog_snapshot(id) {
-            Ok(Some(rec)) => rec,
-            Ok(None) => {
-                return typed_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile.clone()),
-                    SnowflakeErrorCode::MetadataError,
-                    format!("Target catalog snapshot `{id}` was not found in the local store."),
-                    vec![json_string("local store")],
-                    vec![format!(
-                        "franken-snowflake catalog scan {profile} --database {} --schema {} --json",
-                        database.as_deref().unwrap_or("<db>"),
-                        schema.as_deref().unwrap_or("<schema>")
-                    )],
-                    vec![],
-                    vec![],
-                );
-            }
-            Err(error) => {
-                return cache_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile),
-                    &error,
-                );
-            }
-        },
-        None => match store.cache.latest_catalog_snapshot(
-            &profile,
-            database.as_deref(),
-            schema.as_deref(),
-        ) {
-            Ok(Some(rec)) => rec,
-            Ok(None) => {
-                let scan = format!(
-                    "franken-snowflake catalog scan {profile} --database {} --schema {} --json",
-                    database.as_deref().unwrap_or("<db>"),
-                    schema.as_deref().unwrap_or("<schema>")
-                );
-                return typed_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile.clone()),
-                    SnowflakeErrorCode::MetadataError,
-                    format!(
-                        "no catalog snapshot for profile `{profile}` (database={}, schema={}) in the local store; run a catalog scan first",
-                        database.as_deref().unwrap_or("*"),
-                        schema.as_deref().unwrap_or("*")
-                    ),
-                    vec![json_string("local store")],
-                    vec![scan.clone()],
-                    vec![scan],
-                    vec![],
-                );
-            }
-            Err(error) => {
-                return cache_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile),
-                    &error,
-                );
-            }
-        },
-    };
-
-    // 2. Resolve base snapshot record.
-    let base_record = match &base_snapshot_id {
-        Some(id) => match store.cache.catalog_snapshot(id) {
-            Ok(Some(rec)) => Some(rec),
-            Ok(None) => {
-                return typed_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile.clone()),
-                    SnowflakeErrorCode::MetadataError,
-                    format!("Base catalog snapshot `{id}` was not found in the local store."),
-                    vec![json_string("local store")],
-                    vec![],
-                    vec![],
-                    vec![],
-                );
-            }
-            Err(error) => {
-                return cache_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile),
-                    &error,
-                );
-            }
-        },
-        None => {
-            // Find the snapshot immediately preceding target in this scope.
-            let db_scope = database
-                .as_deref()
-                .or(target_record.database_name.as_deref());
-            let sch_scope = schema.as_deref().or(target_record.schema_name.as_deref());
-            match store.cache.catalog_snapshots(&profile, db_scope, sch_scope) {
-                Ok(snapshots) => snapshots.into_iter().find(|s| {
-                    s.snapshot_id != target_record.snapshot_id
-                        && (s.captured_at_ms < target_record.captured_at_ms
-                            || (s.captured_at_ms == target_record.captured_at_ms
-                                && s.snapshot_id < target_record.snapshot_id))
-                }),
-                Err(error) => {
-                    return cache_error(
-                        format,
-                        "catalog.diff",
-                        "fsnow.catalog.diff.v1",
-                        request_id,
-                        Some(profile),
-                        &error,
-                    );
-                }
-            }
+    let historical = match historical_diff::compare(
+        &*store.cache,
+        &profile,
+        database.as_deref(),
+        schema.as_deref(),
+        base_snapshot_id.as_deref(),
+        target_snapshot_id.as_deref(),
+    ) {
+        Ok(historical) => historical,
+        Err(historical_diff::DiffError::Cache(error)) => {
+            return cache_error(
+                format,
+                "catalog.diff",
+                "fsnow.catalog.diff.v1",
+                request_id,
+                Some(profile),
+                &error,
+            );
+        }
+        Err(historical_diff::DiffError::Metadata(message)) => {
+            let scan = format!(
+                "franken-snowflake catalog scan {} --database {} --schema {} --json",
+                crate::shell_argument(&profile),
+                crate::shell_argument(database.as_deref().unwrap_or("<db>")),
+                crate::shell_argument(schema.as_deref().unwrap_or("<schema>")),
+            );
+            return typed_error(
+                format,
+                "catalog.diff",
+                "fsnow.catalog.diff.v1",
+                request_id,
+                Some(profile),
+                SnowflakeErrorCode::MetadataError,
+                message,
+                vec![json_string("catalog snapshot")],
+                vec![scan.clone()],
+                vec![scan],
+                vec![],
+            );
         }
     };
+    let historical_diff::HistoricalDiff {
+        target_record,
+        target: target_snapshot,
+        diff,
+    } = historical;
 
-    // 3. Deserialize snapshots and compute diff.
-    let target_snapshot: CatalogSnapshot =
-        match serde_json::from_str(&target_record.payload.canonical) {
-            Ok(s) => s,
-            Err(error) => {
-                return typed_error(
-                    format,
-                    "catalog.diff",
-                    "fsnow.catalog.diff.v1",
-                    request_id,
-                    Some(profile),
-                    SnowflakeErrorCode::MetadataError,
-                    format!(
-                        "Failed to parse target snapshot `{}`: {error}",
-                        target_record.snapshot_id
-                    ),
-                    vec![json_string("catalog snapshot")],
-                    vec![],
-                    vec![],
-                    vec![],
-                );
-            }
-        };
-
-    let diff = match &base_record {
-        Some(base_rec) => {
-            let base_snapshot: CatalogSnapshot =
-                match serde_json::from_str(&base_rec.payload.canonical) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        return typed_error(
-                            format,
-                            "catalog.diff",
-                            "fsnow.catalog.diff.v1",
-                            request_id,
-                            Some(profile),
-                            SnowflakeErrorCode::MetadataError,
-                            format!(
-                                "Failed to parse base snapshot `{}`: {error}",
-                                base_rec.snapshot_id
-                            ),
-                            vec![json_string("catalog snapshot")],
-                            vec![],
-                            vec![],
-                            vec![],
-                        );
-                    }
-                };
-            target_snapshot.diff_from(&base_snapshot)
-        }
-        None => CatalogDiff::initial_scan(&target_snapshot),
-    };
-
-    // 4. Build envelope.
+    // Build the shared CLI/MCP envelope only after comparison admission.
     let mut warnings = Vec::new();
     if diff.is_breaking() {
         warnings.push(json_string(format!(

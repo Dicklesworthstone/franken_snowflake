@@ -65,10 +65,77 @@ fn seed_receipt_history(dir: &std::path::Path) {
     }
 }
 
+/// All snapshots are fixtures. Matching authority/scope is still required before
+/// the shared handler may describe one fixture as schema drift from another.
+fn seed_catalog_diff_history(dir: &std::path::Path) {
+    use franken_snowflake_cache::{
+        CacheBackend, CatalogSnapshotRecord, ContentAddress, FileCache, VerifiedPayload,
+    };
+    use franken_snowflake_catalog::model::{
+        CatalogDiscoveryScope, CatalogSnapshot, DataSourceClass, Provenance, ProvenanceSource,
+    };
+    let cache = FileCache::open(dir).expect("catalog diff store");
+    for (index, (id, profile, authority, schema)) in [
+        ("diff-base", "catalog-diff", "authority-a", "PUBLIC"),
+        ("diff-target", "catalog-diff", "authority-a", "PUBLIC"),
+        (
+            "diff-other-profile",
+            "other-profile",
+            "authority-a",
+            "PUBLIC",
+        ),
+        (
+            "diff-other-authority",
+            "catalog-diff",
+            "authority-b",
+            "PUBLIC",
+        ),
+        ("diff-other-scope", "catalog-diff", "authority-a", "OTHER"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut snapshot = CatalogSnapshot::empty(Provenance {
+            source: ProvenanceSource::Fixture,
+            data_source: DataSourceClass::Fixture,
+            snapshot_id: id.to_owned(),
+            discovered_at: "2026-12-14T00:00:00Z".to_owned(),
+            profile_fingerprint: authority.to_owned(),
+            object_fingerprint: "catalog-diff-fixture".to_owned(),
+            command_id: "catalog.scan".to_owned(),
+            trace_id: id.to_owned(),
+            redactions_applied: Vec::new(),
+        });
+        snapshot.discovery_scope = Some(CatalogDiscoveryScope {
+            database: Some("DB".to_owned()),
+            schema: Some(schema.to_owned()),
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        let canonical = serde_json::to_string(&snapshot).expect("snapshot JSON");
+        cache
+            .insert_catalog_snapshot(CatalogSnapshotRecord {
+                snapshot_id: id.to_owned(),
+                profile_id: profile.to_owned(),
+                source_kind: "information_schema".to_owned(),
+                database_name: Some("DB".to_owned()),
+                schema_name: Some(schema.to_owned()),
+                captured_at_ms: index as u64,
+                payload: VerifiedPayload {
+                    address: ContentAddress::blake3(canonical.as_bytes()),
+                    canonical,
+                },
+            })
+            .expect("seed catalog snapshot");
+    }
+}
+
 #[test]
 fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     let data_dir = temp_dir("stdio");
     seed_receipt_history(&data_dir);
+    seed_catalog_diff_history(&data_dir);
     let mut child = Command::new(BIN)
         .args(["mcp", "serve", "--stdio"])
         .env_clear()
@@ -134,6 +201,11 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","select":","}}}"#,
         r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"query_submit","arguments":{"dataset_id":"never_scanned_b3_0000","statement_timeout":0}}}"#,
         r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"receipt_list","arguments":{"profile":"history","command_id":"query.submit","limit":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","base_snapshot":"diff-base","target_snapshot":"diff-target"}}}"#,
+        r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","base_snapshot":"diff-base","target_snapshot":"diff-other-profile"}}}"#,
+        r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","base_snapshot":"diff-base","target_snapshot":"diff-other-authority"}}}"#,
+        r#"{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","base_snapshot":"diff-base","target_snapshot":"diff-other-scope"}}}"#,
+        r#"{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","database":"WRONG","base_snapshot":"diff-base","target_snapshot":"diff-target"}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -163,6 +235,53 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    for (id, target, database, expected_exit) in [
+        (34, "diff-target", None, 0),
+        (35, "diff-other-profile", None, 7),
+        (36, "diff-other-authority", None, 7),
+        (37, "diff-other-scope", None, 7),
+        (38, "diff-target", Some("WRONG"), 7),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("catalog_diff carries the shared CLI envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("MCP diff JSON");
+        let mut args = vec![
+            "catalog",
+            "diff",
+            "catalog-diff",
+            "--base",
+            "diff-base",
+            "--target",
+            target,
+            "--json",
+        ];
+        if let Some(database) = database {
+            args.extend(["--database", database]);
+        }
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI catalog diff");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI diff JSON");
+        assert_eq!(cli.status.code(), Some(expected_exit), "{via_cli}");
+        assert_eq!(
+            stable(via_mcp),
+            stable(via_cli.clone()),
+            "catalog diff request {id}"
+        );
+        if expected_exit == 0 {
+            assert_eq!(via_cli["data"]["base_snapshot_id"], "diff-base");
+            assert_eq!(via_cli["data"]["target_snapshot_id"], "diff-target");
+        } else {
+            assert_eq!(via_cli["error"]["code"], "FSNOW-7002");
+            assert!(via_cli["data"].get("is_breaking").is_none(), "{via_cli}");
+        }
+    }
     let receipt_cli = Command::new(BIN)
         .args([
             "receipt",

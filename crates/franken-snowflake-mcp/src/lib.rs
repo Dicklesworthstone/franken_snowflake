@@ -568,25 +568,33 @@ mod fastmcp_surface {
                 },
                 Self::CatalogDiff => ToolSpec {
                     name: "catalog_diff",
-                    description: "Compare two catalog snapshots or audit schema drift across historical scans from the local store.",
+                    description: "Compare historical catalog scans from the local store with matching profile, account/user/role authority, and exact database/schema/object scope. Inconsistent provenance or dataset identity is a metadata error.",
                     open_world_hint: false,
                     read_only: true,
                     params: vec![
-                        ParamSpec::string("profile", "Profile id to inspect.", true),
+                        ParamSpec::string(
+                            "profile",
+                            "Profile id required for both snapshots.",
+                            true,
+                        ),
                         ParamSpec::string(
                             "database",
-                            "Snowflake database name scope filter.",
+                            "Exact database scope required for both snapshots, including explicit IDs.",
                             false,
                         ),
-                        ParamSpec::string("schema", "Snowflake schema name scope filter.", false),
+                        ParamSpec::string(
+                            "schema",
+                            "Exact schema scope required for both snapshots, including explicit IDs.",
+                            false,
+                        ),
                         ParamSpec::string(
                             "base_snapshot",
-                            "Base (older) snapshot ID. Defaults to the snapshot preceding target.",
+                            "Explicit base ID permits either historical direction. Otherwise use the nearest earlier same-scope scan before any authority change, or an initial scan if none exists.",
                             false,
                         ),
                         ParamSpec::string(
                             "target_snapshot",
-                            "Target (newer) snapshot ID. Defaults to the latest snapshot.",
+                            "Target snapshot ID. Defaults to the latest scan matching the requested profile and scope. Explicit historical pairs remain valid after later authority changes.",
                             false,
                         ),
                     ],
