@@ -706,7 +706,10 @@ pub async fn fetch_statement_page<T: StatementTransport, A: AuthProvider>(
     poll_plan: PollPlan,
     page: crate::lifecycle::RowPage,
     observer: Option<&mut dyn DriverObserver>,
-) -> (SnowflakeOutcome<crate::lifecycle::StatementPage>, DriverStats) {
+) -> (
+    SnowflakeOutcome<crate::lifecycle::StatementPage>,
+    DriverStats,
+) {
     if poll_plan.row_cap.is_some_and(|cap| page.limit.get() > cap) {
         return (
             SnowflakeOutcome::err(SnowflakeError::new(
@@ -716,7 +719,10 @@ pub async fn fetch_statement_page<T: StatementTransport, A: AuthProvider>(
             stats_for_plan(poll_plan),
         );
     }
-    let hooks = StatementHooks { sink: None, observer };
+    let hooks = StatementHooks {
+        sink: None,
+        observer,
+    };
     let (outcome, stats) = fetch_single_observation(
         cx,
         client,
@@ -1360,8 +1366,10 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
 /// Execute a mutating statement under a narrowed [`franken_snowflake_core::capabilities::WriteCx`]
 /// and an unforgeable [`franken_snowflake_core::write_intent::WriteAuthorization`] grant.
 ///
-/// Refuses the statement before touching the transport unless the grant covers
-/// the exact SQL and every positional binding's type and value.
+/// Refuses the statement before authentication or transport unless the grant
+/// covers the exact SQL, every positional binding's type and value, and the
+/// nonempty SQL API `requestId`. A new ID requires a new write authorization;
+/// retries keep the approved ID and use the ordinary `retry=true` contract.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_write_statement_with_write_cx<T: StatementTransport, A: AuthProvider>(
     cx: &franken_snowflake_core::capabilities::WriteCx,
@@ -1387,6 +1395,18 @@ pub async fn run_write_statement_with_write_cx<T: StatementTransport, A: AuthPro
             SnowflakeOutcome::err(SnowflakeError::new(
                 SnowflakeErrorCode::MutationRefused,
                 "write authorization grant does not cover the submitted SQL and typed bindings",
+            )),
+            DriverStats::default(),
+        );
+    }
+    let approved_request_id = grant.plan().receipt.request_id.as_str();
+    if approved_request_id.trim().is_empty()
+        || params.request_id.as_deref() != Some(approved_request_id)
+    {
+        return (
+            SnowflakeOutcome::err(SnowflakeError::new(
+                SnowflakeErrorCode::MutationRefused,
+                "write submission requires the nonempty requestId from its authorization receipt; reuse that ID or authorize a new write",
             )),
             DriverStats::default(),
         );
@@ -4547,14 +4567,20 @@ mod tests {
                 &transport,
                 &mut fake_auth(),
                 StatementHandle::new(handle),
-                fast_poll_plan(1).with_row_cap(Some(2)).with_partition_concurrency(1),
+                fast_poll_plan(1)
+                    .with_row_cap(Some(2))
+                    .with_partition_concurrency(1),
                 page,
                 None,
-            ).await;
+            )
+            .await;
             let SnowflakeOutcome::Ok(result) = outcome else {
                 panic!("page failed: {outcome:?}")
             };
-            assert_eq!(result.rows, vec![vec![Some("p2".to_owned())], vec![Some("p3".to_owned())]]);
+            assert_eq!(
+                result.rows,
+                vec![vec![Some("p2".to_owned())], vec![Some("p3".to_owned())]]
+            );
             assert_eq!(result.fetched_rows, 6);
             assert_eq!(result.fetched_partitions, 3);
             assert_eq!(stats.polls, 1);
@@ -12246,7 +12272,10 @@ mod tests {
                 &client,
                 &mut auth,
                 SubmitStatementRequest::new(sql),
-                SubmitQueryParams::default(),
+                SubmitQueryParams {
+                    request_id: Some(grant.plan().receipt.request_id.as_str().to_owned()),
+                    ..SubmitQueryParams::default()
+                },
                 PollPlan::default(),
                 StatementHooks::default(),
             )
@@ -12413,7 +12442,10 @@ mod tests {
                 &accepted_client,
                 &mut auth,
                 request,
-                SubmitQueryParams::default(),
+                SubmitQueryParams {
+                    request_id: Some(grant.plan().receipt.request_id.as_str().to_owned()),
+                    ..SubmitQueryParams::default()
+                },
                 PollPlan::default(),
                 StatementHooks::default(),
             )
@@ -12421,6 +12453,134 @@ mod tests {
             assert!(matches!(outcome, SnowflakeOutcome::Ok(_)));
             assert_eq!(accepted_client.submit_queries.borrow().len(), 1);
             assert_eq!(auth.descriptors, 1);
+        });
+    }
+
+    #[test]
+    fn write_statement_with_write_cx_requires_approved_request_id_before_io() {
+        use franken_snowflake_core::ids::RequestId;
+        use franken_snowflake_core::write_intent::{
+            StatementAllowlistEntry, WriteIntentDecision, WriteIntentMode, WriteIntentPolicy,
+            WriteIntentRequest, WriteStatementKind, evaluate_write_intent,
+        };
+
+        asupersync::test_utils::run_test(|| async {
+            const SQL: &str = "INSERT INTO analytics.public.events VALUES (1)";
+            const APPROVED: &str = "01960f9c-7f7c-7d22-8f62-75d6d6e61003";
+            for approved in [APPROVED, "", " \t"] {
+                let mut intent = WriteIntentRequest::new(WriteIntentMode::PrepareExecution, SQL);
+                intent.allowlist_id = Some("events_insert".to_owned());
+                intent.request_id = Some(RequestId::new(approved));
+                let decision = evaluate_write_intent(
+                    &intent,
+                    &WriteIntentPolicy {
+                        enabled: true,
+                        require_dry_run: false,
+                        require_exact_confirmation: false,
+                        require_append_only_audit: false,
+                        statement_allowlist: vec![StatementAllowlistEntry::new(
+                            "events_insert",
+                            WriteStatementKind::Insert,
+                        )],
+                        ..WriteIntentPolicy::default()
+                    },
+                );
+                let WriteIntentDecision::ExecutionAuthorized { grant } = decision else {
+                    panic!("expected ExecutionAuthorized, got {decision:?}");
+                };
+                let cx = Cx::for_testing();
+                let write_cx = grant.enter_write_cx(&cx);
+                let refused = FakeTransport::new(Scripted::Panicked(
+                    "an unapproved write request ID reached the transport",
+                ));
+                let mut auth = RotatingAuth::default();
+                for supplied in [
+                    None,
+                    Some(""),
+                    Some(" \t"),
+                    Some("01960f9c-7f7c-7d22-8f62-75d6d6e61004"),
+                    Some(" 01960f9c-7f7c-7d22-8f62-75d6d6e61003"),
+                ] {
+                    for retry in [false, true] {
+                        let (outcome, stats) = run_write_statement_with_write_cx(
+                            &write_cx,
+                            &grant,
+                            &refused,
+                            &mut auth,
+                            SubmitStatementRequest::new(SQL),
+                            SubmitQueryParams {
+                                request_id: supplied.map(str::to_owned),
+                                retry,
+                                ..SubmitQueryParams::default()
+                            },
+                            PollPlan::default(),
+                            StatementHooks::default(),
+                        )
+                        .await;
+                        let SnowflakeOutcome::Err(error) = outcome else {
+                            panic!("unapproved request ID was accepted: {outcome:?}");
+                        };
+                        assert_eq!(error.code, SnowflakeErrorCode::MutationRefused);
+                        assert!(error.message.contains("requestId"));
+                        assert!(!error.message.contains(APPROVED));
+                        assert_eq!(stats, DriverStats::default());
+                    }
+                }
+                assert_eq!(auth.descriptors, 0);
+                assert_eq!(auth.resigns, 0);
+                assert!(refused.submit_queries.borrow().is_empty());
+                assert!(refused.polled.borrow().is_empty());
+                assert!(refused.partition_events.borrow().is_empty());
+                assert!(refused.auth_seen.borrow().is_empty());
+                assert_no_statement_mutation(&refused);
+
+                if approved != APPROVED {
+                    continue;
+                }
+                // A first submission may omit retry=true. A resubmission and
+                // a 401 refresh keep the same approved requestId; neither
+                // creates a new operation identity behind the receipt.
+                for retry in [false, true] {
+                    for reauthenticate in [false, true] {
+                        let client = FakeTransport::new(Scripted::Ok(
+                            StatusClass::Completed,
+                            RESP_200_SINGLE.to_vec(),
+                        ));
+                        if reauthenticate {
+                            *client.submit_first.borrow_mut() = Some(unauthorized());
+                        }
+                        let mut auth = RotatingAuth::default();
+                        let params = SubmitQueryParams {
+                            request_id: Some(APPROVED.to_owned()),
+                            retry,
+                            ..SubmitQueryParams::default()
+                        };
+                        let expected_query = params.to_query_pairs();
+                        let (outcome, _) = run_write_statement_with_write_cx(
+                            &write_cx,
+                            &grant,
+                            &client,
+                            &mut auth,
+                            SubmitStatementRequest::new(SQL),
+                            params,
+                            PollPlan::default(),
+                            StatementHooks::default(),
+                        )
+                        .await;
+                        assert!(matches!(outcome, SnowflakeOutcome::Ok(_)), "{outcome:?}");
+                        assert_eq!(
+                            *client.submit_queries.borrow(),
+                            vec![expected_query; 1 + usize::from(reauthenticate)],
+                        );
+                        assert_eq!(auth.resigns, u32::from(reauthenticate));
+                        assert!(client.polled.borrow().is_empty());
+                        assert!(client.cancels_after_local.borrow().is_empty());
+                        assert!(client.orphan_cancels.borrow().is_empty());
+                        assert!(client.dropped_cancels.borrow().is_empty());
+                        assert!(client.dropped_submits.borrow().is_empty());
+                    }
+                }
+            }
         });
     }
 

@@ -26,6 +26,13 @@ an unavailable or unwritable ledger returns `FSNOW-7001` without submitting SQL.
 Bare writes and confirmed writes both send the exact id recorded by the ladder
 and the audit event as the SQL API `requestId`, so the event can identify a
 submission even when its response is lost.
+The public Rust write driver also checks this identity: the submitted
+`SubmitQueryParams.request_id` must exactly match the nonempty request ID in
+the authorization receipt. Missing or changed IDs are refused before
+authentication or network access. A first submission may use `retry=false`;
+resubmission keeps the same approved ID and uses `retry=true`. To start a
+different write operation, obtain a new authorization instead of changing its
+request ID.
 The allowlist rung is derived from the classified kind unless
 `WRITE_ALLOWED_KINDS` is set. The
 "Non-Goals" and "future" language below describes the original deferral and is
