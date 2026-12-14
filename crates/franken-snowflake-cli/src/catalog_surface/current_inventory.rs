@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use franken_snowflake_cache::{ContentAddress, VerifiedPayload};
 use franken_snowflake_catalog::model::{
-    CatalogDiscoveryScope, DiscoveryGap, DiscoveryGapKind, FileFormatEntry, PrimaryKey,
+    CatalogDiscoveryScope, DiscoveryGap, DiscoveryGapKind, FileFormatEntry, ForeignKey, PrimaryKey,
     ProvenanceSource, StageEntry, TagAssignment,
 };
 
@@ -419,6 +419,8 @@ pub fn current_catalog_snapshot(
     let mut contradicted_stage_formats = BTreeSet::new();
     let mut contradicted_views = BTreeSet::new();
     let mut keys = BTreeSet::<PrimaryKey>::new();
+    let mut foreign_keys = BTreeSet::<ForeignKey>::new();
+    let mut foreign_keys_contradicted = false;
     let mut tags = BTreeSet::<TagAssignment>::new();
     for (source_index, source) in sources.iter().enumerate() {
         let snapshot = source.snapshot()?;
@@ -448,6 +450,8 @@ pub fn current_catalog_snapshot(
                     contradicted_stage_formats.insert(owner.clone());
                 } else if matches!(relation, CatalogRelation::ViewDependsOn { .. }) {
                     contradicted_views.insert(owner.clone());
+                } else if matches!(relation, CatalogRelation::ForeignKey { .. }) {
+                    foreign_keys_contradicted = true;
                 }
                 contributors.insert(removal_source);
                 view.gaps.push(DiscoveryGap {
@@ -495,6 +499,25 @@ pub fn current_catalog_snapshot(
                 keys.insert(key.clone());
             }
         }
+        // Column mappings belong to the scan of the declaring table. A newer
+        // scan of that owner, including an incomplete one, must not inherit an
+        // older mapping. Cross-database targets may be outside the local view.
+        for key in &snapshot.foreign_keys {
+            if included_objects.contains(&key.from)
+                && current
+                    .datasets
+                    .get(&key.from)
+                    .is_some_and(|(winner, _)| *winner == source_index)
+            {
+                if retired_reference(&current, &key.to, InventoryKind::Tables, source_index)
+                    .is_some()
+                {
+                    foreign_keys_contradicted = true;
+                    continue;
+                }
+                foreign_keys.insert(key.clone());
+            }
+        }
         for tag in &snapshot.tags {
             let dataset_owner = included_objects.contains(&tag.object)
                 && current
@@ -532,6 +555,7 @@ pub fn current_catalog_snapshot(
     view.stage_formats_checked.sort();
     view.stage_formats_checked.dedup();
     view.primary_keys = keys.into_iter().collect();
+    view.foreign_keys = foreign_keys.into_iter().collect();
     view.tags = tags.into_iter().collect();
     view.datasets.sort_by(|left, right| left.id.cmp(&right.id));
     view.columns.sort_by(|left, right| {
@@ -543,10 +567,12 @@ pub fn current_catalog_snapshot(
     let mut operators = BTreeMap::new();
     let mut redactions = BTreeSet::new();
     let mut all_relations_discovered = true;
+    let mut all_foreign_keys_complete = true;
     for &index in &contributors {
         let source = &sources[index];
         let snapshot = source.snapshot()?;
         all_relations_discovered &= snapshot.relations_discovered;
+        all_foreign_keys_complete &= snapshot.foreign_key_inventory_complete;
         for operator in &snapshot.operators {
             operators
                 .entry(operator.id.clone())
@@ -586,6 +612,8 @@ pub fn current_catalog_snapshot(
             .push(source.record.snapshot_id.clone());
     }
     view.relations_discovered = all_relations_discovered;
+    view.foreign_key_inventory_complete =
+        all_relations_discovered && all_foreign_keys_complete && !foreign_keys_contradicted;
     view.operators = operators.into_values().collect();
     view.provenance.redactions_applied = redactions.into_iter().collect();
     view.gaps.sort_by(|left, right| {
@@ -643,7 +671,7 @@ mod tests {
     use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
     use franken_snowflake_catalog::model::{
         ColumnCatalogEntry, DataSourceClass, DatasetField, DatasetKind, DtypeClass, FieldRole,
-        RightsClass, RoleConfidence,
+        ForeignKeyColumnPair, RightsClass, RoleConfidence,
     };
     use franken_snowflake_catalog::operator::built_in_operator_catalog;
     use franken_snowflake_catalog::search::search_snapshot;
@@ -784,6 +812,99 @@ mod tests {
             .iter()
             .map(|dataset| format!("{}.{}.{}", dataset.database, dataset.schema, dataset.object))
             .collect()
+    }
+
+    fn foreign_key_scan(id: &str) -> (CatalogDiscoveryInput, CatalogSnapshot) {
+        let mut scanned = scan("demo", id, "DB", Some("PUBLIC"), &[("PUBLIC", "EVENTS")]);
+        let from = ObjectRef::new("DB", "PUBLIC", "EVENTS");
+        let to = ObjectRef::new("REFERENCE_DB", "PUBLIC", "ENTITIES");
+        scanned.1.foreign_key_inventory_complete = true;
+        scanned.1.foreign_keys.push(ForeignKey {
+            from: from.clone(),
+            to: to.clone(),
+            constraint: "FK_EVENTS_ENTITY".to_owned(),
+            columns: vec![ForeignKeyColumnPair {
+                from_column: "ID".to_owned(),
+                to_column: "ENTITY_ID".to_owned(),
+            }],
+            referenced_constraint: Some("PK_ENTITIES".to_owned()),
+        });
+        scanned.1.relations.push(CatalogRelation::ForeignKey {
+            from,
+            to,
+            constraint: "FK_EVENTS_ENTITY".to_owned(),
+        });
+        scanned
+    }
+
+    #[test]
+    fn current_foreign_keys_keep_exact_cross_database_mappings_until_owner_rescan()
+    -> Result<(), String> {
+        let store = memory_store();
+        let old = foreign_key_scan("old-keys");
+        persist(&store, &old, 1)?;
+        let (current, _) = view(&store, "demo", Some("DB"), Some("PUBLIC"))?;
+        assert_eq!(current.foreign_keys, old.1.foreign_keys);
+        assert!(current.foreign_key_inventory_complete);
+
+        // The latest owner scan has no verified imported-key evidence. The
+        // prior mapping cannot survive merely because it was more complete.
+        let incomplete = scan(
+            "demo",
+            "unverified-keys",
+            "DB",
+            Some("PUBLIC"),
+            &[("PUBLIC", "EVENTS")],
+        );
+        persist(&store, &incomplete, 2)?;
+        let (current, _) = view(&store, "demo", None, None)?;
+        assert!(current.foreign_keys.is_empty());
+        assert!(!current.foreign_key_inventory_complete);
+
+        let mut replacement = foreign_key_scan("new-keys");
+        replacement.1.foreign_keys[0].columns[0].to_column = "NEW_ENTITY_ID".to_owned();
+        persist(&store, &replacement, 3)?;
+        let (current, _) = view(&store, "demo", None, None)?;
+        assert_eq!(current.foreign_keys, replacement.1.foreign_keys);
+        assert!(current.foreign_key_inventory_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_foreign_key_target_removes_mapping_and_completeness() -> Result<(), String> {
+        let store = memory_store();
+        persist(&store, &foreign_key_scan("old-keys"), 1)?;
+        let mut removal = scan(
+            "demo",
+            "target-removed",
+            "REFERENCE_DB",
+            Some("PUBLIC"),
+            &[],
+        );
+        removal.1.foreign_key_inventory_complete = true;
+        persist(&store, &removal, 2)?;
+        let (current, _) = view(&store, "demo", None, None)?;
+        assert!(current.foreign_keys.is_empty());
+        assert!(!current.foreign_key_inventory_complete);
+        assert!(
+            !current
+                .relations
+                .iter()
+                .any(|relation| matches!(relation, CatalogRelation::ForeignKey { .. }))
+        );
+        assert!(
+            current
+                .gaps
+                .iter()
+                .any(|gap| gap.source == "catalog_inventory")
+        );
+        assert!(
+            current
+                .source_snapshot_ids
+                .iter()
+                .any(|id| id == "target-removed")
+        );
+        Ok(())
     }
 
     #[test]

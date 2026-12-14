@@ -2517,6 +2517,21 @@ fn object_relations_json(snapshot: &CatalogSnapshot, object: &ObjectRef) -> Json
                 .map_or(Json::Null, |key| string_array(key.columns.clone())),
         ),
         (
+            "foreign_key_inventory_complete",
+            Json::Bool(snapshot.foreign_key_inventory_complete),
+        ),
+        (
+            "foreign_keys",
+            json_array(
+                snapshot
+                    .foreign_keys
+                    .iter()
+                    .filter(|key| &key.from == object || &key.to == object)
+                    .map(Json::from_value)
+                    .collect(),
+            ),
+        ),
+        (
             "relations",
             json_array(
                 snapshot
@@ -2561,6 +2576,14 @@ fn relations_summary_json(snapshot: &CatalogSnapshot) -> Json {
         ("discovered", Json::Bool(snapshot.relations_discovered)),
         ("view_depends_on", Json::Number(count("view_depends_on"))),
         ("foreign_key", Json::Number(count("foreign_key"))),
+        (
+            "foreign_key_column_mapping_count",
+            Json::Number(snapshot.foreign_keys.len() as i64),
+        ),
+        (
+            "foreign_key_inventory_complete",
+            Json::Bool(snapshot.foreign_key_inventory_complete),
+        ),
         ("uses_stage", Json::Number(count("uses_stage"))),
         ("uses_file_format", Json::Number(count("uses_file_format"))),
         (
@@ -3307,10 +3330,12 @@ pub(crate) fn receipt_list_outcome(
         Ok(store) => store,
         Err(error) => return store_error(format, ID, CONTRACT, request_id, Some(profile), &error),
     };
-    let receipts = match store
-        .cache
-        .matching_receipts(&profile, command_id.as_deref(), statement_handle.as_deref(), limit)
-    {
+    let receipts = match store.cache.matching_receipts(
+        &profile,
+        command_id.as_deref(),
+        statement_handle.as_deref(),
+        limit,
+    ) {
         Ok(receipts) => receipts,
         Err(error) => return cache_error(format, ID, CONTRACT, request_id, Some(profile), &error),
     };

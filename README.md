@@ -523,11 +523,16 @@ feature plus credentials (the default build returns a typed "live transport
 required" envelope); `catalog graph`, `catalog diff`, `dataset inspect`, and `dataset profile`
 then work offline from the persisted snapshot.
 
-The relation pass reads `SHOW PRIMARY KEYS IN SCHEMA` (exact, quoted scope
-identifiers), `INFORMATION_SCHEMA` `TABLE_CONSTRAINTS` +
-`REFERENTIAL_CONSTRAINTS` (foreign keys, table level: Snowflake's documented
-views do not map key columns, and a constraint name that does not identify
-one table is reported, not guessed), `STAGES`, `FILE_FORMATS`,
+The relation pass reads `SHOW PRIMARY KEYS IN SCHEMA` and `SHOW IMPORTED KEYS`
+(exact, quoted scope identifiers), plus `INFORMATION_SCHEMA` `TABLE_CONSTRAINTS`
+and `REFERENTIAL_CONSTRAINTS` as a table-level fallback. Imported keys preserve
+the ordered child-to-parent column pairs of composite foreign keys and the
+exact referenced table, including references to another database. `dataset
+inspect` exposes these mappings; `catalog diff` reports changes to them. A
+complete imported-key inventory can establish that a mapping disappeared;
+legacy, refused, malformed, or truncated listings cannot. A constraint name
+that does not identify one table is reported, not guessed. The pass also reads
+`STAGES`, `FILE_FORMATS`,
 `EXTERNAL_TABLES` (only when the schema has one), and
 `GET_OBJECT_REFERENCES` once per view (the view's whole dependency closure;
 `--max-view-refs`, default 25, max 500, 0 skips). `--tags` adds

@@ -39,8 +39,8 @@ pub mod prelude {
     pub use crate::model::{
         CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DataSourceClass, DatasetField,
         DatasetKind, DatasetManifest, DiscoveryGap, DiscoveryGapKind, DtypeClass, FieldRole,
-        FileFormatEntry, ObjectRef, PrimaryKey, Provenance, ProvenanceSource, RightsClass,
-        RoleConfidence, SCHEMA_VERSION, StageEntry, TagAssignment,
+        FileFormatEntry, ForeignKey, ForeignKeyColumnPair, ObjectRef, PrimaryKey, Provenance,
+        ProvenanceSource, RightsClass, RoleConfidence, SCHEMA_VERSION, StageEntry, TagAssignment,
     };
     pub use crate::operator::{
         OperatorArity, OperatorCatalogEntry, OutputDtypeRule, built_in_operator_catalog,

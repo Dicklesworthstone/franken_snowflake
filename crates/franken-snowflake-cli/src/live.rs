@@ -1893,6 +1893,7 @@ fn relation_source_documentation(source: &str) -> Option<&'static str> {
     }
     [
         RelationSource::PrimaryKeys,
+        RelationSource::ImportedKeys,
         RelationSource::TableConstraints,
         RelationSource::ReferentialConstraints,
         RelationSource::Stages,
@@ -2524,7 +2525,9 @@ pub fn export_run_outcome(
     // Once the request has entered the driver, a local encoder, row bound
     // or publication error still needs the statement's exact identity.
     let terminal = |error: &SnowflakeError| {
-        let dataset = planned.as_ref().map(crate::dataset_mode::submission_summary);
+        let dataset = planned
+            .as_ref()
+            .map(crate::dataset_mode::submission_summary);
         with_terminal_receipt_context(
             fail(error),
             "export.run",
@@ -2832,7 +2835,11 @@ fn frame_artifact(
 
     // Preserve column order and logical types without hashing any data buffers
     // or per-row sidecars into the schema identity.
-    let schema: Vec<_> = frame.columns.iter().map(|column| &column.metadata).collect();
+    let schema: Vec<_> = frame
+        .columns
+        .iter()
+        .map(|column| &column.metadata)
+        .collect();
     let schema_hash = ContentAddress::blake3(&serde_json::to_vec(&schema)?).digest_hex;
     let bytes = serde_json::to_vec_pretty(frame)?;
     let receipt = ExportReceipt::new(
@@ -5235,9 +5242,14 @@ fn with_terminal_receipt_context(
     let preview = crate::compact_sql(&redact(sql));
     let mut run = LAST_RUN.with(RefCell::take);
     let submission = terminal_submission(&mut run, error);
-    let provider = error.provider_failure.as_deref().filter(|_| run.sql_api_request_id.is_some());
+    let provider = error
+        .provider_failure
+        .as_deref()
+        .filter(|_| run.sql_api_request_id.is_some());
     let mut extra = submission.clone();
-    if provider.is_none() && let Some(prerequisite) = &error.provider_failure {
+    if provider.is_none()
+        && let Some(prerequisite) = &error.provider_failure
+    {
         extra["prerequisite_failure"] = serde_json::json!(prerequisite);
     }
     if let (Some(dataset), Some(fields)) = (dataset, extra.as_object_mut()) {
@@ -5318,8 +5330,13 @@ fn with_terminal_receipt_context(
 
 /// Apply a terminal provider response only once this request entered the driver.
 fn terminal_submission(run: &mut RunFacts, error: &SnowflakeError) -> serde_json::Value {
-    let Some(provider) = error.provider_failure.as_ref().filter(|_| run.sql_api_request_id.is_some())
-    else { return terminal_run_json(run); };
+    let Some(provider) = error
+        .provider_failure
+        .as_ref()
+        .filter(|_| run.sql_api_request_id.is_some())
+    else {
+        return terminal_run_json(run);
+    };
     if run.statement_handle.is_none() {
         run.statement_handle.clone_from(&provider.statement_handle);
     }
@@ -6882,7 +6899,7 @@ mod tests {
     }
 
     /// The relation pass for a schema holding one base table: SHOW PRIMARY
-    /// KEYS (EVENTS keyed on ENTITY_ID, EVENT_DATE), then empty constraint,
+    /// KEYS (EVENTS keyed on ENTITY_ID, EVENT_DATE), then empty imported-key, constraint,
     /// stage and file-format listings. No view or external table, and tags
     /// are opt-in, so nothing else is submitted.
     fn relation_script(
@@ -6917,6 +6934,22 @@ mod tests {
                 ],
                 &[pk("EVENT_DATE", "2"), pk("ENTITY_ID", "1")],
             )),
+            empty(
+                "01b2c3d4-0000-0000-0000-00000000cc08",
+                &[
+                    ("pk_database_name", "TEXT"),
+                    ("pk_schema_name", "TEXT"),
+                    ("pk_table_name", "TEXT"),
+                    ("pk_column_name", "TEXT"),
+                    ("fk_database_name", "TEXT"),
+                    ("fk_schema_name", "TEXT"),
+                    ("fk_table_name", "TEXT"),
+                    ("fk_column_name", "TEXT"),
+                    ("key_sequence", "FIXED"),
+                    ("fk_name", "TEXT"),
+                    ("pk_name", "TEXT"),
+                ],
+            ),
             empty(
                 "01b2c3d4-0000-0000-0000-00000000cc04",
                 &[
@@ -7000,7 +7033,7 @@ mod tests {
                 ]
             })
             .collect();
-        script[5] = Ok(completed(
+        script[6] = Ok(completed(
             "01b2c3d4-0000-0000-0000-00000000cf02",
             &[
                 ("STAGE_CATALOG", "TEXT"),
@@ -7013,7 +7046,7 @@ mod tests {
             ],
             &rows,
         ));
-        script[6] = Ok(completed(
+        script[7] = Ok(completed(
             "01b2c3d4-0000-0000-0000-00000000cf03",
             &[
                 ("FILE_FORMAT_CATALOG", "TEXT"),
@@ -7930,7 +7963,7 @@ mod tests {
                 .iter()
                 .all(|gap| gap.kind == DiscoveryGapKind::Skipped)
         );
-        assert_eq!(script.submitted().len(), 7);
+        assert_eq!(script.submitted().len(), 8);
         assert_eq!(script.remaining(), 0);
     }
 
@@ -8159,7 +8192,7 @@ mod tests {
         assert!(snapshot.gaps.iter().any(|gap| {
             gap.source == STAGE_FORMAT_SOURCE && gap.kind == DiscoveryGapKind::Truncated
         }));
-        assert_eq!(script.submitted().len(), 8);
+        assert_eq!(script.submitted().len(), 9);
         assert_eq!(script.remaining(), 0);
     }
 
@@ -8241,7 +8274,7 @@ mod tests {
                 true,
             ));
             assert_eq!(graph["ok"], true, "{graph}");
-            assert_eq!(script.submitted().len(), 7, "refresh must rescan");
+            assert_eq!(script.submitted().len(), 8, "refresh must rescan");
             for request in &script.submitted()[..2] {
                 let request = request_json(request);
                 assert_eq!(request["database"], database, "{request}");
@@ -8319,8 +8352,8 @@ mod tests {
         // session context, and always fetch every partition; SHOW takes no
         // binds, so its scope is quoted.
         let submitted = script.submitted();
-        assert_eq!(submitted.len(), 7);
-        assert_eq!(script.row_caps(), vec![None; 7]);
+        assert_eq!(submitted.len(), 8);
+        assert_eq!(script.row_caps(), vec![None; 8]);
         let show = request_json(&submitted[2]);
         assert_eq!(
             show["statement"], r#"SHOW PRIMARY KEYS IN SCHEMA "ANALYTICS"."PUBLIC""#,
@@ -8551,13 +8584,19 @@ mod tests {
         let context = &failure["data"]["dataset"];
         assert_eq!(context["dataset_id"], id);
         assert_eq!(context["plan_id"], plan["data"]["plan_id"]);
-        assert_eq!(context["guardrails"]["result_byte_cap_scope"], "statement_result");
+        assert_eq!(
+            context["guardrails"]["result_byte_cap_scope"],
+            "statement_result"
+        );
         let hash = failure["receipt_hash"].as_str().ok_or("missing receipt")?;
         let store = local_store::open_store().map_err(|error| error.message())?;
-        let receipt = store.cache.query_receipt(hash)
-            .map_err(|error| error.to_string())?.ok_or("missing stored receipt")?;
-        let body: serde_json::Value = serde_json::from_str(&receipt.receipt.canonical)
-            .map_err(|error| error.to_string())?;
+        let receipt = store
+            .cache
+            .query_receipt(hash)
+            .map_err(|error| error.to_string())?
+            .ok_or("missing stored receipt")?;
+        let body: serde_json::Value =
+            serde_json::from_str(&receipt.receipt.canonical).map_err(|error| error.to_string())?;
         assert_eq!(&body["extra"]["dataset"], context);
         assert!(!receipt.receipt.canonical.contains("PRIVATE_FILTER_VALUE"));
         assert!(!failure.to_string().contains("PRIVATE_FILTER_VALUE"));
@@ -8997,6 +9036,96 @@ mod tests {
     }
 
     #[test]
+    fn catalog_scan_persists_ordered_foreign_key_columns_for_offline_inspection() {
+        let mut responses = information_schema_script();
+        let row = |from, to, position| {
+            vec![
+                Some("Reference.Db"),
+                Some("Quoted Schema"),
+                Some("Parent.Table"),
+                Some(to),
+                Some("ANALYTICS"),
+                Some("PUBLIC"),
+                Some("EVENTS"),
+                Some(from),
+                Some(position),
+                Some("FK_EVENTS_PARENT"),
+                Some("PK_PARENT"),
+            ]
+        };
+        responses[3] = Ok(completed(
+            "01b2c3d4-0000-0000-0000-00000000cc09",
+            &[
+                ("pk_database_name", "TEXT"),
+                ("pk_schema_name", "TEXT"),
+                ("pk_table_name", "TEXT"),
+                ("pk_column_name", "TEXT"),
+                ("fk_database_name", "TEXT"),
+                ("fk_schema_name", "TEXT"),
+                ("fk_table_name", "TEXT"),
+                ("fk_column_name", "TEXT"),
+                ("key_sequence", "FIXED"),
+                ("fk_name", "TEXT"),
+                ("pk_name", "TEXT"),
+            ],
+            &[
+                row("EVENT_DATE", "As Of", "2"),
+                row("ENTITY_ID", "Entity Id", "1"),
+            ],
+        ));
+        let script = install("foreign_key_columns", None, None, responses);
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "foreign-key-scan".to_owned(),
+            "foreign_key_columns".to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        assert_eq!(scan["outcome_kind"], "success", "{scan}");
+        assert_eq!(
+            scan["data"]["relations"]["foreign_key_column_mapping_count"],
+            1
+        );
+        assert_eq!(
+            scan["data"]["relations"]["foreign_key_inventory_complete"],
+            true
+        );
+        let dataset = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .expect("dataset id");
+        let inspect = envelope(catalog_surface::dataset_inspect_outcome(
+            OutputFormat::Json,
+            "foreign-key-inspect".to_owned(),
+            dataset.to_owned(),
+        ));
+        assert_eq!(inspect["ok"], true, "{inspect}");
+        let key = &inspect["data"]["relations"]["foreign_keys"][0];
+        assert_eq!(
+            key["to"],
+            serde_json::json!({
+                "database": "Reference.Db", "schema": "Quoted Schema", "name": "Parent.Table"
+            })
+        );
+        assert_eq!(
+            key["columns"],
+            serde_json::json!([
+                {"from_column": "ENTITY_ID", "to_column": "Entity Id"},
+                {"from_column": "EVENT_DATE", "to_column": "As Of"}
+            ])
+        );
+        assert_eq!(key["constraint"], "FK_EVENTS_PARENT");
+        assert_eq!(key["referenced_constraint"], "PK_PARENT");
+        assert_eq!(script.submitted().len(), 8, "inspection must stay offline");
+        assert_eq!(script.remaining(), 0);
+        assert_eq!(
+            request_json(&script.submitted()[3])["statement"],
+            r#"SHOW IMPORTED KEYS IN SCHEMA "ANALYTICS"."PUBLIC""#
+        );
+    }
+
+    #[test]
     fn catalog_scan_persists_stage_file_formats_for_cached_graphs() {
         use franken_snowflake_catalog::model::{CatalogRelation, ObjectRef};
 
@@ -9030,11 +9159,11 @@ mod tests {
         assert_eq!(env["outcome_kind"], "success", "{env}");
         assert_eq!(env["data"]["relations"]["uses_file_format"], 1, "{env}");
         assert_eq!(env["data"]["store"]["persisted"], true, "{env}");
-        assert_eq!(env["budget_consumed"]["polls"], 8, "{env}");
+        assert_eq!(env["budget_consumed"]["polls"], 9, "{env}");
         let submitted = script.submitted();
-        assert_eq!(submitted.len(), 8);
-        assert_eq!(script.row_caps(), vec![None; 8]);
-        let descriptor = request_json(&submitted[7]);
+        assert_eq!(submitted.len(), 9);
+        assert_eq!(script.row_caps(), vec![None; 9]);
+        let descriptor = request_json(&submitted[8]);
         assert_eq!(
             descriptor["statement"],
             r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."RAW""#
@@ -9090,7 +9219,7 @@ mod tests {
         );
         assert_eq!(
             script.submitted().len(),
-            8,
+            9,
             "the graph reads the stored scan"
         );
     }
@@ -9133,7 +9262,7 @@ mod tests {
                 matches!(relation, CatalogRelation::StageUsesFileFormat { .. })
             })
         );
-        assert_eq!(script.submitted().len(), 8);
+        assert_eq!(script.submitted().len(), 9);
     }
 
     #[test]
@@ -9157,7 +9286,7 @@ mod tests {
             },
         ));
         assert_eq!(env["outcome_kind"], "success", "{env}");
-        assert_eq!(script.submitted().len(), 7);
+        assert_eq!(script.submitted().len(), 8);
         assert_eq!(script.remaining(), 0);
         let (snapshot, _) = stored_stage_scan("stage_skipped");
         assert!(snapshot.stage_formats_checked.is_empty());
@@ -9206,7 +9335,7 @@ mod tests {
         assert!(snapshot.gaps.iter().any(|gap| {
             gap.source == STAGE_FORMAT_SOURCE && gap.kind == DiscoveryGapKind::Failed
         }));
-        assert_eq!(script.submitted().len(), 8);
+        assert_eq!(script.submitted().len(), 9);
     }
 
     #[test]
@@ -9258,7 +9387,7 @@ mod tests {
                     .iter()
                     .any(|gap| { gap.source == STAGE_FORMAT_SOURCE && gap.kind == expected_gap })
             );
-            assert_eq!(script.submitted().len(), 8);
+            assert_eq!(script.submitted().len(), 9);
         }
     }
 
@@ -9291,14 +9420,14 @@ mod tests {
         assert_eq!(env["ok"], false, "{env}");
         assert_eq!(env["outcome_kind"], "cancelled", "{env}");
         let submitted = script.submitted();
-        assert_eq!(submitted.len(), 8);
+        assert_eq!(submitted.len(), 9);
         assert_eq!(
             script.remaining(),
             1,
             "the second descriptor was never submitted"
         );
         assert_eq!(
-            request_json(&submitted[7])["statement"],
+            request_json(&submitted[8])["statement"],
             r#"DESCRIBE STAGE "ANALYTICS"."PUBLIC"."A""#
         );
     }
@@ -9406,8 +9535,8 @@ mod tests {
     #[test]
     fn a_refused_relation_source_is_partial_success_and_the_snapshot_is_kept() {
         let mut script = information_schema_script_with_scope("GAP_DB", "GAP_SCHEMA");
-        // TABLES, COLUMNS, SHOW PRIMARY KEYS, then TABLE_CONSTRAINTS refused.
-        script[3] = Err(SnowflakeError::new(
+        // TABLES, COLUMNS, both SHOW key listings, then TABLE_CONSTRAINTS refused.
+        script[4] = Err(SnowflakeError::new(
             SnowflakeErrorCode::StatementFailed,
             "SQL access control error: Insufficient privileges to operate on schema 'GAP_SCHEMA'",
         ));
@@ -9990,7 +10119,11 @@ mod tests {
             None,
             None,
             vec![
-                Ok(completed(handle, &[("ID", "FIXED")], &[vec![Some("1")], vec![Some("2")]])),
+                Ok(completed(
+                    handle,
+                    &[("ID", "FIXED")],
+                    &[vec![Some("1")], vec![Some("2")]],
+                )),
                 Ok(capped_prefix(handle)?),
                 Ok(inconsistent),
             ],
@@ -11814,7 +11947,10 @@ mod tests {
             acknowledged: false,
             detail: "unconfirmed".to_owned(),
         });
-        assert_eq!(observer.facts.statement_handle.as_deref(), Some("01b2-handle"));
+        assert_eq!(
+            observer.facts.statement_handle.as_deref(),
+            Some("01b2-handle")
+        );
         let child = terminal_run_json(&observer.facts);
         assert_eq!(child["remote_cancel"]["statement_handle"], "child-handle");
         assert_eq!(child["remote_cancel"]["acknowledged"], false);
@@ -11846,23 +11982,38 @@ mod tests {
 
     #[test]
     fn only_the_entered_submission_can_claim_a_terminal_provider_handle() {
-        use franken_snowflake_core::error::{ProviderStatementFailure, ProviderFailureStatus};
-        let mut error = SnowflakeError::new(SnowflakeErrorCode::StatementFailed, "compilation failed");
+        use franken_snowflake_core::error::{ProviderFailureStatus, ProviderStatementFailure};
+        let mut error =
+            SnowflakeError::new(SnowflakeErrorCode::StatementFailed, "compilation failed");
         error.provider_failure = Some(Box::new(ProviderStatementFailure {
-            status: ProviderFailureStatus::Failed, provider_code: Some("001003".into()),
-            sql_state: Some("42000".into()), statement_handle: Some("validated".into()),
+            status: ProviderFailureStatus::Failed,
+            provider_code: Some("001003".into()),
+            sql_state: Some("42000".into()),
+            statement_handle: Some("validated".into()),
         }));
         let mut run = RunFacts::default();
-        assert_eq!(terminal_submission(&mut run, &error)["submission_status"], "not_started");
+        assert_eq!(
+            terminal_submission(&mut run, &error)["submission_status"],
+            "not_started"
+        );
         assert!(run.statement_handle.is_none());
         run.sql_api_request_id = Some("submitted-request".into());
-        assert_eq!(terminal_submission(&mut run, &error)["submission_status"], "accepted");
+        assert_eq!(
+            terminal_submission(&mut run, &error)["submission_status"],
+            "accepted"
+        );
         assert_eq!(run.statement_handle.as_deref(), Some("validated"));
         error.provider_failure.as_mut().unwrap().statement_handle = None;
         run.statement_handle = None;
-        assert_eq!(terminal_submission(&mut run, &error)["submission_status"], "terminal_response");
+        assert_eq!(
+            terminal_submission(&mut run, &error)["submission_status"],
+            "terminal_response"
+        );
         let unknown = SnowflakeError::new(SnowflakeErrorCode::StatementFailed, "transport error");
-        assert_eq!(terminal_submission(&mut run, &unknown)["submission_status"], "unconfirmed");
+        assert_eq!(
+            terminal_submission(&mut run, &unknown)["submission_status"],
+            "unconfirmed"
+        );
     }
 
     #[test]

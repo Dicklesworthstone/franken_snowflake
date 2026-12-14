@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
     CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetKind, DatasetManifest, DtypeClass,
-    ObjectRef, PrimaryKey, RightsClass,
+    ForeignKey, ObjectRef, PrimaryKey, RightsClass,
 };
 
 /// Contract version for catalog diff JSON outputs.
@@ -79,6 +79,10 @@ pub struct DatasetDiff {
     /// Changes to the declared key, including ordered columns and constraint name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_key: Option<ValueChange<Option<PrimaryKey>>>,
+    /// Changes to declared foreign keys, including exact targets and ordered
+    /// column pairs. Compared only with complete imported-key evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_keys: Option<ValueChange<Vec<ForeignKey>>>,
     /// Approximate row count change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx_row_count: Option<MetricChange<u64>>,
@@ -281,6 +285,13 @@ fn covers_relation(
     relation: &CatalogRelation,
     possible_views: &BTreeSet<(&str, &str, &str)>,
 ) -> bool {
+    if let CatalogRelation::ForeignKey { from, .. } = relation
+        && covers_imported_keys(snapshot, from)
+    {
+        // SHOW names both endpoints directly, so its complete inventory can
+        // establish absence even when the constraint-name join could not.
+        return true;
+    }
     if let CatalogRelation::StageUsesFileFormat { stage, .. } = relation {
         // An inventory listing alone says nothing about a stage's file format.
         // Only a complete descriptor or proved removal of the stage can establish
@@ -542,6 +553,32 @@ fn primary_key_index(snapshot: &CatalogSnapshot) -> BTreeMap<&ObjectRef, &Primar
         .collect()
 }
 
+fn foreign_key_index(snapshot: &CatalogSnapshot) -> BTreeMap<&ObjectRef, Vec<&ForeignKey>> {
+    let mut by_owner = BTreeMap::<_, Vec<_>>::new();
+    for key in &snapshot.foreign_keys {
+        by_owner.entry(&key.from).or_default().push(key);
+    }
+    for keys in by_owner.values_mut() {
+        keys.sort();
+    }
+    by_owner
+}
+
+fn covers_imported_keys(snapshot: &CatalogSnapshot, owner: &ObjectRef) -> bool {
+    snapshot.relations_discovered
+        && snapshot.foreign_key_inventory_complete
+        && snapshot.discovery_scope.is_some()
+        && covers(snapshot, &owner.database, &owner.schema, &owner.name)
+        && !snapshot.gaps.iter().any(|gap| {
+            gap.source.eq_ignore_ascii_case("imported_keys")
+                || gap.source.eq_ignore_ascii_case("relations")
+        })
+}
+
+fn same_foreign_key_mapping(old: &ForeignKey, new: &ForeignKey) -> bool {
+    old.from == new.from && old.to == new.to && old.columns == new.columns
+}
+
 fn columns_by_dataset<'a>(
     snapshot: &'a CatalogSnapshot,
     common_ids: impl Iterator<Item = &'a str>,
@@ -577,6 +614,8 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
 
     let base_keys = primary_key_index(base);
     let target_keys = primary_key_index(target);
+    let base_foreign_keys = foreign_key_index(base);
+    let target_foreign_keys = foreign_key_index(target);
     let mut datasets_added = Vec::new();
     let mut datasets_removed = Vec::new();
     let mut datasets_modified = Vec::new();
@@ -847,9 +886,43 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                     unverified_differences += 1;
                 }
             }
+            let old_foreign_keys = base_foreign_keys
+                .get(&object)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let new_foreign_keys = target_foreign_keys
+                .get(&object)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut foreign_keys = None;
+            if old_foreign_keys != new_foreign_keys {
+                let verified = [base, target]
+                    .iter()
+                    .all(|snapshot| covers_imported_keys(snapshot, &object));
+                let only_missing_names = old_foreign_keys.len() == new_foreign_keys.len()
+                    && old_foreign_keys
+                        .iter()
+                        .zip(new_foreign_keys)
+                        .all(|(old, new)| {
+                            same_foreign_key_mapping(old, new)
+                                && old.constraint == new.constraint
+                                && (old.referenced_constraint == new.referenced_constraint
+                                    || old.referenced_constraint.is_none()
+                                    || new.referenced_constraint.is_none())
+                        });
+                if verified && !only_missing_names {
+                    foreign_keys = Some(ValueChange {
+                        old: old_foreign_keys.iter().map(|key| (**key).clone()).collect(),
+                        new: new_foreign_keys.iter().map(|key| (**key).clone()).collect(),
+                    });
+                } else {
+                    unverified_differences += 1;
+                }
+            }
 
             let has_dataset_changes = kind.is_some()
                 || primary_key.is_some()
+                || foreign_keys.is_some()
                 || !cols_added.is_empty()
                 || !cols_removed.is_empty()
                 || !cols_modified.is_empty()
@@ -864,8 +937,15 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                 let key_breaks = primary_key.is_some()
                     && old_key
                         .is_some_and(|old| new_key.is_none_or(|new| new.columns != old.columns));
+                let foreign_key_breaks = foreign_keys.is_some()
+                    && old_foreign_keys.iter().any(|old| {
+                        !new_foreign_keys
+                            .iter()
+                            .any(|new| same_foreign_key_mapping(old, new))
+                    });
                 let is_breaking = kind.is_some()
                     || key_breaks
+                    || foreign_key_breaks
                     || !cols_removed.is_empty()
                     || cols_modified.iter().any(|c| c.is_breaking);
                 total_columns_added += cols_added.len();
@@ -880,6 +960,7 @@ pub fn diff_snapshots(base: &CatalogSnapshot, target: &CatalogSnapshot) -> Catal
                     is_breaking,
                     kind,
                     primary_key,
+                    foreign_keys,
                     approx_row_count,
                     bytes,
                     description,
@@ -994,6 +1075,134 @@ mod tests {
             provenance: dummy_provenance("snap-1"),
             fields: vec![],
         }
+    }
+
+    #[test]
+    fn foreign_key_mapping_drift_preserves_composites_and_requires_coverage() {
+        use crate::model::{
+            CatalogDiscoveryScope, DiscoveryGap, DiscoveryGapKind, ForeignKeyColumnPair,
+        };
+
+        let mut base = CatalogSnapshot::empty(dummy_provenance("base"));
+        base.datasets.push(dummy_dataset("orders", None));
+        base.discovery_scope = Some(CatalogDiscoveryScope {
+            database: Some("ANALYTICS".into()),
+            schema: Some("PUBLIC".into()),
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        base.relations_discovered = true;
+        base.foreign_key_inventory_complete = true;
+        let key = ForeignKey {
+            from: ObjectRef::new("ANALYTICS", "PUBLIC", "ORDERS"),
+            to: ObjectRef::new("Other.DB", "Public", "Customer"),
+            constraint: "FK_CUSTOMER".into(),
+            columns: vec![
+                ForeignKeyColumnPair {
+                    from_column: "tenant".into(),
+                    to_column: "TENANT".into(),
+                },
+                ForeignKeyColumnPair {
+                    from_column: "customer_id".into(),
+                    to_column: "ID".into(),
+                },
+            ],
+            referenced_constraint: Some("PK_CUSTOMER".into()),
+        };
+        let mut keyed = base.clone();
+        keyed.foreign_keys.push(key.clone());
+        let added = keyed.diff_from(&base);
+        assert!(added.has_changes() && !added.is_breaking());
+        assert_eq!(
+            added.datasets_modified[0].foreign_keys,
+            Some(ValueChange {
+                old: vec![],
+                new: vec![key.clone()],
+            })
+        );
+        assert!(base.diff_from(&keyed).is_breaking());
+        for change in ["column", "order", "database", "case"] {
+            let mut changed = keyed.clone();
+            match change {
+                "column" => changed.foreign_keys[0].columns[1].to_column = "LEGACY_ID".into(),
+                "order" => changed.foreign_keys[0].columns.reverse(),
+                "database" => changed.foreign_keys[0].to.database = "ANALYTICS".into(),
+                "case" => changed.foreign_keys[0].to.schema = "PUBLIC".into(),
+                _ => unreachable!(),
+            }
+            let diff = changed.diff_from(&keyed);
+            assert!(diff.is_breaking(), "{change}");
+            assert!(diff.datasets_modified[0].foreign_keys.is_some());
+        }
+        let mut renamed = keyed.clone();
+        renamed.foreign_keys[0].constraint = "Renamed FK".into();
+        let rename = renamed.diff_from(&keyed);
+        assert!(rename.has_changes() && !rename.is_breaking());
+
+        let mut incomplete = base.clone();
+        incomplete.foreign_key_inventory_complete = false;
+        let mut other_scope = base.clone();
+        other_scope.discovery_scope.as_mut().expect("scope").schema = Some("public".into());
+        let mut gapped = base.clone();
+        gapped.gaps.push(DiscoveryGap {
+            source: "imported_keys".into(),
+            kind: DiscoveryGapKind::Truncated,
+            detail: "incomplete source".into(),
+        });
+        for unknown in [incomplete, other_scope, gapped] {
+            for diff in [unknown.diff_from(&keyed), keyed.diff_from(&unknown)] {
+                assert_eq!(diff.summary.unverified_differences, 1);
+                assert!(diff.datasets_modified.is_empty());
+                assert!(!diff.has_changes() && !diff.is_breaking());
+            }
+        }
+        let mut unnamed = keyed.clone();
+        unnamed.foreign_keys[0].referenced_constraint = None;
+        let diff = unnamed.diff_from(&keyed);
+        assert_eq!(diff.summary.unverified_differences, 1);
+        assert!(!diff.has_changes());
+
+        let mut legacy = serde_json::to_value(&added.datasets_modified[0]).expect("serialize");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("foreign_keys");
+        let legacy: DatasetDiff = serde_json::from_value(legacy).expect("legacy diff");
+        assert!(legacy.foreign_keys.is_none());
+    }
+
+    #[test]
+    fn complete_imported_key_inventory_proves_table_edge_removal_without_constraint_join() {
+        use crate::model::{CatalogDiscoveryScope, DiscoveryGap, DiscoveryGapKind};
+
+        let mut old = CatalogSnapshot::empty(dummy_provenance("old"));
+        old.relations_discovered = true;
+        old.discovery_scope = Some(CatalogDiscoveryScope {
+            database: Some("DB".into()),
+            schema: Some("PUBLIC".into()),
+            object: None,
+            tables_complete: true,
+            columns_complete: Some(true),
+        });
+        old.foreign_key_inventory_complete = true;
+        old.relations.push(CatalogRelation::ForeignKey {
+            from: ObjectRef::new("DB", "PUBLIC", "ORDERS"),
+            to: ObjectRef::new("Other.DB", "Public", "CUSTOMERS"),
+            constraint: "FK".into(),
+        });
+        let mut target = old.clone();
+        target.relations.clear();
+        target.gaps.push(DiscoveryGap {
+            source: "table_constraints".into(),
+            kind: DiscoveryGapKind::Failed,
+            detail: "optional fallback source unavailable".into(),
+        });
+        assert_eq!(target.diff_from(&old).relations_removed, old.relations);
+        target.foreign_key_inventory_complete = false;
+        let diff = target.diff_from(&old);
+        assert!(diff.relations_removed.is_empty());
+        assert_eq!(diff.summary.unverified_differences, 1);
     }
 
     fn dummy_column(

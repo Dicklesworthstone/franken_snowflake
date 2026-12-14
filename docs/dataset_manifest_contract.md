@@ -26,14 +26,25 @@ never serializes secrets.
 
 2. Collect raw catalog rows.
    `INFORMATION_SCHEMA.TABLES` and `COLUMNS` give the objects, comments, and
-   row/byte hints. The relation pass then reads `SHOW PRIMARY KEYS`,
-   `TABLE_CONSTRAINTS` + `REFERENTIAL_CONSTRAINTS` (table-level foreign keys),
+   row/byte hints. The relation pass then reads `SHOW PRIMARY KEYS` and
+   `SHOW IMPORTED KEYS` (ordered foreign-key column pairs, including referenced
+   tables outside the scanned database), plus `TABLE_CONSTRAINTS` and
+   `REFERENTIAL_CONSTRAINTS` as a table-level fallback,
    `STAGES`, `FILE_FORMATS`, `EXTERNAL_TABLES`, and `GET_OBJECT_REFERENCES`
    per view (bounded). Tags come from `SNOWFLAKE.ACCOUNT_USAGE.TAG_REFERENCES`
    only on request (`--tags`), since it needs the `GOVERNANCE_VIEWER` role and
    lags up to two hours. A source the role cannot read is recorded as a gap
    (`failed`, `skipped`, `truncated`, or `unresolved`) in the snapshot, never
    as an empty result.
+
+   `foreign_keys` stores each declaring table, referenced table, constraint,
+   and ordered `from_column`/`to_column` pairs. The separate
+   `foreign_key_inventory_complete` flag records whether imported-key discovery
+   completed for the scanned scope. It does not claim that every incoming key
+   in other databases was inspected. Older snapshots omit both fields and
+   remain readable, with completeness treated as unknown. Current catalog views
+   retain mappings only from the current scan of their declaring table, and
+   discard references contradicted by a newer complete table listing.
 
 3. Normalize object identity.
    Every discovered object is assigned a stable, fully-qualified identity:

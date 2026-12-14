@@ -973,7 +973,6 @@ fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
     assert_passive_wire(&server.seen());
 }
 
-
 /// Explicit pages expose only the requested slice and continue against the
 /// same handle. Each invocation must fetch only its intersecting partitions.
 #[test]
@@ -1017,14 +1016,20 @@ fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
         h.command(server.port, &args)
             .env_remove("FRANKEN_SNOWFLAKE_SOCK_WAREHOUSE")
             .env("FRANKEN_SNOWFLAKE_SOCK_MAX_CREDITS", "invalid")
-            .env("FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS", "invalid")
+            .env(
+                "FRANKEN_SNOWFLAKE_SOCK_STATEMENT_TIMEOUT_SECONDS",
+                "invalid",
+            )
             .output()
             .expect("fetch middle page"),
     );
     assert_eq!(run.exit, 0, "{}", run.context());
     assert_passive_handle_contract(&run, "fetch", HANDLE);
     assert_eq!(run.envelope["data_source"], "live");
-    assert_eq!(run.envelope["data"]["rows"], serde_json::json!([["4", "delta"]]));
+    assert_eq!(
+        run.envelope["data"]["rows"],
+        serde_json::json!([["4", "delta"]])
+    );
     assert_eq!(run.envelope["data"]["row_encoding"], "jsonv2.wire");
     assert_eq!(run.envelope["data"]["truncated"], true);
     assert_eq!(run.envelope["data"]["fetched_rows"], 4);
@@ -1048,7 +1053,10 @@ fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
         "observed_completed",
         "completed",
     );
-    assert_eq!(receipt["extra"]["details"]["page"], run.envelope["data"]["page"]);
+    assert_eq!(
+        receipt["extra"]["details"]["page"],
+        run.envelope["data"]["page"]
+    );
     assert_eq!(receipt["result_completeness"]["returned_rows"], 1);
     assert_eq!(receipt["result_completeness"]["fetched_rows"], 4);
     assert_eq!(receipt["result_completeness"]["partitions_fetched"], 2);
@@ -1058,7 +1066,11 @@ fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
     assert!(seen[0].is_poll_of(HANDLE));
     assert_eq!(seen[1].query("partition"), Some("1"));
     assert_passive_wire(&seen);
-    assert!(!run.envelope["warnings"].to_string().contains("rows are a prefix"));
+    assert!(
+        !run.envelope["warnings"]
+            .to_string()
+            .contains("rows are a prefix")
+    );
     assert!(!run.envelope["warnings"].to_string().contains("COPY INTO"));
 
     let continuation = run.envelope["safe_next_commands"][0]
@@ -1075,10 +1087,16 @@ fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
     let last = h.run(server.port, &next_args);
     assert_eq!(last.exit, 0, "{}", last.context());
     assert_passive_handle_contract(&last, "fetch", HANDLE);
-    assert_eq!(last.envelope["data"]["rows"], serde_json::json!([["5", "epsilon"]]));
+    assert_eq!(
+        last.envelope["data"]["rows"],
+        serde_json::json!([["5", "epsilon"]])
+    );
     assert_eq!(last.envelope["data"]["fetched_rows"], 3);
     assert_eq!(last.envelope["data"]["partitions_fetched"], 2);
-    assert_eq!(last.envelope["data"]["truncated"], true, "earlier rows are omitted");
+    assert_eq!(
+        last.envelope["data"]["truncated"], true,
+        "earlier rows are omitted"
+    );
     assert_eq!(
         last.envelope["data"]["page"],
         serde_json::json!({
@@ -1094,7 +1112,10 @@ fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
         "observed_completed",
         "completed",
     );
-    assert_eq!(receipt["extra"]["details"]["page"], last.envelope["data"]["page"]);
+    assert_eq!(
+        receipt["extra"]["details"]["page"],
+        last.envelope["data"]["page"]
+    );
     assert_eq!(receipt["result_completeness"]["fetched_rows"], 3);
     assert!(
         last.envelope["safe_next_commands"]
@@ -1106,7 +1127,11 @@ fn query_fetch_pages_skip_prefix_partitions_and_preserve_continuation() {
     let seen = server.seen();
     assert_eq!(seen.len(), 4, "{seen:?}");
     assert!(seen[2].is_poll_of(HANDLE));
-    assert_eq!(seen[3].query("partition"), Some("2"), "partition 1 is skipped");
+    assert_eq!(
+        seen[3].query("partition"),
+        Some("2"),
+        "partition 1 is skipped"
+    );
     assert_passive_wire(&seen);
 }
 
@@ -1137,21 +1162,35 @@ fn query_fetch_pages_return_empty_at_or_beyond_end_without_extra_gets() {
         let run = h.run(
             server.port,
             &[
-                "query", "fetch", HANDLE, "--profile", "sock",
-                "--offset", offset, "--limit", "2", "--json",
+                "query",
+                "fetch",
+                HANDLE,
+                "--profile",
+                "sock",
+                "--offset",
+                offset,
+                "--limit",
+                "2",
+                "--json",
             ],
         );
         assert_eq!(run.exit, 0, "{}", run.context());
         assert_passive_handle_contract(&run, "fetch", HANDLE);
         let page = &run.envelope["data"]["page"];
-        assert_eq!(page["offset"], offset.parse::<u64>().expect("fixture offset"));
+        assert_eq!(
+            page["offset"],
+            offset.parse::<u64>().expect("fixture offset")
+        );
         assert_eq!(page["limit"], 2);
         assert_eq!(page["returned_rows"], 0);
         assert_eq!(page["total_rows"], if empty { 0 } else { 5 });
         assert_eq!(page["has_more"], false);
         assert!(page["next_offset"].is_null());
         assert_eq!(run.envelope["data"]["rows"], serde_json::json!([]));
-        assert_eq!(run.envelope["data"]["fetched_rows"], if empty { 0 } else { 2 });
+        assert_eq!(
+            run.envelope["data"]["fetched_rows"],
+            if empty { 0 } else { 2 }
+        );
         assert_eq!(run.envelope["data"]["truncated"], !empty);
         let receipt = assert_observation_receipt(
             &h,
@@ -1196,8 +1235,16 @@ fn query_fetch_page_completeness_uses_rows_not_unneeded_empty_partitions() {
     let run = h.run(
         server.port,
         &[
-            "query", "fetch", HANDLE, "--profile", "sock",
-            "--offset", "0", "--limit", "2", "--json",
+            "query",
+            "fetch",
+            HANDLE,
+            "--profile",
+            "sock",
+            "--offset",
+            "0",
+            "--limit",
+            "2",
+            "--json",
         ],
     );
     assert_eq!(run.exit, 0, "{}", run.context());
@@ -1237,13 +1284,26 @@ fn query_fetch_page_refuses_a_batch_parent_without_fetching_children() {
     let run = h.run(
         server.port,
         &[
-            "query", "fetch", PARENT, "--profile", "sock",
-            "--offset", "0", "--limit", "1", "--json",
+            "query",
+            "fetch",
+            PARENT,
+            "--profile",
+            "sock",
+            "--offset",
+            "0",
+            "--limit",
+            "1",
+            "--json",
         ],
     );
     assert_eq!(run.exit, 64, "{}", run.context());
     assert_eq!(run.envelope["error"]["code"], "FSNOW-1002");
-    assert!(run.envelope["error"]["message"].as_str().expect("message").contains("child"));
+    assert!(
+        run.envelope["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("child")
+    );
     assert_passive_handle_contract(&run, "fetch", PARENT);
     let seen = server.seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
@@ -4900,6 +4960,25 @@ fn catalog_navigation_pages_without_a_warehouse_and_reaches_a_quoted_scan_scope(
                 &[],
             );
         }
+        if sql.starts_with("SHOW IMPORTED KEYS") {
+            return result_set(
+                HANDLE,
+                &[
+                    text("pk_database_name"),
+                    text("pk_schema_name"),
+                    text("pk_table_name"),
+                    text("pk_column_name"),
+                    text("fk_database_name"),
+                    text("fk_schema_name"),
+                    text("fk_table_name"),
+                    text("fk_column_name"),
+                    ("key_sequence", "FIXED", Some(38), Some(0)),
+                    text("fk_name"),
+                    text("pk_name"),
+                ],
+                &[],
+            );
+        }
         if sql.contains("INFORMATION_SCHEMA.TABLE_CONSTRAINTS") {
             return result_set(
                 HANDLE,
@@ -5338,6 +5417,25 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
                 ]],
             );
         }
+        if statement.starts_with("SHOW IMPORTED KEYS") {
+            return result_set(
+                RELATION,
+                &[
+                    text("pk_database_name"),
+                    text("pk_schema_name"),
+                    text("pk_table_name"),
+                    text("pk_column_name"),
+                    text("fk_database_name"),
+                    text("fk_schema_name"),
+                    text("fk_table_name"),
+                    text("fk_column_name"),
+                    ("key_sequence", "FIXED", Some(38), Some(0)),
+                    text("fk_name"),
+                    text("pk_name"),
+                ],
+                &[],
+            );
+        }
         if statement.contains("GET_OBJECT_REFERENCES") {
             return result_set(
                 RELATION,
@@ -5488,11 +5586,11 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
         .as_str()
         .expect("dataset id")
         .to_owned();
-    // TABLES, COLUMNS, then the relation pass: SHOW PRIMARY KEYS, the two
+    // TABLES, COLUMNS, then the relation pass: both SHOW key listings, the two
     // constraint views, STAGES, FILE_FORMATS, and one GET_OBJECT_REFERENCES
     // for the view (no external table, tags not requested).
     let discovery: Vec<Seen> = server.seen();
-    assert_eq!(discovery.len(), 8, "{discovery:?}");
+    assert_eq!(discovery.len(), 9, "{discovery:?}");
     for statement in &discovery {
         let body = statement.body_json();
         let sql = body["statement"].as_str().unwrap_or_default();
@@ -5501,7 +5599,14 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
             "filters are bound, never interpolated: {sql}"
         );
         if sql.starts_with("SHOW") {
-            assert_eq!(sql, r#"SHOW PRIMARY KEYS IN SCHEMA "DB"."PUBLIC""#);
+            assert!(
+                matches!(
+                    sql,
+                    r#"SHOW PRIMARY KEYS IN SCHEMA "DB"."PUBLIC""#
+                        | r#"SHOW IMPORTED KEYS IN SCHEMA "DB"."PUBLIC""#
+                ),
+                "{sql}"
+            );
         } else if sql.contains("GET_OBJECT_REFERENCES") {
             assert_eq!(body["bindings"]["3"]["value"], "\"EVENTS_DAILY\"", "{body}");
         } else {
@@ -5511,7 +5616,7 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
 
     let inspect = h.run(server.port, &["dataset", "inspect", &dataset_id, "--json"]);
     assert_eq!(inspect.exit, 0, "{}", inspect.context());
-    assert_eq!(server.seen().len(), 8, "inspect is offline");
+    assert_eq!(server.seen().len(), 9, "inspect is offline");
 
     let query = h.run(
         server.port,
@@ -5527,8 +5632,8 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
     );
     assert_eq!(query.exit, 0, "{}", query.context());
     let seen = server.seen();
-    assert_eq!(seen.len(), 9, "{seen:?}");
-    let submitted = seen[8].body_json();
+    assert_eq!(seen.len(), 10, "{seen:?}");
+    let submitted = seen[9].body_json();
     let sql = submitted["statement"].as_str().unwrap_or_default();
     assert!(sql.contains("EVENTS"), "{sql}");
     assert_eq!(
@@ -5585,7 +5690,7 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
             );
             assert_eq!(
                 server.seen().len(),
-                9,
+                10,
                 "changed catalog target must not submit"
             );
             assert!(
@@ -5733,7 +5838,11 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
         &["catalog", "search", "sock", "ledger", "--json"],
     );
     assert_eq!(ledger.envelope["data"]["count"], 1, "{}", ledger.context());
-    assert_eq!(server.seen().len(), 9, "graph verbs and search are offline");
+    assert_eq!(
+        server.seen().len(),
+        10,
+        "graph verbs and search are offline"
+    );
 
     // Rescanning under the new role repairs its source binding. Tags the role
     // cannot read still yield partial_success with a warning naming the source.
@@ -6939,7 +7048,10 @@ fn dataset_having_matches_the_offline_plan_and_refuses_source_only_columns() {
         if request.is_submit() {
             return result_set(
                 HANDLE,
-                &[("ENTITY_ID", "TEXT", None, None), ("n", "FIXED", Some(38), Some(0))],
+                &[
+                    ("ENTITY_ID", "TEXT", None, None),
+                    ("n", "FIXED", Some(38), Some(0)),
+                ],
                 &[vec![Some("A"), Some("2")]],
             );
         }
@@ -6950,9 +7062,19 @@ fn dataset_having_matches_the_offline_plan_and_refuses_source_only_columns() {
     let before = server.seen().len();
     let summary = r#"{"group_by":["ENTITY_ID"],"metrics":[{"op":"count","as":"n"}],"having":{"column":"n","op":"gte","value":2}}"#;
     let mut args = [
-        "query", "plan", "--dataset", &dataset, "--from", "2024-01-01",
-        "--summarize", summary, "--order-by", r#"[{"column":"n","direction":"desc"}]"#,
-        "--limit", "4", "--json",
+        "query",
+        "plan",
+        "--dataset",
+        &dataset,
+        "--from",
+        "2024-01-01",
+        "--summarize",
+        summary,
+        "--order-by",
+        r#"[{"column":"n","direction":"desc"}]"#,
+        "--limit",
+        "4",
+        "--json",
     ];
     let plan = h.run(server.port, &args);
     assert_eq!(plan.exit, 0, "{}", plan.context());
@@ -6969,7 +7091,10 @@ fn dataset_having_matches_the_offline_plan_and_refuses_source_only_columns() {
     assert!(body["statement"].as_str().is_some_and(|sql| sql.ends_with(
         r#"WHERE "EVENT_DATE" >= ? GROUP BY "ENTITY_ID" HAVING COUNT(*) >= ? ORDER BY 2 DESC NULLS LAST LIMIT ?"#
     )));
-    assert_eq!(body["bindings"]["2"], serde_json::json!({"type":"FIXED","value":"2"}));
+    assert_eq!(
+        body["bindings"]["2"],
+        serde_json::json!({"type":"FIXED","value":"2"})
+    );
     assert_eq!(body["bindings"]["3"]["value"], "4");
 
     // AMOUNT is in the source table but is neither grouped nor a metric alias.
@@ -6978,7 +7103,12 @@ fn dataset_having_matches_the_offline_plan_and_refuses_source_only_columns() {
         args[1] = operation;
         let refused = h.run(server.port, &args);
         assert_ne!(refused.exit, 0, "{}", refused.context());
-        assert!(refused.envelope.to_string().contains("FSNOW_COLUMN_UNKNOWN"));
+        assert!(
+            refused
+                .envelope
+                .to_string()
+                .contains("FSNOW_COLUMN_UNKNOWN")
+        );
         assert_eq!(server.seen().len(), before + 1);
     }
 }
@@ -7470,13 +7600,25 @@ fn dataset_export_probes_overflow_and_refuses_invalid_requests_before_submit() {
         );
         let context = &refused.envelope["data"]["dataset"];
         assert_eq!(context["dataset_id"], dataset_id);
-        assert_eq!(context["guardrails"]["result_byte_cap_scope"], "statement_result");
-        assert!(context["plan_id"].as_str().is_some_and(|id| id.starts_with("plan:")));
+        assert_eq!(
+            context["guardrails"]["result_byte_cap_scope"],
+            "statement_result"
+        );
+        assert!(
+            context["plan_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("plan:"))
+        );
         assert!(context.get("bindings").is_none());
-        let receipt = refused.envelope["receipt_hash"].as_str().expect("failed export receipt");
+        let receipt = refused.envelope["receipt_hash"]
+            .as_str()
+            .expect("failed export receipt");
         let shown = h.run(server.port, &["receipt", "show", receipt, "--json"]);
         assert_eq!(shown.exit, 0, "{}", shown.context());
-        assert_eq!(&shown.envelope["data"]["receipt"]["extra"]["dataset"], context);
+        assert_eq!(
+            &shown.envelope["data"]["receipt"]["extra"]["dataset"],
+            context
+        );
         let seen = server.seen();
         let submits: Vec<&Seen> = seen[before..]
             .iter()

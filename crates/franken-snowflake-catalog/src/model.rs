@@ -47,6 +47,10 @@ pub struct CatalogSnapshot {
     /// contiguous column positions. Older scans lack this evidence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary_key_inventory_complete: bool,
+    /// A complete SHOW IMPORTED KEYS result with exact endpoint identities and
+    /// validated composite-column ordering. Older scans lack this evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign_key_inventory_complete: bool,
     /// Every STAGES partition and row arrived with an unambiguous object
     /// identity. Legacy snapshots omit this proof and cannot establish absence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -71,6 +75,11 @@ pub struct CatalogSnapshot {
     /// Primary keys, columns in key order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primary_keys: Vec<PrimaryKey>,
+    /// Declared foreign keys with ordered child-to-parent column mappings.
+    /// These complement the table-level relations; an empty collection without
+    /// `foreign_key_inventory_complete` means the mappings were not established.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_keys: Vec<ForeignKey>,
     /// Named stages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageEntry>,
@@ -100,12 +109,14 @@ impl CatalogSnapshot {
             relations_discovered: false,
             dataset_kinds_complete: false,
             primary_key_inventory_complete: false,
+            foreign_key_inventory_complete: false,
             stage_inventory_complete: false,
             file_format_inventory_complete: false,
             view_references_checked: BTreeSet::new(),
             stage_formats_checked: Vec::new(),
             relations: Vec::new(),
             primary_keys: Vec::new(),
+            foreign_keys: Vec::new(),
             stages: Vec::new(),
             file_formats: Vec::new(),
             tags: Vec::new(),
@@ -219,8 +230,9 @@ pub enum CatalogRelation {
         source_type: Option<String>,
     },
     /// A foreign key of `from` referencing the primary or unique key of `to`.
-    /// Table level: Snowflake's documented metadata views do not map key
-    /// columns.
+    /// The table-level edge remains available when only Information Schema
+    /// constraints were discovered. Exact column pairs, when available from
+    /// SHOW IMPORTED KEYS, live in [`CatalogSnapshot::foreign_keys`].
     ForeignKey {
         /// The table declaring the foreign key.
         from: ObjectRef,
@@ -262,6 +274,32 @@ pub struct PrimaryKey {
     /// Constraint name, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+}
+
+/// A declared foreign key. Discovery describes the constraint, not whether
+/// existing rows satisfy it or whether Snowflake enforces it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ForeignKey {
+    /// The table declaring the foreign key, with exact catalog spelling.
+    pub from: ObjectRef,
+    /// The referenced table, which may live in a different database.
+    pub to: ObjectRef,
+    /// Foreign key constraint name. Names are scoped to the declaring table.
+    pub constraint: String,
+    /// Child-to-parent pairs in the declared key sequence, starting at one.
+    pub columns: Vec<ForeignKeyColumnPair>,
+    /// Referenced key's name when the metadata source supplied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_constraint: Option<String>,
+}
+
+/// One position in a foreign key's ordered column mapping.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ForeignKeyColumnPair {
+    /// Column of the declaring (child) table.
+    pub from_column: String,
+    /// Column of the referenced (parent) table.
+    pub to_column: String,
 }
 
 /// A named stage.

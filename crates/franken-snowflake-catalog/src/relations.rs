@@ -19,6 +19,14 @@
 //!   view maps key columns, so foreign keys are table level, and constraint
 //!   names are not unique (the documented example shows one system-generated
 //!   name on two tables), so an ambiguous name is reported, not guessed.
+//! - `SHOW IMPORTED KEYS` supplies exact child/parent identities and ordered
+//!   column pairs, including targets outside the scanned database. Command and
+//!   10,000-row bound: https://docs.snowflake.com/en/developer-guide/sqlalchemy/sqlalchemy-reflection
+//!   (consulted 2026-12-14). Output labels and `key_sequence` ordering verified
+//!   read-only against Snowflake's official SQLAlchemy dialect, not copied:
+//!   https://github.com/snowflakedb/snowflake-sqlalchemy/blob/main/src/snowflake/sqlalchemy/snowdialect.py
+//!   (consulted 2026-12-14). The independent decoder below keeps exact names and
+//!   groups by owner plus constraint; a constraint name alone is not an identity.
 //! - `INFORMATION_SCHEMA.STAGES`, `FILE_FORMATS` and `EXTERNAL_TABLES`
 //!   (sql-reference/info-schema/...): an external table's `LOCATION` and
 //!   `FILE_FORMAT_NAME` name its stage and format.
@@ -43,7 +51,7 @@ use crate::discovery::{
 };
 use crate::model::{
     CatalogRelation, CatalogSnapshot, DatasetKind, DiscoveryGap, DiscoveryGapKind, FileFormatEntry,
-    ObjectRef, PrimaryKey, StageEntry, TagAssignment,
+    ForeignKey, ForeignKeyColumnPair, ObjectRef, PrimaryKey, StageEntry, TagAssignment,
 };
 use crate::planner::quote_identifier;
 
@@ -59,6 +67,8 @@ pub const MAX_VIEW_REFERENCE_LIMIT: usize = 500;
 pub enum RelationSource {
     /// `SHOW PRIMARY KEYS`.
     PrimaryKeys,
+    /// `SHOW IMPORTED KEYS`, including ordered child/parent column pairs.
+    ImportedKeys,
     /// `INFORMATION_SCHEMA.TABLE_CONSTRAINTS`.
     TableConstraints,
     /// `INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS`.
@@ -81,6 +91,7 @@ impl RelationSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PrimaryKeys => "primary_keys",
+            Self::ImportedKeys => "imported_keys",
             Self::TableConstraints => "table_constraints",
             Self::ReferentialConstraints => "referential_constraints",
             Self::Stages => "stages",
@@ -97,6 +108,9 @@ impl RelationSource {
         match self {
             Self::PrimaryKeys => {
                 "https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys"
+            }
+            Self::ImportedKeys => {
+                "https://docs.snowflake.com/en/developer-guide/sqlalchemy/sqlalchemy-reflection"
             }
             Self::TableConstraints => {
                 "https://docs.snowflake.com/en/sql-reference/info-schema/table_constraints"
@@ -221,6 +235,23 @@ pub fn plan_relation_discovery(
         RelationSource::PrimaryKeys,
         BuiltStatement {
             sql: format!("SHOW PRIMARY KEYS IN {scope}"),
+            binding_values: Vec::new(),
+        },
+    );
+    let imported_scope = match (schema, input.object.as_deref()) {
+        (Some(schema), Some(object)) => format!(
+            "TABLE {}.{}.{}",
+            quote_identifier(database),
+            quote_identifier(schema),
+            quote_identifier(object)
+        ),
+        _ => scope,
+    };
+    push(
+        &mut plan,
+        RelationSource::ImportedKeys,
+        BuiltStatement {
+            sql: format!("SHOW IMPORTED KEYS IN {imported_scope}"),
             binding_values: Vec::new(),
         },
     );
@@ -365,6 +396,8 @@ pub fn apply_relation_results(
     // A new relation pass cannot reuse descriptor coverage from an older
     // inventory. Omitted or failed follow-up descriptions must remain unknown.
     snapshot.stage_formats_checked.clear();
+    snapshot.foreign_keys.clear();
+    snapshot.foreign_key_inventory_complete = false;
     let mut gaps = plan_gaps;
     let mut rows: BTreeMap<RelationSource, Vec<InformationSchemaRow>> = BTreeMap::new();
     let mut complete = BTreeMap::<RelationSource, bool>::new();
@@ -467,10 +500,45 @@ pub fn apply_relation_results(
         .filter_map(file_format_entry)
         .collect();
 
-    // Uniqueness of a constraint name depends on the *whole* table-constraint
-    // inventory. Truncated referential rows remain independent positive facts,
-    // provided their identities are usable; the join rejects ambiguous targets.
-    if complete.get(&RelationSource::TableConstraints) == Some(&true)
+    let imported_keys_complete = complete.get(&RelationSource::ImportedKeys) == Some(&true)
+        && !gaps.iter().any(|gap| {
+            gap.source
+                .eq_ignore_ascii_case(RelationSource::ImportedKeys.as_str())
+                || gap.source.eq_ignore_ascii_case("relations")
+        });
+    if imported_keys_complete {
+        match imported_keys(
+            source_rows(RelationSource::ImportedKeys),
+            snapshot.discovery_scope.as_ref(),
+        ) {
+            Ok(keys) => {
+                snapshot.foreign_keys = keys;
+                snapshot.foreign_key_inventory_complete = true;
+            }
+            Err(detail) => gaps.push(DiscoveryGap {
+                source: RelationSource::ImportedKeys.as_str().to_owned(),
+                kind: DiscoveryGapKind::Unresolved,
+                detail: detail.to_owned(),
+            }),
+        }
+    }
+    if snapshot.foreign_key_inventory_complete {
+        // This source names both endpoints directly. Do not guess a different
+        // target by joining non-unique names in a separately timed listing.
+        relations.extend(
+            snapshot
+                .foreign_keys
+                .iter()
+                .map(|key| CatalogRelation::ForeignKey {
+                    from: key.from.clone(),
+                    to: key.to.clone(),
+                    constraint: key.constraint.clone(),
+                }),
+        );
+    // The older table-level path remains useful if precise mapping discovery
+    // failed or an older caller did not request it. It never supplies columns.
+    // Its uniqueness proof requires the *whole* table-constraint inventory.
+    } else if complete.get(&RelationSource::TableConstraints) == Some(&true)
         && !gaps.iter().any(|gap| {
             gap.source == RelationSource::ReferentialConstraints.as_str()
                 && gap.kind == DiscoveryGapKind::Unresolved
@@ -665,6 +733,15 @@ fn relation_result_gap(
             "the source did not deliver every reported partition and row",
         ));
     }
+    // SHOW constraint commands do not paginate. At their documented ceiling
+    // the last observed row may be only the start of a composite key; neither
+    // numRows nor a successful SQL API response proves that no rows were cut.
+    if source == RelationSource::ImportedKeys && rows.len() >= 10_000 {
+        return Some(gap(
+            DiscoveryGapKind::Truncated,
+            "SHOW IMPORTED KEYS reached its 10000-row bound; rescan a narrower schema or object to establish complete mappings",
+        ));
+    }
     let required = match source {
         RelationSource::Stages => ["STAGE_CATALOG", "STAGE_SCHEMA", "STAGE_NAME"],
         RelationSource::FileFormats => [
@@ -732,6 +809,18 @@ fn key_relation_schema_gap(
             "KEY_SEQUENCE",
             "CONSTRAINT_NAME",
         ],
+        RelationSource::ImportedKeys => &[
+            "FK_DATABASE_NAME",
+            "FK_SCHEMA_NAME",
+            "FK_TABLE_NAME",
+            "FK_COLUMN_NAME",
+            "PK_DATABASE_NAME",
+            "PK_SCHEMA_NAME",
+            "PK_TABLE_NAME",
+            "PK_COLUMN_NAME",
+            "KEY_SEQUENCE",
+            "FK_NAME",
+        ],
         RelationSource::TableConstraints => &[
             "CONSTRAINT_CATALOG",
             "CONSTRAINT_SCHEMA",
@@ -752,6 +841,18 @@ fn key_relation_schema_gap(
         _ => return None,
     };
     let columns = &completed.result_set.result_set_meta_data.row_type;
+    if source == RelationSource::ImportedKeys {
+        if completed.result_set.is_multi_statement() {
+            return Some("imported-key discovery requires one SHOW result, not a statement batch");
+        }
+        let names: BTreeSet<_> = columns
+            .iter()
+            .map(|column| column.name.to_ascii_uppercase())
+            .collect();
+        if names.len() != columns.len() || names.contains("") {
+            return Some("imported-key metadata contains duplicate or empty column labels");
+        }
+    }
     if !required.iter().all(|name| {
         columns
             .iter()
@@ -931,6 +1032,114 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 struct KeyRows {
     constraint: Option<String>,
     columns: Vec<(u32, String)>,
+}
+
+/// Build precise mappings only from a complete source. A missing trailing row
+/// could otherwise turn any composite foreign key into an incorrect short key.
+/// Names are exact: the same constraint name on two tables is two keys, and a
+/// quoted parent in another database is never rebound to the child's database.
+fn imported_keys(
+    rows: &[InformationSchemaRow],
+    scope: Option<&crate::model::CatalogDiscoveryScope>,
+) -> Result<Vec<ForeignKey>, &'static str> {
+    struct MappingRows {
+        to: ObjectRef,
+        referenced_constraint: Option<String>,
+        columns: BTreeMap<u32, ForeignKeyColumnPair>,
+        from_columns: BTreeSet<String>,
+        to_columns: BTreeSet<String>,
+    }
+    let mut keys = BTreeMap::<(ObjectRef, String), MappingRows>::new();
+    for row in rows {
+        let (
+            Some(from),
+            Some(to),
+            Some(constraint),
+            Some(from_column),
+            Some(to_column),
+            Some(sequence),
+        ) = (
+            object_at(row, "FK_DATABASE_NAME", "FK_SCHEMA_NAME", "FK_TABLE_NAME"),
+            object_at(row, "PK_DATABASE_NAME", "PK_SCHEMA_NAME", "PK_TABLE_NAME"),
+            non_empty(row.get("FK_NAME")),
+            non_empty(row.get("FK_COLUMN_NAME")),
+            non_empty(row.get("PK_COLUMN_NAME")),
+            row.get("KEY_SEQUENCE")
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|position| *position > 0),
+        )
+        else {
+            return Err(
+                "an imported-key row is missing an exact endpoint, constraint, column or positive key sequence",
+            );
+        };
+        if scope.is_some_and(|scope| {
+            scope.database.as_deref().is_some_and(|database| database != from.database)
+                || scope.schema.as_deref().is_some_and(|schema| schema != from.schema)
+                // Without a schema the planned SHOW covers the database, even
+                // when TABLES was filtered to a repeated object name.
+                || (scope.schema.is_some()
+                    && scope.object.as_deref().is_some_and(|object| object != from.name))
+        }) {
+            return Err("an imported-key owner is outside its declared discovery scope");
+        }
+        let referenced_constraint = non_empty(row.get("PK_NAME"));
+        let key = keys
+            .entry((from, constraint.to_owned()))
+            .or_insert_with(|| MappingRows {
+                to: to.clone(),
+                referenced_constraint: referenced_constraint.map(str::to_owned),
+                columns: BTreeMap::new(),
+                from_columns: BTreeSet::new(),
+                to_columns: BTreeSet::new(),
+            });
+        if key.to != to
+            || key
+                .referenced_constraint
+                .as_deref()
+                .zip(referenced_constraint)
+                .is_some_and(|(prior, current)| prior != current)
+        {
+            return Err(
+                "rows for one imported key disagree about its referenced table or constraint",
+            );
+        }
+        if key.referenced_constraint.is_none() {
+            key.referenced_constraint = referenced_constraint.map(str::to_owned);
+        }
+        if key.columns.contains_key(&sequence)
+            || !key.from_columns.insert(from_column.to_owned())
+            || !key.to_columns.insert(to_column.to_owned())
+        {
+            return Err("an imported key repeats a key sequence, child column or parent column");
+        }
+        key.columns.insert(
+            sequence,
+            ForeignKeyColumnPair {
+                from_column: from_column.to_owned(),
+                to_column: to_column.to_owned(),
+            },
+        );
+    }
+    keys.into_iter()
+        .map(|((from, constraint), key)| {
+            if key
+                .columns
+                .keys()
+                .enumerate()
+                .any(|(index, sequence)| usize::try_from(*sequence).ok() != index.checked_add(1))
+            {
+                return Err("an imported key's column positions are not contiguous from one");
+            }
+            Ok(ForeignKey {
+                from,
+                to: key.to,
+                constraint,
+                columns: key.columns.into_values().collect(),
+                referenced_constraint: key.referenced_constraint,
+            })
+        })
+        .collect()
 }
 
 fn primary_keys(rows: &[InformationSchemaRow]) -> Vec<PrimaryKey> {
@@ -1399,7 +1608,246 @@ mod tests {
             .unwrap_or_else(|| panic!("planned {source:?} {view:?}"))
     }
 
-    /// Document-derived rows for every source (column names per the docs
+    mod imported_key_tests {
+        use super::*;
+
+        const HEADERS: &[&str] = &[
+            "pk_database_name",
+            "pk_schema_name",
+            "pk_table_name",
+            "pk_column_name",
+            "fk_database_name",
+            "fk_schema_name",
+            "fk_table_name",
+            "fk_column_name",
+            "key_sequence",
+            "fk_name",
+            "pk_name",
+        ];
+
+        fn row<'a>(
+            owner: &'a str,
+            child: &'a str,
+            parent: &'a str,
+            sequence: &'a str,
+        ) -> Vec<Option<&'a str>> {
+            vec![
+                Some("Other.DB"),
+                Some("Parent.Schema"),
+                Some("Customer"),
+                Some(parent),
+                Some("DB"),
+                Some("PUBLIC"),
+                Some(owner),
+                Some(child),
+                Some(sequence),
+                Some("Shared constraint"),
+                Some("Parent PK"),
+            ]
+        }
+
+        fn apply(result: CompletedStatement) -> CatalogSnapshot {
+            let input = input("DB", "PUBLIC");
+            let mut snapshot = base_snapshot(&input);
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            apply_relation_results(
+                &mut snapshot,
+                vec![],
+                vec![(
+                    statement(&plan, RelationSource::ImportedKeys, None),
+                    RelationOutcome::Completed(result),
+                )],
+            );
+            snapshot
+        }
+
+        #[test]
+        fn imported_key_planning_preserves_exact_scope_and_bounds() {
+            let mut input = input("DB", "PUBLIC");
+            input.database = Some("Case.DB".into());
+            input.schema = Some("Case.Schema".into());
+            input.object = Some("Order\"Items".into());
+            let snapshot = CatalogSnapshot::empty(input.provenance());
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let request = &plan.statements[1];
+            assert_eq!(request.source, RelationSource::ImportedKeys);
+            assert_eq!(
+                request.request.statement,
+                "SHOW IMPORTED KEYS IN TABLE \"Case.DB\".\"Case.Schema\".\"Order\"\"Items\""
+            );
+            assert_eq!(request.request.timeout, Some(60));
+            assert!(request.request.bindings.is_none());
+            input.object = None;
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            assert_eq!(
+                plan.statements[1].request.statement,
+                "SHOW IMPORTED KEYS IN SCHEMA \"Case.DB\".\"Case.Schema\""
+            );
+            input.schema = None;
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            assert_eq!(
+                plan.statements[1].request.statement,
+                "SHOW IMPORTED KEYS IN DATABASE \"Case.DB\""
+            );
+        }
+
+        #[test]
+        fn imported_keys_preserve_composite_pairs_cross_database_and_quoted_owners() {
+            let result = completed(
+                HEADERS,
+                vec![
+                    row("ORDERS", "Customer ID", "ID", "2"),
+                    row("orders", "Other ID", "ID", "1"),
+                    row("ORDERS", "Tenant", "Tenant ID", "1"),
+                ],
+            );
+            let mut reversed = result.clone();
+            reversed.rows.reverse();
+            let snapshot = apply(result);
+            assert_eq!(snapshot.foreign_keys, apply(reversed).foreign_keys);
+            assert!(snapshot.foreign_key_inventory_complete);
+            assert_eq!(snapshot.foreign_keys.len(), 2);
+            let key = &snapshot.foreign_keys[0];
+            assert_eq!(key.from, ObjectRef::new("DB", "PUBLIC", "ORDERS"));
+            assert_eq!(
+                key.to,
+                ObjectRef::new("Other.DB", "Parent.Schema", "Customer")
+            );
+            assert_eq!(
+                key.columns,
+                vec![
+                    ForeignKeyColumnPair {
+                        from_column: "Tenant".into(),
+                        to_column: "Tenant ID".into()
+                    },
+                    ForeignKeyColumnPair {
+                        from_column: "Customer ID".into(),
+                        to_column: "ID".into()
+                    },
+                ]
+            );
+            assert_eq!(key.referenced_constraint.as_deref(), Some("Parent PK"));
+            assert!(snapshot.relations.contains(&CatalogRelation::ForeignKey {
+                from: key.from.clone(),
+                to: key.to.clone(),
+                constraint: key.constraint.clone(),
+            }));
+            assert_eq!(snapshot.foreign_keys[1].from.name, "orders");
+        }
+
+        #[test]
+        fn malformed_imported_key_rows_never_publish_a_short_or_guessed_mapping() {
+            let good = vec![
+                row("ORDERS", "Tenant", "Tenant ID", "1"),
+                row("ORDERS", "Customer ID", "ID", "2"),
+            ];
+            for defect in 0..14 {
+                let mut rows = good.clone();
+                match defect {
+                    0 => rows[1][0] = None,
+                    1 => rows[1][3] = Some(""),
+                    2 => rows[1][4] = Some("Wrong DB"),
+                    3 => rows[1][5] = Some("public"),
+                    4 => rows[1][9] = None,
+                    5 => rows[1][8] = Some("0"),
+                    6 => rows[1][8] = Some("not-a-position"),
+                    7 => rows[1][8] = Some("3"),
+                    8 => rows[1][8] = Some("1"),
+                    9 => rows[1][7] = Some("Tenant"),
+                    10 => rows[1][3] = Some("Tenant ID"),
+                    11 => rows[1][2] = Some("Different parent"),
+                    12 => rows[1][10] = Some("Different PK"),
+                    13 => {
+                        rows.push(rows[0].clone());
+                    }
+                    _ => unreachable!(),
+                }
+                let snapshot = apply(completed(HEADERS, rows));
+                assert!(snapshot.foreign_keys.is_empty(), "defect {defect}");
+                assert!(!snapshot.foreign_key_inventory_complete, "defect {defect}");
+                assert!(
+                    snapshot.gaps.iter().any(|gap| gap.source == "imported_keys"
+                        && gap.kind == DiscoveryGapKind::Unresolved),
+                    "defect {defect}"
+                );
+            }
+        }
+
+        #[test]
+        fn imported_key_layout_and_result_ceiling_cannot_claim_complete_metadata() {
+            for defect in 0..4 {
+                let mut result = completed(HEADERS, vec![row("ORDERS", "ID", "ID", "1")]);
+                match defect {
+                    0 => result.result_set.result_set_meta_data.row_type[0].name = "fk_name".into(),
+                    1 => {
+                        result.result_set.result_set_meta_data.row_type.pop();
+                    }
+                    2 => {
+                        result.rows.pop();
+                    }
+                    3 => result = completed(HEADERS, vec![row("ORDERS", "ID", "ID", "1"); 10_000]),
+                    _ => unreachable!(),
+                }
+                let snapshot = apply(result);
+                assert!(!snapshot.foreign_key_inventory_complete, "defect {defect}");
+                assert!(snapshot.foreign_keys.is_empty());
+                assert!(
+                    snapshot
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.source == "imported_keys")
+                );
+            }
+        }
+
+        #[test]
+        fn imported_keys_accept_missing_optional_names_and_empty_complete_results() {
+            let mut pair = row("ORDERS", "ID", "ID", "1");
+            pair.pop();
+            let snapshot = apply(completed(&HEADERS[..10], vec![pair]));
+            assert!(snapshot.foreign_key_inventory_complete);
+            assert_eq!(snapshot.foreign_keys[0].referenced_constraint, None);
+            let empty = apply(completed(HEADERS, vec![]));
+            assert!(empty.foreign_key_inventory_complete);
+            assert!(empty.foreign_keys.is_empty() && empty.relations.is_empty());
+            let legacy =
+                serde_json::to_value(CatalogSnapshot::empty(input("DB", "PUBLIC").provenance()))
+                    .expect("serialize");
+            assert!(legacy.get("foreign_keys").is_none());
+            assert!(legacy.get("foreign_key_inventory_complete").is_none());
+            let read: CatalogSnapshot =
+                serde_json::from_value(legacy).expect("old snapshot remains readable");
+            assert!(read.foreign_keys.is_empty() && !read.foreign_key_inventory_complete);
+        }
+
+        #[test]
+        fn failed_imported_discovery_keeps_table_edges_without_stale_precise_mappings() {
+            let input = input("DB", "PUBLIC");
+            let mut snapshot = apply(completed(HEADERS, vec![row("ORDERS", "ID", "ID", "1")]));
+            let plan = plan_relation_discovery(&input, &snapshot, RelationOptions::default());
+            let mut outcomes = results(&plan);
+            outcomes.push((
+                statement(&plan, RelationSource::ImportedKeys, None),
+                RelationOutcome::Failed("metadata source unavailable".into()),
+            ));
+            apply_relation_results(&mut snapshot, vec![], outcomes);
+            assert!(!snapshot.foreign_key_inventory_complete);
+            assert!(snapshot.foreign_keys.is_empty());
+            assert!(
+                snapshot
+                    .relations
+                    .iter()
+                    .any(|relation| matches!(relation, CatalogRelation::ForeignKey { .. }))
+            );
+            assert!(
+                snapshot.gaps.iter().any(
+                    |gap| gap.source == "imported_keys" && gap.kind == DiscoveryGapKind::Failed
+                )
+            );
+        }
+    }
+
+    /// Document-derived rows for the original table-level sources (column names per the docs
     /// cited in the module header; SHOW output columns are lower-case).
     fn results(plan: &RelationPlan) -> Vec<(RelationStatement, RelationOutcome)> {
         let pk_columns = [
@@ -1631,6 +2079,7 @@ mod tests {
             sources,
             vec![
                 RelationSource::PrimaryKeys,
+                RelationSource::ImportedKeys,
                 RelationSource::TableConstraints,
                 RelationSource::ReferentialConstraints,
                 RelationSource::Stages,
@@ -1646,14 +2095,14 @@ mod tests {
             r#"SHOW PRIMARY KEYS IN SCHEMA "DB""X"."PUBLIC""#
         );
         assert!(plan.statements[0].request.bindings.is_none());
-        // Everything else binds its filters.
-        let referential = &plan.statements[2].request;
+        // Information Schema statements bind their filters.
+        let referential = &plan.statements[3].request;
         assert!(!referential.statement.contains("DB\"X"));
         let bindings = referential.bindings.as_ref().expect("bound filters");
         assert_eq!(bindings.get("1").map(|b| b.value.as_str()), Some("DB\"X"));
         assert_eq!(bindings.get("2").map(|b| b.value.as_str()), Some("PUBLIC"));
         // GET_OBJECT_REFERENCES names are double-quoted inside the bound string.
-        let view = &plan.statements[6];
+        let view = &plan.statements[7];
         assert_eq!(
             view.view.as_ref().map(ObjectRef::qualified).as_deref(),
             Some("DB.PUBLIC.V_ORDERS")
