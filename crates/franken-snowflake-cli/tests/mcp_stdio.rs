@@ -13,6 +13,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_franken-snowflake");
+const NUMERIC_BINDS: &str = r#"{"1":{"type":"DECFLOAT","value":"1.2345678901234567890123456789012345678e1000"},"2":{"type":"DECFLOAT","value":"-1e-1000"},"3":{"type":"REAL","value":"NaN"},"4":{"type":"REAL","value":"inf"},"5":{"type":"REAL","value":"-inf"}}"#;
+const INVALID_DECFLOAT_BIND: &str = r#"{"1":{"type":"DECFLOAT","value":"NaN"}}"#;
 
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fsnow-mcp-{label}-{}", std::process::id()));
@@ -145,6 +147,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             "PLAN_BINDS",
             r#"{"1":{"type":"TEXT","value":"raw-plan-bind-canary"}}"#,
         )
+        .env("NUMERIC_BINDS", NUMERIC_BINDS)
+        .env("INVALID_DECFLOAT_BIND", INVALID_DECFLOAT_BIND)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -206,6 +210,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","base_snapshot":"diff-base","target_snapshot":"diff-other-authority"}}}"#,
         r#"{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","base_snapshot":"diff-base","target_snapshot":"diff-other-scope"}}}"#,
         r#"{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"catalog_diff","arguments":{"profile":"catalog-diff","database":"WRONG","base_snapshot":"diff-base","target_snapshot":"diff-target"}}}"#,
+        r#"{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ?, ?, ?, ?, ?","bindings_env":"NUMERIC_BINDS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"query_plan","arguments":{"profile":"demo","sql":"SELECT ?","bindings_env":"INVALID_DECFLOAT_BIND"}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -616,6 +622,66 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         serde_json::from_slice(&cli.stdout).expect("cli raw plan JSON");
     assert!(cli.status.success(), "{via_cli}");
     assert_eq!(stable(via_mcp), stable(via_cli));
+
+    // Snowflake's numeric domains exceed finite binary64. Both entry points
+    // must accept exact decimal exponents and FLOAT specials, while keeping
+    // unsupported DECFLOAT specials out of the execution path.
+    for (id, sql, name, bindings, accepted) in [
+        (
+            39,
+            "SELECT ?, ?, ?, ?, ?",
+            "NUMERIC_BINDS",
+            NUMERIC_BINDS,
+            true,
+        ),
+        (
+            40,
+            "SELECT ?",
+            "INVALID_DECFLOAT_BIND",
+            INVALID_DECFLOAT_BIND,
+            false,
+        ),
+    ] {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("numeric plan envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("numeric plan JSON");
+        let cli = Command::new(BIN)
+            .args([
+                "query",
+                "plan",
+                "--profile",
+                "demo",
+                "--sql",
+                sql,
+                "--bindings-env",
+                name,
+                "--json",
+            ])
+            .env_clear()
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .env(name, bindings)
+            .output()
+            .expect("CLI numeric plan");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI numeric plan JSON");
+        assert_eq!(cli.status.success(), accepted, "{via_cli}");
+        assert_eq!(via_mcp["ok"], accepted, "{via_mcp}");
+        assert!(!text.contains("e1000"));
+        assert!(!text.contains("e-1000"));
+        if accepted {
+            assert_eq!(via_cli["data"]["bindings"]["1"]["type"], "DECFLOAT");
+            assert_eq!(via_cli["data"]["bindings"]["3"]["type"], "REAL");
+            assert_eq!(via_cli["data"]["bindings"]["1"]["value_redacted"], true);
+        } else {
+            assert_eq!(via_cli["error"]["code"], "FSNOW-1002");
+        }
+        assert_eq!(
+            stable(via_mcp),
+            stable(via_cli),
+            "numeric plan request {id}"
+        );
+    }
 
     // A dataset plan must refuse raw binding controls instead of silently
     // ignoring them and continuing to a manifest lookup.

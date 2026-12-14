@@ -527,8 +527,13 @@ pub(crate) fn validate_bindings(
     Ok(())
 }
 
-/// SQL API binding rules, consulted 2026-09-26:
+/// SQL API binding rules, consulted 2026-12-14:
 /// <https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests>.
+/// Numeric domains and special values:
+/// <https://docs.snowflake.com/en/sql-reference/data-types-numeric>.
+/// DECFLOAT supports exponents far outside binary64's range. Validate its
+/// syntax without converting it to f64; Snowflake checks its range and applies
+/// its documented precision/rounding rules. Only REAL permits NaN/infinity.
 fn check_binding(binding_type: &str, value: &str) -> Result<(), String> {
     let integer = |text: &str| {
         let digits = text.strip_prefix('-').unwrap_or(text);
@@ -537,7 +542,14 @@ fn check_binding(binding_type: &str, value: &str) -> Result<(), String> {
     let ok = match binding_type {
         "TEXT" => true,
         "FIXED" => integer(value),
-        "REAL" | "DECFLOAT" => value.trim().parse::<f64>().is_ok_and(f64::is_finite),
+        "REAL" => {
+            let number = value.trim();
+            ["nan", "inf", "-inf"]
+                .iter()
+                .any(|special| number.eq_ignore_ascii_case(special))
+                || number.parse::<f64>().is_ok_and(f64::is_finite)
+        }
+        "DECFLOAT" => decimal_binding_syntax(value.trim()),
         "BOOLEAN" => ["true", "false", "0", "1"]
             .iter()
             .any(|literal| value.eq_ignore_ascii_case(literal)),
@@ -557,13 +569,34 @@ fn check_binding(binding_type: &str, value: &str) -> Result<(), String> {
     }
     Err(match binding_type {
         "FIXED" => "FIXED takes an integer; bind a decimal as REAL or TEXT".to_owned(),
-        "REAL" | "DECFLOAT" => format!("{binding_type} takes a number"),
+        "REAL" => "REAL takes a finite number or NaN, inf, -inf".to_owned(),
+        "DECFLOAT" => "DECFLOAT takes a decimal or scientific-notation number; NaN and infinity are not supported".to_owned(),
         "BOOLEAN" => "BOOLEAN takes true, false, 0 or 1".to_owned(),
         "DATE" => "DATE takes epoch milliseconds (e.g. 1704067200000); bind a date string like 2024-01-01 as TEXT".to_owned(),
         "TIMESTAMP_TZ" => "TIMESTAMP_TZ takes epoch nanoseconds, a space and an offset in minutes; bind a timestamp string as TEXT".to_owned(),
         "BINARY" => "BINARY takes hex digits".to_owned(),
         other => format!("{other} takes epoch nanoseconds; bind a time or timestamp string as TEXT"),
     })
+}
+
+/// Check a finite decimal's grammar without narrowing its exponent or
+/// significand. This only validates: the original binding is never rewritten.
+fn decimal_binding_syntax(value: &str) -> bool {
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    if let Some(exponent) = exponent {
+        let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    !(integer.is_empty() && fraction.is_empty())
+        && integer.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Describe exactly what a subsequent raw `query run` will do. `lookup` is
@@ -1079,7 +1112,10 @@ mod tests {
     #[test]
     fn fetch_offset_distinguishes_an_explicit_first_page_and_rejects_invalid_values()
     -> Result<(), String> {
-        assert_eq!(parse_fetch_offset(None).map_err(|error| error.message)?, None);
+        assert_eq!(
+            parse_fetch_offset(None).map_err(|error| error.message)?,
+            None
+        );
         for (raw, expected) in [
             ("0", 0),
             ("100000", 100_000),
@@ -1126,6 +1162,124 @@ mod tests {
                 matches!(parse_wait_timeout(Some(invalid)), Err(error) if error.code == SnowflakeErrorCode::UsageError)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_bindings_preserve_wide_decimals_and_real_specials() -> Result<(), String> {
+        for (kind, values) in [
+            (
+                "DECFLOAT",
+                &[
+                    "0",
+                    "-0",
+                    "+00123.4500",
+                    ".5",
+                    "5.",
+                    "1.23e-40",
+                    "1.2345678901234567890123456789012345678e1000",
+                    "-1e-1000",
+                    "1e-16383",
+                    "1E+16384",
+                    "  +0001.2300e+1000  ",
+                ][..],
+            ),
+            (
+                "REAL",
+                &[
+                    "1.7976931348623157e308",
+                    "-1.25e-300",
+                    "NaN",
+                    "NAN",
+                    "nan",
+                    "inf",
+                    "INF",
+                    "-inf",
+                    "-INF",
+                ][..],
+            ),
+        ] {
+            for value in values {
+                let payload = json!({"1": {"type": kind, "value": value}}).to_string();
+                let bindings = parse_bindings_payload(&payload).map_err(|error| error.message)?;
+                let binding = bindings.get("1").ok_or("missing numeric binding")?;
+                assert_eq!(binding.value_type, kind);
+                assert_eq!(&binding.value, value, "preserve exact binding text");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_bindings_refuse_malformed_values_and_decfloat_specials() -> Result<(), String> {
+        for kind in ["DECFLOAT", "REAL"] {
+            for value in [
+                "",
+                " ",
+                ".",
+                "+",
+                "-",
+                "1e",
+                "1e+",
+                "1e-",
+                "e12",
+                "E",
+                "--1",
+                "+-1",
+                "1e2e3",
+                "1..2",
+                "1_000",
+                "0x10",
+                "1,000",
+                "1 2",
+                "1e+private-numeric-binding",
+            ] {
+                let payload = json!({"1": {"type": kind, "value": value}}).to_string();
+                let error = parse_bindings_payload(&payload)
+                    .err()
+                    .ok_or("malformed numeric binding accepted")?;
+                assert_eq!(error.code, SnowflakeErrorCode::UsageError);
+                assert!(!error.message.contains("private-numeric-binding"));
+            }
+        }
+        for value in [
+            "NaN", "NAN", "nan", "inf", "-inf", "INF", "-INF", "+inf", "Infinity",
+        ] {
+            let payload = json!({"1": {"type": "DECFLOAT", "value": value}}).to_string();
+            let error = parse_bindings_payload(&payload)
+                .err()
+                .ok_or("DECFLOAT special accepted")?;
+            assert!(
+                error
+                    .message
+                    .contains("decimal or scientific-notation number")
+            );
+        }
+        assert!(check_binding("REAL", "1e1000").is_err());
+        assert!(check_binding("REAL", "-1e1000").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_decimal_bindings_keep_distinct_raw_plan_identity() -> Result<(), String> {
+        let plan = |value: &str| {
+            let options = QueryRunOptions {
+                bindings_json: Some(json!({"1": {"type": "DECFLOAT", "value": value}}).to_string()),
+                ..Default::default()
+            };
+            raw_execution_plan("demo", "SELECT ?", &options, &|_| None)
+                .map_err(|error| error.message)
+        };
+        let first_value = "1.2345678901234567890123456789012345678e1000";
+        let second_value = "1.2345678901234567890123456789012345679e1000";
+        let first = plan(first_value)?;
+        let second = plan(second_value)?;
+        assert_ne!(first["plan_id"], second["plan_id"]);
+        assert_eq!(first["binding_count"], 1);
+        assert_eq!(first["bindings"]["1"]["type"], "DECFLOAT");
+        assert_eq!(first["bindings"]["1"]["value_redacted"], true);
+        assert!(!first.to_string().contains(first_value));
+        assert!(!second.to_string().contains(second_value));
         Ok(())
     }
 

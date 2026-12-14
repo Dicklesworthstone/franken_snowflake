@@ -7264,6 +7264,65 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn wide_numeric_bindings_reach_the_request_without_binary_float_conversion() {
+        let profile = "wide-numeric-bindings";
+        let bindings = serde_json::json!({
+            "1": {"type": "DECFLOAT", "value": "1.2345678901234567890123456789012345678e1000"},
+            "2": {"type": "DECFLOAT", "value": "-1e-1000"},
+            "3": {"type": "REAL", "value": "NaN"},
+            "4": {"type": "REAL", "value": "inf"},
+            "5": {"type": "REAL", "value": "-inf"},
+        });
+        let script = install(
+            profile,
+            None,
+            None,
+            vec![Ok(completed("numeric-bindings", &[("VALUE", "TEXT")], &[]))],
+        );
+        let options = QueryRunOptions {
+            bindings_json: Some(bindings.to_string()),
+            ..QueryRunOptions::default()
+        };
+        let outcome = envelope(run_query_outcome(
+            OutputFormat::Json,
+            "wide-numeric-request".to_owned(),
+            profile.to_owned(),
+            "SELECT ?, ?, ?, ?, ?",
+            &options,
+        ));
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        let submitted = script.submitted();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(request_json(&submitted[0])["bindings"], bindings);
+        assert!(!outcome.to_string().contains("e1000"));
+        assert!(!outcome.to_string().contains("e-1000"));
+    }
+
+    #[test]
+    fn decfloat_special_values_are_refused_before_submission() {
+        let profile = "invalid-decfloat-bindings";
+        let script = install(profile, None, None, Vec::new());
+        for value in ["NaN", "inf", "-inf"] {
+            let options = QueryRunOptions {
+                bindings_json: Some(
+                    serde_json::json!({"1": {"type": "DECFLOAT", "value": value}}).to_string(),
+                ),
+                ..QueryRunOptions::default()
+            };
+            let outcome = envelope(run_query_outcome(
+                OutputFormat::Json,
+                "invalid-decfloat-request".to_owned(),
+                profile.to_owned(),
+                "SELECT ?",
+                &options,
+            ));
+            assert_eq!(outcome["ok"], false, "{outcome}");
+            assert_eq!(outcome["error"]["code"], "FSNOW-1002");
+        }
+        assert!(script.submitted().is_empty());
+    }
+
     /// These failures happen before the observer exists, through the real
     /// runtime setup and credit preflight rather than the scripted driver.
     #[test]
