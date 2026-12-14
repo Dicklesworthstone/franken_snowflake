@@ -421,3 +421,30 @@ the raw-SQL safety checker.
 
 Implementation details for pushdown planning and lineage graph output are in
 `docs/catalog_graph_design.md`.
+
+## Dataset Profiling Results
+
+`dataset profile --execute` computes statistics with one aggregate statement in
+Snowflake. A shared `ProfileProjection` generates the SELECT expressions and
+validates their result, so the accepted metric list cannot drift from the SQL.
+The projection contains `ROW_COUNT`, approximate distinct and null counts for
+each selected column, and minimum/maximum values for supported scalar types.
+
+A successful profile requires one complete statement result with exactly one
+aggregate row, including when the source table is empty. Every planned metric
+must appear in projection order with a corresponding cell. Missing, extra,
+duplicate, reordered, or ambiguous labels, inconsistent row/partition metadata,
+and partial downloads produce a metadata error before a success receipt or
+statistics payload is emitted. Upstream execution failures retain their existing
+error classification.
+
+Quoted metric aliases normally match exactly. A consistently uppercased result
+is also accepted for sessions that ignore quoted identifier case, provided that
+uppercasing cannot collapse distinct projected names. Returned labels and
+nullable SQL API strings remain unchanged in the v1 statistics payload.
+
+Count metrics must be non-null, nonnegative integers; each null count must not
+exceed `ROW_COUNT`. Approximate distinct counts are estimates and are not bounded
+by the exact row count. Count validation supports the full 38-digit integer
+range without floating-point conversion. Failure diagnostics contain no returned
+labels or cell values, and failed profiling attempts record failure receipts.

@@ -18,6 +18,7 @@ pub mod operator;
 pub mod overlay;
 pub mod planner;
 pub mod predicate;
+pub mod profile;
 pub mod relations;
 pub mod search;
 pub mod stage_formats;
@@ -60,6 +61,7 @@ pub mod prelude {
         LeafPredicate, PredicateAst, PredicateRefusal, PredicateRefusalCode,
         did_you_mean_operators, validate_predicate,
     };
+    pub use crate::profile::ProfileProjection;
     pub use crate::relations::{
         RelationOptions, RelationOutcome, RelationPlan, RelationSource, RelationStatement,
         apply_relation_results, plan_relation_discovery,

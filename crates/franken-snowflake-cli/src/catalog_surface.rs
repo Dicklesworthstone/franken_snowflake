@@ -2228,6 +2228,8 @@ pub fn dataset_inspect_outcome(
 /// side (never local statistics).
 pub struct ProfilePlan {
     pub sql: String,
+    #[cfg(feature = "live")]
+    pub projection: franken_snowflake_catalog::profile::ProfileProjection,
     pub dataset_id: String,
     pub profile: String,
     pub database: String,
@@ -2289,45 +2291,27 @@ pub fn build_profile_plan(
     manifest: &DatasetManifest,
     columns: &[&ColumnCatalogEntry],
 ) -> ProfilePlan {
-    let mut select = vec!["COUNT(*) AS \"ROW_COUNT\"".to_string()];
     let mut profiled = Vec::new();
     let mut skipped = Vec::new();
+    let mut selected = Vec::new();
     for column in columns {
         if profiled.len() >= PROFILE_COLUMN_CAP {
             skipped.push(column.column.clone());
             continue;
         }
-        let ident = quote_identifier(&column.column);
-        let alias = |suffix: &str| quote_identifier(&format!("{}__{suffix}", column.column));
-        select.push(format!(
-            "APPROX_COUNT_DISTINCT({ident}) AS {}",
-            alias("approx_distinct")
-        ));
-        select.push(format!(
-            "COUNT(*) - COUNT({ident}) AS {}",
-            alias("null_count")
-        ));
-        if matches!(
-            column.dtype_class,
-            DtypeClass::Number
-                | DtypeClass::Date
-                | DtypeClass::Time
-                | DtypeClass::Timestamp
-                | DtypeClass::String
-                | DtypeClass::Boolean
-        ) {
-            select.push(format!("MIN({ident}) AS {}", alias("min")));
-            select.push(format!("MAX({ident}) AS {}", alias("max")));
-        }
+        selected.push((column.column.as_str(), column.dtype_class));
         profiled.push(column.column.clone());
     }
+    let projection = franken_snowflake_catalog::profile::ProfileProjection::new(selected);
     let sql = format!(
         "SELECT {} FROM {}",
-        select.join(", "),
+        projection.select_list(),
         quote_qualified_object(&manifest.database, &manifest.schema, &manifest.object)
     );
     ProfilePlan {
         sql,
+        #[cfg(feature = "live")]
+        projection,
         dataset_id: manifest.id.clone(),
         profile: manifest.profile.clone(),
         database: manifest.database.clone(),

@@ -2228,6 +2228,22 @@ pub fn dataset_profile_execute_outcome(
             );
         }
     };
+    let stats = match plan.projection.parse_result(&rows.completed) {
+        Ok(stats) => stats
+            .into_iter()
+            .map(|(label, value)| (label, value.map_or(Json::Null, json_string)))
+            .collect(),
+        Err(error) => {
+            return with_terminal_receipt(
+                fail(&error),
+                "dataset.profile",
+                &conn,
+                &request_id,
+                &plan.sql,
+                &error,
+            );
+        }
+    };
     let (receipt_hash, warnings) = record_receipt(
         "dataset.profile",
         &conn,
@@ -2237,22 +2253,6 @@ pub fn dataset_profile_execute_outcome(
         "dataset_profiled",
         serde_json::json!({ "dataset_id": plan.dataset_id, "profiled_columns": plan.profiled_columns }),
     );
-    let stats: Vec<(String, Json)> = rows
-        .rows
-        .first()
-        .map(|row| {
-            rows.columns
-                .iter()
-                .zip(row.iter())
-                .map(|(column, cell)| {
-                    (
-                        column.name.clone(),
-                        cell.clone().map_or(Json::Null, json_string),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let mut data = catalog_surface::profile_plan_json(&plan, true);
     data.push(("stats", json_object_owned(stats)));
     let mut envelope = base_envelope(
@@ -8451,15 +8451,27 @@ mod tests {
             None,
             vec![Ok(completed(
                 "01b2c3d4-0000-0000-0000-00000000ee01",
-                &[("EVENT_DATE__MIN", "DATE"), ("EVENT_DATE__MAX", "DATE")],
-                &[vec![Some("19000"), Some("19724")]],
+                &[
+                    ("ROW_COUNT", "FIXED"),
+                    ("EVENT_DATE__APPROX_DISTINCT", "FIXED"),
+                    ("EVENT_DATE__NULL_COUNT", "FIXED"),
+                    ("EVENT_DATE__MIN", "DATE"),
+                    ("EVENT_DATE__MAX", "DATE"),
+                ],
+                &[vec![
+                    Some("1200"),
+                    Some("365"),
+                    Some("0"),
+                    Some("19000"),
+                    Some("19724"),
+                ]],
             ))],
         );
         let profile = envelope(dataset_profile_execute_outcome(
             OutputFormat::Json,
             "req-profile-1".to_owned(),
             dataset_id,
-            &[],
+            &["EVENT_DATE".to_owned()],
         ));
         assert_eq!(profile["ok"], true, "{profile}");
         assert_eq!(
@@ -8467,6 +8479,222 @@ mod tests {
             "{profile}"
         );
         assert_eq!(profile_script.submitted().len(), 1);
+        assert_eq!(profile["data"]["stats"]["ROW_COUNT"], "1200");
+        assert_eq!(
+            profile["data"]["stats"]
+                .as_object()
+                .map(|stats| stats.len()),
+            Some(5)
+        );
+        assert_eq!(profile_script.row_caps(), vec![None]);
+        let submitted = profile_script.submitted();
+        assert!(!submitted[0].statement.contains("ENTITY_ID"));
+        assert!(!submitted[0].statement.contains("VALUE"));
+    }
+
+    fn complete_event_profile() -> CompletedStatement {
+        completed(
+            "01b2c3d4-0000-0000-0000-00000000ef01",
+            &[
+                ("ROW_COUNT", "FIXED"),
+                ("EVENT_DATE__approx_distinct", "FIXED"),
+                ("EVENT_DATE__null_count", "FIXED"),
+                ("EVENT_DATE__min", "DATE"),
+                ("EVENT_DATE__max", "DATE"),
+                ("ENTITY_ID__approx_distinct", "FIXED"),
+                ("ENTITY_ID__null_count", "FIXED"),
+                ("ENTITY_ID__min", "TEXT"),
+                ("ENTITY_ID__max", "TEXT"),
+                ("VALUE__approx_distinct", "FIXED"),
+                ("VALUE__null_count", "FIXED"),
+                ("VALUE__min", "FIXED"),
+                ("VALUE__max", "FIXED"),
+            ],
+            &[vec![
+                Some("1200"),
+                Some("365"),
+                Some("0"),
+                Some("19000"),
+                Some("19724"),
+                Some("1198"),
+                Some("0"),
+                Some("ENTITY001"),
+                Some("ENTITY999"),
+                Some("42"),
+                Some("10"),
+                Some("1.25"),
+                Some("12345678901234567890.12"),
+            ]],
+        )
+    }
+
+    #[test]
+    fn dataset_profile_empty_table_returns_all_requested_statistics() -> Result<(), String> {
+        let profile = "dataset_profile_empty";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "profile-empty-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .ok_or("scanned dataset")?
+            .to_owned();
+        let mut result = complete_event_profile();
+        for (column, value) in result
+            .result_set
+            .result_set_meta_data
+            .row_type
+            .iter()
+            .zip(&mut result.rows[0])
+        {
+            *value = if column.name.ends_with("__min") || column.name.ends_with("__max") {
+                None
+            } else {
+                Some("0".to_owned())
+            };
+        }
+        let script = install(profile, None, None, vec![Ok(result)]);
+        let response = envelope(dataset_profile_execute_outcome(
+            OutputFormat::Json,
+            "profile-empty-execute".to_owned(),
+            dataset_id,
+            &[],
+        ));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["data"]["stats"]["ROW_COUNT"], "0");
+        assert_eq!(response["data"]["stats"]["VALUE__null_count"], "0");
+        assert!(response["data"]["stats"]["VALUE__max"].is_null());
+        assert_eq!(
+            response["data"]["stats"]
+                .as_object()
+                .map(|stats| stats.len()),
+            Some(13)
+        );
+        assert_eq!(script.submitted().len(), 1);
+        assert_eq!(script.row_caps(), vec![None]);
+        let hash = response["receipt_hash"].as_str().ok_or("profile receipt")?;
+        let store = local_store::open_store().map_err(|error| error.message())?;
+        let receipt = store
+            .cache
+            .query_receipt(hash)
+            .map_err(|error| error.to_string())?
+            .ok_or("stored profile receipt")?;
+        assert_eq!(receipt.outcome_kind, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn dataset_profile_rejects_incomplete_statistics_and_records_failure() -> Result<(), String> {
+        let profile = "dataset_profile_invalid";
+        install(profile, None, None, information_schema_script());
+        let scan = envelope(run_catalog_scan_outcome(
+            OutputFormat::Json,
+            "profile-invalid-scan".to_owned(),
+            profile.to_owned(),
+            "ANALYTICS".to_owned(),
+            "PUBLIC".to_owned(),
+            false,
+            RelationOptions::default(),
+        ));
+        let dataset_id = scan["data"]["datasets"][0]["dataset_id"]
+            .as_str()
+            .ok_or("scanned dataset")?
+            .to_owned();
+        let malformed: [(&str, fn(&mut CompletedStatement)); 6] = [
+            ("empty", |result| result.rows.clear()),
+            ("missing-metrics", |result| {
+                result.result_set.result_set_meta_data.row_type.truncate(2);
+                result.rows[0].truncate(2);
+            }),
+            ("extra-row", |result| {
+                result.rows.push(result.rows[0].clone());
+                result.result_set.result_set_meta_data.num_rows = 2;
+            }),
+            ("partial", |result| result.total_partitions = 2),
+            ("duplicate-label", |result| {
+                result.result_set.result_set_meta_data.row_type[1].name = "ROW_COUNT".to_owned();
+            }),
+            ("invalid-count", |result| {
+                result.rows[0][0] = Some("private-profile-value".to_owned());
+            }),
+        ];
+        for (case, mutate) in malformed {
+            let mut result = complete_event_profile();
+            mutate(&mut result);
+            let script = install(profile, None, None, vec![Ok(result)]);
+            let outcome = dataset_profile_execute_outcome(
+                OutputFormat::Json,
+                format!("profile-invalid-{case}"),
+                dataset_id.clone(),
+                &[],
+            );
+            assert_ne!(outcome.status, CoreExitCode::Success, "{case}");
+            let response = envelope(outcome);
+            assert_eq!(response["ok"], false, "{case}: {response}");
+            assert_eq!(
+                response["error"]["code"], "FSNOW-7002",
+                "{case}: {response}"
+            );
+            assert_eq!(response["outcome_kind"], "error", "{case}: {response}");
+            assert_eq!(
+                response["statement_handle"],
+                "01b2c3d4-0000-0000-0000-00000000ef01"
+            );
+            assert!(
+                response["data"].get("stats").is_none(),
+                "{case}: {response}"
+            );
+            assert!(
+                !response.to_string().contains("private-profile-value"),
+                "{case}"
+            );
+            assert_eq!(script.submitted().len(), 1, "{case}");
+            assert_eq!(script.remaining(), 0, "{case}");
+            let hash = response["receipt_hash"].as_str().ok_or("failure receipt")?;
+            let store = local_store::open_store().map_err(|error| error.message())?;
+            let receipt = store
+                .cache
+                .query_receipt(hash)
+                .map_err(|error| error.to_string())?
+                .ok_or("stored failure receipt")?;
+            assert_eq!(receipt.outcome_kind, "error", "{case}");
+            assert!(
+                !receipt.receipt.canonical.contains("private-profile-value"),
+                "{case}"
+            );
+            let stored: serde_json::Value = serde_json::from_str(&receipt.receipt.canonical)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(stored["error"]["code"], "FSNOW-7002", "{case}: {stored}");
+        }
+
+        // Preserve an actual statement failure instead of reclassifying it as
+        // an invalid profile result; it also receives a failure receipt.
+        let script = install(
+            profile,
+            None,
+            None,
+            vec![Err(SnowflakeError::new(
+                SnowflakeErrorCode::StatementFailed,
+                "profiling statement was rejected",
+            ))],
+        );
+        let response = envelope(dataset_profile_execute_outcome(
+            OutputFormat::Json,
+            "profile-upstream-failure".to_owned(),
+            dataset_id,
+            &[],
+        ));
+        assert_eq!(response["error"]["code"], "FSNOW-4002", "{response}");
+        assert!(response["data"].get("stats").is_none());
+        assert_eq!(response["receipt_hash"].as_str().map(str::len), Some(64));
+        assert_eq!(script.submitted().len(), 1);
+        Ok(())
     }
 
     #[test]
