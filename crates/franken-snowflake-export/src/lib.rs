@@ -55,6 +55,8 @@ pub enum ExportError {
     InvalidCopyLocation { location: String, reason: String },
     /// The COPY INTO query/source text is empty or unsafe for a single statement.
     UnsafeCopySource { reason: String },
+    /// A supplied source-plan identity is not a catalog planner content hash.
+    InvalidSourcePlanId,
     /// This format can only be produced by a local writer.
     UnsupportedCopyFormat { format: ExportFormat },
     /// Snowflake cannot unload the requested format with this compression.
@@ -104,8 +106,15 @@ impl fmt::Display for ExportError {
                 write!(f, "invalid COPY INTO location {location:?}: {reason}")
             }
             Self::UnsafeCopySource { reason } => write!(f, "unsafe COPY INTO source: {reason}"),
+            Self::InvalidSourcePlanId => write!(
+                f,
+                "COPY INTO source_plan_id must be plan: followed by 64 lowercase hexadecimal digits"
+            ),
             Self::UnsupportedCopyFormat { format } => {
-                write!(f, "{format} is a local export format and cannot be used with COPY INTO")
+                write!(
+                    f,
+                    "{format} is a local export format and cannot be used with COPY INTO"
+                )
             }
             Self::UnsupportedCopyCompression {
                 format,
@@ -336,6 +345,11 @@ pub struct CopyIntoPlan {
     pub options: CopyIntoOptions,
     /// Redacted profile/account label for receipts and logs.
     pub profile_ref_redacted: Option<String>,
+    /// Exact source planner identity, including its typed values, authority and
+    /// guardrails. The values themselves remain outside the export plan.
+    /// This is identity evidence, not permission to execute a write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plan_id: Option<String>,
 }
 
 impl CopyIntoPlan {
@@ -347,6 +361,7 @@ impl CopyIntoPlan {
             source,
             options: CopyIntoOptions::default(),
             profile_ref_redacted: None,
+            source_plan_id: None,
         }
     }
 
@@ -365,9 +380,28 @@ impl CopyIntoPlan {
         self
     }
 
+    /// Attach the exact catalog source-plan identity without copying its bound
+    /// values into an export receipt. The caller must retain those bindings and
+    /// the source authority through write admission and SQL API execution.
+    #[must_use]
+    pub fn with_source_plan_id(mut self, source_plan_id: impl Into<String>) -> Self {
+        self.source_plan_id = Some(source_plan_id.into());
+        self
+    }
+
     /// Render deterministic COPY INTO SQL. JSONL constructs one object per
     /// source row, retaining the column names and SQL NULL-valued fields.
     pub fn to_sql(&self) -> ExportResult<String> {
+        if let Some(source_plan_id) = &self.source_plan_id
+            && !source_plan_id.strip_prefix("plan:").is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        {
+            return Err(ExportError::InvalidSourcePlanId);
+        }
         // Snowflake's server-side codecs differ from the local Parquet writer.
         // https://docs.snowflake.com/en/sql-reference/sql/copy-into-location
         // (format type options, consulted 2026-12-03).
@@ -428,15 +462,36 @@ impl CopyIntoPlan {
         Ok(sql)
     }
 
-    /// Content-address the rendered plan SQL.
+    /// Canonical bytes addressed by this plan and its receipt.
+    ///
+    /// Legacy plans address the rendered COPY SQL verbatim. A plan with a
+    /// source identity addresses a versioned JSON tuple of that identity and
+    /// the rendered SQL. JSON framing prevents components from moving across
+    /// separators; distinct bindings or source authorities cannot alias merely
+    /// because they render the same placeholder SQL. No bound values are added.
+    pub fn plan_identity_bytes(&self) -> ExportResult<Vec<u8>> {
+        let sql = self.to_sql()?;
+        match &self.source_plan_id {
+            Some(source_plan_id) => serde_json::to_vec(&(
+                "franken_snowflake.copy_into_source_plan.v1",
+                source_plan_id,
+                sql,
+            ))
+            .map_err(ExportError::from),
+            None => Ok(sql.into_bytes()),
+        }
+    }
+
+    /// Content-address the canonical plan identity. For a source-qualified
+    /// plan this includes its source plan ID as well as the rendered COPY SQL.
     pub fn plan_address(&self) -> ExportResult<ContentAddress> {
-        Ok(ContentAddress::blake3(self.to_sql()?.as_bytes()))
+        Ok(ContentAddress::blake3(&self.plan_identity_bytes()?))
     }
 
     /// Build a receipt for the plan itself. Execution is external to this crate.
     pub fn plan_receipt(&self, created_at_ms: u64) -> ExportResult<ExportReceipt> {
-        let sql = self.to_sql()?;
-        let address = ContentAddress::blake3(sql.as_bytes());
+        let address = self.plan_address()?;
+        let plan_hash = address.digest_hex.clone();
         Ok(ExportReceipt::new(
             ExportReceiptKind::CopyIntoPlan,
             Some(self.options.format),
@@ -444,15 +499,15 @@ impl CopyIntoPlan {
             address,
             None,
             None,
-            Some(self.plan_hash()?),
+            Some(plan_hash),
             created_at_ms,
             vec!["copy_into_plan_only_execution_deferred".to_owned()],
         ))
     }
 
-    /// Stable BLAKE3 digest of the rendered COPY INTO SQL.
+    /// Stable BLAKE3 digest of the canonical plan identity.
     pub fn plan_hash(&self) -> ExportResult<String> {
-        Ok(blake3_hex(self.to_sql()?.as_bytes()))
+        Ok(self.plan_address()?.digest_hex)
     }
 
     fn file_format_clause(&self) -> ExportResult<String> {
@@ -531,7 +586,8 @@ pub struct ExportReceipt {
     pub row_count: Option<u64>,
     /// BLAKE3 digest of the canonical schema, for local exports.
     pub schema_hash: Option<String>,
-    /// BLAKE3 digest of the rendered COPY INTO SQL, for COPY INTO plans.
+    /// BLAKE3 digest of the COPY plan identity, including its source plan ID
+    /// when one was supplied.
     pub plan_hash: Option<String>,
     /// Caller-supplied deterministic timestamp.
     pub created_at_ms: u64,
@@ -1930,6 +1986,139 @@ mod tests {
             address.map(|value| value.algorithm),
             Ok("blake3".to_owned())
         );
+    }
+
+    #[test]
+    fn copy_into_source_identity_separates_equal_placeholder_sql() -> ExportResult<()> {
+        let base = CopyIntoPlan::new(
+            "@exports/dataset",
+            CopySource::Query {
+                sql: "SELECT \"ID\" FROM \"DB\".\"PUBLIC\".\"T\" WHERE \"ID\" = ?".to_owned(),
+            },
+        );
+        let first_id = format!("plan:{}", "a".repeat(64));
+        let second_id = format!("plan:{}", "b".repeat(64));
+        let first = base.clone().with_source_plan_id(&first_id);
+        let second = base.clone().with_source_plan_id(&second_id);
+        assert_eq!(first.to_sql()?, second.to_sql()?);
+        assert_ne!(first.plan_hash()?, second.plan_hash()?);
+        assert_ne!(first.plan_hash()?, base.plan_hash()?);
+
+        let canonical = serde_json::to_vec(&(
+            "franken_snowflake.copy_into_source_plan.v1",
+            &first_id,
+            base.to_sql()?,
+        ))?;
+        assert_eq!(first.plan_identity_bytes()?, canonical);
+        let receipt = first.plan_receipt(123)?;
+        receipt.content_address.verify(&canonical)?;
+        assert_eq!(receipt.content_address, first.plan_address()?);
+        assert_eq!(receipt.plan_hash, Some(first.plan_hash()?));
+        assert_ne!(receipt.export_id, second.plan_receipt(123)?.export_id);
+
+        let mut other_destination = first.clone();
+        other_destination.location = "@exports/other".to_owned();
+        assert_ne!(first.plan_hash()?, other_destination.plan_hash()?);
+        let mut other_options = first.clone();
+        other_options.options.overwrite = true;
+        assert_ne!(first.plan_hash()?, other_options.plan_hash()?);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_into_legacy_identity_remains_sql_addressed() -> ExportResult<()> {
+        let json = r#"{
+            "location":"@exports/legacy",
+            "source":{"kind":"query","sql":"SELECT 1; -- end"},
+            "options":{"format":"csv","compression":"none","header":true,"overwrite":false,"single":false,"max_file_size":16777216},
+            "profile_ref_redacted":null
+        }"#;
+        let plan: CopyIntoPlan = serde_json::from_str(json)?;
+        assert_eq!(plan.source_plan_id, None);
+        let sql = plan.to_sql()?;
+        assert_eq!(plan.plan_identity_bytes()?, sql.as_bytes());
+        assert_eq!(plan.plan_address()?, ContentAddress::blake3(sql.as_bytes()));
+        plan.plan_receipt(123)?
+            .content_address
+            .verify(sql.as_bytes())?;
+        assert!(serde_json::to_value(&plan)?.get("source_plan_id").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn copy_into_preserves_positional_bindings_through_all_server_formats() -> ExportResult<()> {
+        // COPY accepts a SELECT source; its bind-variable exclusions concern
+        // CREDENTIALS, ENCRYPTION and FILE_FORMAT, not SELECT predicate values.
+        // https://docs.snowflake.com/en/sql-reference/sql/copy-into-location
+        // https://docs.snowflake.com/en/sql-reference/bind-variables#limitations-for-bind-variables
+        // (consulted 2026-12-14).
+        let source = concat!(
+            "WITH filtered AS (SELECT \"ID\" FROM \"DB\".\"PUBLIC\".\"T\" ",
+            "WHERE \"ENTITY\" = ? AND \"VALUE\" > ?) ",
+            "SELECT \"ID\" FROM filtered ORDER BY \"ID\" LIMIT ?"
+        );
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Jsonl,
+            ExportFormat::Parquet,
+        ] {
+            let plan = CopyIntoPlan::new(
+                "@exports/bound",
+                CopySource::Query {
+                    sql: format!("{source}; -- trailing ? and )"),
+                },
+            )
+            .with_options(CopyIntoOptions {
+                format,
+                ..Default::default()
+            })
+            .with_source_plan_id(format!("plan:{}", "c".repeat(64)));
+            let sql = plan.to_sql()?;
+            assert!(sql.contains(source));
+            assert_eq!(
+                sql_lexer::lex(&sql)
+                    .significant()
+                    .filter(|token| token.kind == SqlTokenKind::Symbol && token.text == "?")
+                    .count(),
+                3
+            );
+            assert!(!sql.contains("trailing"));
+            assert!(
+                (format == ExportFormat::Jsonl) == sql.contains("OBJECT_CONSTRUCT_KEEP_NULL(*)")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_into_source_identity_cannot_bypass_validation() {
+        let source = CopySource::Query {
+            sql: "SELECT 1".to_owned(),
+        };
+        for source_id in [
+            String::new(),
+            "opaque-request-id".to_owned(),
+            format!("plan:{}", "a".repeat(63)),
+            format!("plan:{}", "A".repeat(64)),
+            format!("plan:{}\n", "a".repeat(64)),
+        ] {
+            let plan = CopyIntoPlan::new("@exports/identity", source.clone())
+                .with_source_plan_id(source_id);
+            assert_eq!(plan.to_sql(), Err(ExportError::InvalidSourcePlanId));
+            assert_eq!(plan.plan_hash(), Err(ExportError::InvalidSourcePlanId));
+            assert_eq!(plan.plan_receipt(0), Err(ExportError::InvalidSourcePlanId));
+        }
+        let unsafe_source = CopyIntoPlan::new(
+            "@exports/identity",
+            CopySource::Query {
+                sql: "SELECT 1; DROP TABLE T".to_owned(),
+            },
+        )
+        .with_source_plan_id(format!("plan:{}", "d".repeat(64)));
+        assert!(matches!(
+            unsafe_source.plan_address(),
+            Err(ExportError::UnsafeCopySource { .. })
+        ));
     }
 
     #[test]

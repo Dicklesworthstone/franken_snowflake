@@ -241,6 +241,29 @@ pub struct QueryPlan {
     pub warnings: Vec<PlanWarning>,
 }
 
+/// A validated SELECT to nest inside a server-side COPY INTO operation.
+///
+/// The source rows stay in Snowflake. The wrapped plan's result row/byte caps
+/// bound the COPY response metadata, not the rows unloaded to the stage. This
+/// plan grants no write authority; the complete COPY statement and its exact
+/// bindings still require the ordinary write-intent admission path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetCopySourcePlan {
+    /// Compiled SELECT, positional bindings, session settings and identity.
+    pub plan: QueryPlan,
+    /// Explicit SQL LIMIT on unloaded source rows. None exports all matching
+    /// source rows, subject to the server-side statement timeout.
+    pub source_row_limit: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatasetPlanScope {
+    /// Interactive queries and local exports return the source rows locally.
+    ResultRows,
+    /// Server-side COPY returns only unload metadata locally.
+    CopySource,
+}
+
 /// Planner refusal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanRefusal {
@@ -369,12 +392,59 @@ pub fn plan_dataset_query_with_byte_cap(
     plan_dataset_query_bounded(manifest, columns, operators, request, result_byte_cap)
 }
 
+/// Compile a dataset SELECT for a server-side COPY INTO operation.
+///
+/// All projection, predicate, summary, ordering and Time Travel validation is
+/// shared with dataset queries. Only an explicit request limit adds SQL LIMIT;
+/// the manifest's interactive default is never applied to the unloaded data.
+/// The byte ceiling and default result-row ceiling instead bound COPY response
+/// metadata and participate in the distinct source-plan identity.
+pub fn plan_dataset_copy_source_with_byte_cap(
+    _cx: &franken_snowflake_core::capabilities::PlannerCx,
+    manifest: &DatasetManifest,
+    columns: &[ColumnCatalogEntry],
+    operators: &[OperatorCatalogEntry],
+    request: &DatasetQueryRequest,
+    result_byte_cap: u64,
+) -> Result<DatasetCopySourcePlan, Vec<PlanRefusal>> {
+    let plan = plan_dataset_with_scope(
+        manifest,
+        columns,
+        operators,
+        request,
+        result_byte_cap,
+        DatasetPlanScope::CopySource,
+    )?;
+    Ok(DatasetCopySourcePlan {
+        plan,
+        source_row_limit: request.limit,
+    })
+}
+
 fn plan_dataset_query_bounded(
     manifest: &DatasetManifest,
     columns: &[ColumnCatalogEntry],
     operators: &[OperatorCatalogEntry],
     request: &DatasetQueryRequest,
     result_byte_cap: u64,
+) -> Result<QueryPlan, Vec<PlanRefusal>> {
+    plan_dataset_with_scope(
+        manifest,
+        columns,
+        operators,
+        request,
+        result_byte_cap,
+        DatasetPlanScope::ResultRows,
+    )
+}
+
+fn plan_dataset_with_scope(
+    manifest: &DatasetManifest,
+    columns: &[ColumnCatalogEntry],
+    operators: &[OperatorCatalogEntry],
+    request: &DatasetQueryRequest,
+    result_byte_cap: u64,
+    scope: DatasetPlanScope,
 ) -> Result<QueryPlan, Vec<PlanRefusal>> {
     if result_byte_cap == 0 {
         return Err(vec![PlanRefusal {
@@ -507,14 +577,24 @@ fn plan_dataset_query_bounded(
         refusals.extend(errors.into_iter().map(PlanRefusal::from));
     }
 
-    let effective_limit = request.limit.unwrap_or(manifest.default_limit);
-    enforce_interactive_row_policy(
-        effective_limit,
-        manifest.max_rows_without_export,
-        request.export_mode,
-        request.confirmation_token.as_deref(),
-        &mut refusals,
-    );
+    let source_row_limit = match scope {
+        DatasetPlanScope::ResultRows => Some(request.limit.unwrap_or(manifest.default_limit)),
+        DatasetPlanScope::CopySource => request.limit,
+    };
+    let result_row_cap = match scope {
+        DatasetPlanScope::ResultRows => {
+            let effective_limit = request.limit.unwrap_or(manifest.default_limit);
+            enforce_interactive_row_policy(
+                effective_limit,
+                manifest.max_rows_without_export,
+                request.export_mode,
+                request.confirmation_token.as_deref(),
+                &mut refusals,
+            );
+            effective_limit
+        }
+        DatasetPlanScope::CopySource => DEFAULT_MAX_RESULT_ROWS,
+    };
 
     if !refusals.is_empty() {
         return Err(refusals);
@@ -597,26 +677,43 @@ fn plan_dataset_query_bounded(
         sql.push_str(" ORDER BY ");
         sql.push_str(&sort_terms.join(", "));
     }
-    sql.push_str(" LIMIT ");
-    sql.push_str(&push_binding(
-        &mut bindings,
-        &mut next_binding,
-        DtypeClass::Number,
-        effective_limit.to_string(),
-    ));
+    if let Some(source_row_limit) = source_row_limit {
+        sql.push_str(" LIMIT ");
+        sql.push_str(&push_binding(
+            &mut bindings,
+            &mut next_binding,
+            DtypeClass::Number,
+            source_row_limit.to_string(),
+        ));
+    }
 
     let (guardrails, mut warnings) = planner_guardrails_with_timeout(
         &sql,
-        effective_limit,
+        result_row_cap,
         result_byte_cap,
-        request.export_mode,
+        scope == DatasetPlanScope::CopySource || request.export_mode,
         request.warehouse.clone(),
         query_tag(request),
         statement_timeout_seconds,
     )
     .map_err(|refusal| vec![refusal])?;
-    warnings.extend(warnings_for_request(request));
-    let plan_id = plan_id(&sql, &bindings, &guardrails, manifest, request);
+    match scope {
+        DatasetPlanScope::ResultRows => warnings.extend(warnings_for_request(request)),
+        DatasetPlanScope::CopySource => {
+            for warning in &mut warnings {
+                if warning.code == "unconstrained_query" {
+                    warning.message = "COPY source appears unconstrained; response row and byte caps apply to unload metadata, not source rows".to_owned();
+                }
+            }
+            if source_row_limit.is_none() {
+                warnings.push(PlanWarning {
+                    code: "FSNOW_COPY_SOURCE_UNLIMITED".to_owned(),
+                    message: "no source row limit supplied; COPY unloads all matching rows subject to the statement timeout; response caps bound only unload metadata".to_owned(),
+                });
+            }
+        }
+    }
+    let plan_id = plan_id(&sql, &bindings, &guardrails, manifest, request, scope);
 
     Ok(QueryPlan {
         plan_id,
@@ -1570,6 +1667,7 @@ fn plan_id(
     guardrails: &PlanGuardrails,
     manifest: &DatasetManifest,
     request: &DatasetQueryRequest,
+    scope: DatasetPlanScope,
 ) -> String {
     let mut identity_guardrails = guardrails.clone();
     identity_guardrails.query_tag = serde_json::json!(&request.query_tag_policy).to_string();
@@ -1580,7 +1678,10 @@ fn plan_id(
     ])
     .to_string();
     query_plan_identity(
-        "dataset",
+        match scope {
+            DatasetPlanScope::ResultRows => "dataset",
+            DatasetPlanScope::CopySource => "dataset_copy_source",
+        },
         sql,
         bindings,
         &identity_guardrails,
@@ -1680,6 +1781,286 @@ mod tests {
         RoleConfidence,
     };
     use crate::operator::{OperatorArity, OutputDtypeRule, built_in_operator_catalog};
+
+    #[test]
+    fn copy_source_omits_interactive_default_without_changing_query_or_local_export()
+    -> Result<(), String> {
+        let cx = franken_snowflake_core::capabilities::current_planner_cx();
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let operators = built_in_operator_catalog();
+        let request = base_dataset_request(None);
+        let copy = plan_dataset_copy_source_with_byte_cap(
+            &cx, &manifest, &columns, &operators, &request, 4096,
+        )
+        .map_err(|errors| format!("{errors:?}"))?;
+        assert_eq!(copy.source_row_limit, None);
+        assert_eq!(
+            copy.plan.sql,
+            "SELECT \"ENTITY_ID\", \"EVENT_DATE\", \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\""
+        );
+        assert!(copy.plan.bindings.is_empty());
+        assert_eq!(copy.plan.guardrails.result_row_cap, DEFAULT_MAX_RESULT_ROWS);
+        assert_eq!(copy.plan.guardrails.result_byte_cap, 4096);
+        assert!(
+            copy.plan
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "FSNOW_COPY_SOURCE_UNLIMITED")
+        );
+        assert!(
+            copy.plan
+                .warnings
+                .iter()
+                .all(|warning| !warning.message.contains("default_limit was applied"))
+        );
+        assert!(copy.plan.warnings.iter().all(|warning| {
+            !warning
+                .message
+                .contains("row and byte caps remain enforced")
+        }));
+
+        for export_mode in [false, true] {
+            let mut legacy_request = request.clone();
+            legacy_request.export_mode = export_mode;
+            let legacy = plan_dataset_query(&manifest, &columns, &operators, &legacy_request)
+                .map_err(|errors| format!("{errors:?}"))?;
+            assert!(legacy.sql.ends_with(" LIMIT ?"));
+            assert_eq!(legacy.bindings["1"].value, "1000");
+            assert_eq!(legacy.guardrails.result_row_cap, 1000);
+        }
+
+        let mut changed_interactive_defaults = manifest;
+        changed_interactive_defaults.default_limit = 3;
+        changed_interactive_defaults.max_rows_without_export = 2;
+        let unaffected = plan_dataset_copy_source_with_byte_cap(
+            &cx,
+            &changed_interactive_defaults,
+            &columns,
+            &operators,
+            &request,
+            4096,
+        )
+        .map_err(|errors| format!("{errors:?}"))?;
+        assert_eq!(copy, unaffected);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_source_shares_exact_axis_summary_order_and_time_travel_compilation()
+    -> Result<(), String> {
+        let cx = franken_snowflake_core::capabilities::current_planner_cx();
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let operators = built_in_operator_catalog();
+        let mut request = base_dataset_request(None);
+        request.entity = Some("ENTITY'; DROP TABLE X; --".to_owned());
+        request.from = Some("2024-01-01".to_owned());
+        request.to = Some("2024-12-31".to_owned());
+        request.as_of = Some("2024-12-31T23:59:59Z".to_owned());
+        request.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+            "VALUE",
+            "gte",
+            json!("9007199254740993.01"),
+        )));
+        request.summarize = Some(
+            serde_json::from_value(json!({
+                "group_by": ["ENTITY_ID"],
+                "metrics": [
+                    {"op":"count","as":"rows"},
+                    {"op":"sum","column":"VALUE","as":"total"}
+                ],
+                "having": {"column":"rows","op":"gte","value":2}
+            }))
+            .map_err(|error| error.to_string())?,
+        );
+        request.order_by = vec![DatasetSortKey {
+            column: "total".to_owned(),
+            direction: SortDirection::Desc,
+            nulls: NullPlacement::Last,
+        }];
+        let source = plan_dataset_copy_source_with_byte_cap(
+            &cx, &manifest, &columns, &operators, &request, 4096,
+        )
+        .map_err(|errors| format!("{errors:?}"))?;
+        assert_eq!(
+            source.plan.sql,
+            concat!(
+                "SELECT \"ENTITY_ID\", COUNT(*) AS \"rows\", SUM(\"VALUE\") AS \"total\" ",
+                "FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" ",
+                "AT(TIMESTAMP => '2024-12-31T23:59:59Z'::TIMESTAMP_TZ) ",
+                "WHERE \"ENTITY_ID\" = ? AND \"EVENT_DATE\" >= ? AND \"EVENT_DATE\" <= ? AND \"VALUE\" >= ? ",
+                "GROUP BY \"ENTITY_ID\" HAVING COUNT(*) >= ? ORDER BY 3 DESC NULLS LAST"
+            )
+        );
+        assert!(!source.plan.sql.contains("DROP TABLE"));
+        assert!(!source.plan.sql.contains("9007199254740993.01"));
+        let values: Vec<_> = source
+            .plan
+            .bindings
+            .values()
+            .map(|binding| (binding.binding_type.as_str(), binding.value.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("TEXT", "ENTITY'; DROP TABLE X; --"),
+                ("TEXT", "2024-01-01"),
+                ("TEXT", "2024-12-31"),
+                ("TEXT", "9007199254740993.01"),
+                ("FIXED", "2"),
+            ]
+        );
+        assert_eq!(source.plan.pushdown.axis_filters, 3);
+        assert_eq!(source.plan.pushdown.predicate_filters, 2);
+        assert!(source.plan.pushdown.all_predicates_pushed_down);
+
+        request.limit = Some(20_000_001);
+        let bounded = plan_dataset_copy_source_with_byte_cap(
+            &cx, &manifest, &columns, &operators, &request, 4096,
+        )
+        .map_err(|errors| format!("{errors:?}"))?;
+        assert_eq!(bounded.source_row_limit, Some(20_000_001));
+        assert_eq!(bounded.plan.sql, format!("{} LIMIT ?", source.plan.sql));
+        assert_eq!(bounded.plan.bindings["6"].binding_type, "FIXED");
+        assert_eq!(bounded.plan.bindings["6"].value, "20000001");
+        assert_eq!(
+            bounded.plan.guardrails.result_row_cap,
+            DEFAULT_MAX_RESULT_ROWS
+        );
+        assert!(
+            bounded
+                .plan
+                .warnings
+                .iter()
+                .all(|warning| warning.code != "FSNOW_COPY_SOURCE_UNLIMITED")
+        );
+        assert!(plan_dataset_query(&manifest, &columns, &operators, &request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn copy_source_identity_covers_bindings_authority_and_response_budgets() -> Result<(), String> {
+        let cx = franken_snowflake_core::capabilities::current_planner_cx();
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let operators = built_in_operator_catalog();
+        let compile = |request: &DatasetQueryRequest, columns: &[ColumnCatalogEntry], bytes| {
+            plan_dataset_copy_source_with_byte_cap(
+                &cx, &manifest, columns, &operators, request, bytes,
+            )
+            .map_err(|errors| format!("{errors:?}"))
+        };
+        let mut request = base_dataset_request(Some(DEFAULT_MAX_RESULT_ROWS));
+        request.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+            "VALUE",
+            "eq",
+            json!("42"),
+        )));
+        let base = compile(&request, &columns, 4096)?;
+        let query = plan_dataset_query_bounded(&manifest, &columns, &operators, &request, 4096)
+            .map_err(|errors| format!("{errors:?}"))?;
+        assert_eq!(base.plan.sql, query.sql);
+        assert_eq!(base.plan.bindings, query.bindings);
+        assert_eq!(base.plan.guardrails, query.guardrails);
+        assert_ne!(
+            base.plan.plan_id, query.plan_id,
+            "COPY source identity needs its own domain"
+        );
+
+        let mut changed = request.clone();
+        changed.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+            "VALUE",
+            "eq",
+            json!("43"),
+        )));
+        let changed_values = compile(&changed, &columns, 4096)?;
+        assert_eq!(base.plan.sql, changed_values.plan.sql);
+        assert_ne!(base.plan.plan_id, changed_values.plan.plan_id);
+        let mut changed_types = columns.clone();
+        changed_types[2].dtype_class = DtypeClass::String;
+        changed_types[2].snowflake_type = "TEXT".to_owned();
+        let changed_types = compile(&request, &changed_types, 4096)?;
+        assert_eq!(base.plan.sql, changed_types.plan.sql);
+        assert_eq!(
+            base.plan.bindings["1"].value,
+            changed_types.plan.bindings["1"].value
+        );
+        assert_ne!(
+            base.plan.bindings["1"].binding_type,
+            changed_types.plan.bindings["1"].binding_type
+        );
+        assert_ne!(base.plan.plan_id, changed_types.plan.plan_id);
+
+        let mut variants = Vec::new();
+        let mut changed = request.clone();
+        changed.profile_fingerprint = "profile:other-authority".to_owned();
+        variants.push(changed);
+        let mut changed = request.clone();
+        changed.role = Some("OTHER_ROLE".to_owned());
+        variants.push(changed);
+        let mut changed = request.clone();
+        changed.warehouse = Some("OTHER_WAREHOUSE".to_owned());
+        variants.push(changed);
+        let mut changed = request.clone();
+        changed.statement_timeout_seconds = Some(61);
+        variants.push(changed);
+        let mut changed = request.clone();
+        changed.query_tag_policy = DatasetQueryTagPolicy::Fixed("COPY_EXPORT".to_owned());
+        variants.push(changed);
+        for changed in variants {
+            assert_ne!(
+                base.plan.plan_id,
+                compile(&changed, &columns, 4096)?.plan.plan_id
+            );
+        }
+        assert_ne!(
+            base.plan.plan_id,
+            compile(&request, &columns, 8192)?.plan.plan_id
+        );
+        request.trace_id = "different-invocation".to_owned();
+        assert_eq!(
+            base.plan.plan_id,
+            compile(&request, &columns, 4096)?.plan.plan_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copy_source_retains_shared_refusals_and_timeout_guardrails() {
+        let cx = franken_snowflake_core::capabilities::current_planner_cx();
+        let manifest = fixture_manifest("events_daily");
+        let columns = fixture_columns("events_daily");
+        let operators = built_in_operator_catalog();
+        let compile = |request: &DatasetQueryRequest, bytes| {
+            plan_dataset_copy_source_with_byte_cap(
+                &cx, &manifest, &columns, &operators, request, bytes,
+            )
+        };
+        let base = base_dataset_request(None);
+        assert!(compile(&base, 0).is_err());
+        let mut changed = base.clone();
+        changed.statement_timeout_seconds = Some(0);
+        assert!(compile(&changed, 4096).is_err());
+        changed.statement_timeout_seconds = Some(86_401);
+        assert!(compile(&changed, 4096).is_err());
+        let mut changed = base.clone();
+        changed.select = vec!["VALUE\"; DROP TABLE X".to_owned()];
+        assert!(compile(&changed, 4096).is_err());
+        let mut changed = base.clone();
+        changed.filter = Some(PredicateAst::Leaf(LeafPredicate::new(
+            "UNKNOWN",
+            "eq",
+            json!(1),
+        )));
+        assert!(compile(&changed, 4096).is_err());
+        let mut changed = base.clone();
+        changed.as_of = Some("not-a-timestamp".to_owned());
+        assert!(compile(&changed, 4096).is_err());
+        let mut changed = base;
+        changed.dataset_id = "other-dataset".to_owned();
+        assert!(compile(&changed, 4096).is_err());
+    }
 
     /// Bug found 2026-09-26 against the SQL API docs ("Using bind variables in
     /// a statement"): the planner bound date strings as DATE, which takes epoch
