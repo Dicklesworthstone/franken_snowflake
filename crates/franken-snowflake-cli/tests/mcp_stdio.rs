@@ -318,6 +318,32 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     seed_catalog_diff_history(&data_dir);
     seed_column_lineage(&data_dir);
     seed_stage_copy_dataset(&data_dir);
+    let history_receipt = format!(
+        "blake3:{}",
+        franken_snowflake_cache::ContentAddress::blake3(
+            serde_json::json!({"statement_handle": "recover-me"})
+                .to_string()
+                .as_bytes(),
+        )
+        .digest_hex,
+    );
+    let receipt_without_profile = |id, name, export| {
+        let mut arguments = serde_json::json!({
+            "statement_handle": "recover-me",
+            "source_receipt": history_receipt,
+        });
+        if export {
+            arguments["out"] = serde_json::json!("receipt-without-profile.csv");
+        }
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        .to_string()
+    };
+    let fetch_without_profile = receipt_without_profile(212, "query_fetch", false);
+    let status_without_profile = receipt_without_profile(213, "query_status", false);
+    let export_without_profile = receipt_without_profile(214, "export_fetch", true);
     let mut child = Command::new(BIN)
         .args(["mcp", "serve", "--stdio"])
         .env_clear()
@@ -401,6 +427,12 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":206,"method":"tools/call","params":{"name":"export_plan","arguments":{"dataset_id":"stagecopy-events","entity":"stage-copy-entity-canary","from":"2024-01-01","to":"2024-12-31","as_of":"2025-01-01T00:00:00Z","select":"EVENT_DATE,VALUE","filter":"{\"column\":\"VALUE\",\"op\":\"gte\",\"value\":\"100.125\"}","order_by":"[{\"column\":\"EVENT_DATE\",\"direction\":\"desc\"}]","limit":"17","location":"@exports/events","format":"csv","compression":"gzip","header":"false","max_file_size":"2000000","role":"ANALYST","warehouse":"COPY_WH","statement_timeout":97,"query_tag":"mcp-copy-parity"}}}"#,
         r#"{"jsonrpc":"2.0","id":207,"method":"tools/call","params":{"name":"export_copy","arguments":{"dataset_id":"stagecopy-events","entity":"stage-copy-entity-canary","from":"2024-01-01","to":"2024-12-31","as_of":"2025-01-01T00:00:00Z","select":"EVENT_DATE,VALUE","filter":"{\"column\":\"VALUE\",\"op\":\"gte\",\"value\":\"100.125\"}","order_by":"[{\"column\":\"EVENT_DATE\",\"direction\":\"desc\"}]","limit":"17","location":"@exports/events","format":"csv","compression":"gzip","header":"false","max_file_size":"2000000","role":"ANALYST","warehouse":"COPY_WH","statement_timeout":97,"query_tag":"mcp-copy-parity"}}}"#,
         r#"{"jsonrpc":"2.0","id":208,"method":"tools/call","params":{"name":"export_copy","arguments":{"profile":"demo","sql":"SELECT 1","location":"@exports/dry-refusal","dry_run":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":209,"method":"tools/call","params":{"name":"query_fetch","arguments":{"statement_handle":"accepted-handle","profile":"demo","source_receipt":"--profile=other"}}}"#,
+        r#"{"jsonrpc":"2.0","id":210,"method":"tools/call","params":{"name":"query_status","arguments":{"statement_handle":"accepted-handle","profile":"demo","source_receipt":"--profile=other"}}}"#,
+        r#"{"jsonrpc":"2.0","id":211,"method":"tools/call","params":{"name":"export_fetch","arguments":{"statement_handle":"accepted-handle","profile":"demo","source_receipt":"--profile=other","out":"receipt-invalid.csv"}}}"#,
+        fetch_without_profile.as_str(),
+        status_without_profile.as_str(),
+        export_without_profile.as_str(),
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -682,6 +714,98 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         );
     }
 
+    // Source receipts supplement a caller-selected profile. Malformed option
+    // values stay data, and even a stored receipt cannot choose a profile.
+    for (id, domain, verb, missing_profile) in [
+        (209, "query", "fetch", false),
+        (210, "query", "status", false),
+        (211, "export", "fetch", false),
+        (212, "query", "fetch", true),
+        (213, "query", "status", true),
+        (214, "export", "fetch", true),
+    ] {
+        let handle = if missing_profile {
+            "recover-me"
+        } else {
+            "accepted-handle"
+        };
+        let receipt = if missing_profile {
+            history_receipt.as_str()
+        } else {
+            "--profile=other"
+        };
+        let mut args = [domain, verb, handle].map(str::to_owned).to_vec();
+        if !missing_profile {
+            args.extend(["--profile", "demo"].map(str::to_owned));
+        }
+        args.push(format!("--source-receipt={receipt}"));
+        if domain == "export" {
+            args.extend([
+                "--out".to_owned(),
+                if missing_profile {
+                    "receipt-without-profile.csv"
+                } else {
+                    "receipt-invalid.csv"
+                }
+                .to_owned(),
+                "--sandbox-out".to_owned(),
+            ]);
+        }
+        args.push("--json".to_owned());
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI receipt-backed observation refusal");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI observation JSON");
+        let via_mcp: serde_json::Value = serde_json::from_str(
+            responses[&id]["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP observation shares the CLI refusal"),
+        )
+        .expect("MCP observation JSON");
+        assert!(!cli.status.success(), "{via_cli}");
+        assert_eq!(via_cli["ok"], false);
+        assert_eq!(via_cli["command_id"], format!("{domain}.{verb}"));
+        assert_eq!(
+            via_cli["output_contract_id"],
+            format!("fsnow.{domain}.{verb}.v1")
+        );
+        assert_eq!(responses[&id]["result"]["isError"], true);
+        assert_ne!(via_cli["data_source"], "live");
+        if missing_profile {
+            assert_eq!(via_cli["error"]["code"], "FSNOW-1002", "{via_cli}");
+            assert!(via_cli["profile_id"].is_null(), "{via_cli}");
+            assert!(
+                via_cli["error"]["message"]
+                    .as_str()
+                    .expect("missing profile message")
+                    .contains("Missing --profile"),
+                "{via_cli}",
+            );
+        } else {
+            assert_eq!(via_cli["error"]["code"], "FSNOW-7002", "{via_cli}");
+            assert_eq!(via_cli["profile_id"], "demo");
+            assert!(
+                via_cli["error"]["message"]
+                    .as_str()
+                    .expect("invalid receipt message")
+                    .contains("--source-receipt"),
+                "{via_cli}",
+            );
+        }
+        assert_eq!(stable(via_mcp), stable(via_cli), "observation request {id}");
+    }
+    assert!(!data_dir.join("exports/receipt-invalid.csv").exists());
+    assert!(
+        !data_dir
+            .join("exports/receipt-without-profile.csv")
+            .exists()
+    );
+
     for (id, target, database, expected_exit) in [
         (34, "diff-target", None, 0),
         (35, "diff-other-profile", None, 7),
@@ -862,6 +986,29 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert_eq!(hint("text_search", "readOnlyHint"), Some(true.into()));
     assert_eq!(hint("text_fetch", "readOnlyHint"), Some(true.into()));
     assert_eq!(hint("text_fetch", "openWorldHint"), Some(false.into()));
+
+    for name in ["query_fetch", "query_status", "export_fetch"] {
+        let schema = &tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("receipt-aware observation tool")["inputSchema"];
+        assert_eq!(schema["properties"]["source_receipt"]["type"], "string");
+        assert!(
+            !schema["required"]
+                .as_array()
+                .expect("required parameter list")
+                .iter()
+                .any(|required| required == "source_receipt"),
+            "{name} must still observe by handle alone",
+        );
+        assert!(
+            schema["properties"]["source_receipt"]["description"]
+                .as_str()
+                .expect("receipt authority contract")
+                .contains("never selects or overrides a profile"),
+            "{name}",
+        );
+    }
 
     // Catalog navigation reaches the same credential boundary through MCP.
     // Flag-like exact names stay values, and neither path fabricates inventory.

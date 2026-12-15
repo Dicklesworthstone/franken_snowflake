@@ -320,6 +320,7 @@ struct QueryHandleOptions {
     limit: Option<String>,
     offset: Option<String>,
     wait_timeout: Option<String>,
+    source_receipt: Option<String>,
     raw_cells: bool,
     progress: bool,
     require_live: bool,
@@ -667,9 +668,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.fetch",
-        invocation: "franken-snowflake query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--offset <rows>] [--raw-cells] [--progress] --json",
+        invocation: "franken-snowflake query fetch <statement-handle> --profile <profile> [--source-receipt <hash>] [--wait-timeout <secs>] [--limit <rows>] [--offset <rows>] [--raw-cells] [--progress] --json",
         output_contract_id: "fsnow.query.fetch.v1",
-        description: "Retrieve an existing SQL API statement's results, including ordered batch children. An explicit --offset (including 0) fetches one bounded page of a single statement, skipping unrelated partitions and reporting the next offset. GET-only; ending the local wait leaves the remote statement untouched. Original-format-dependent temporal and binary cells remain wire strings.",
+        description: "Retrieve an existing SQL API statement's results, including ordered batch children. An explicit --offset fetches one bounded page. GET-only; ending the local wait leaves the remote statement untouched. An optional verified --source-receipt preserves source dataset provenance and enables typed temporal/binary cells only when it proves the original output formats; otherwise those cells remain wire strings.",
         read_only: true,
         provider_network: true,
         mutates_local_state: true,
@@ -677,7 +678,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "query.status",
-        invocation: "franken-snowflake query status <statement-handle> --profile <profile> [--wait-timeout <secs>] --json",
+        invocation: "franken-snowflake query status <statement-handle> --profile <profile> [--source-receipt <hash>] [--wait-timeout <secs>] --json",
         output_contract_id: "fsnow.query.status.v1",
         description: "Inspect an existing SQL API statement once without fetching further partitions. A running statement is a successful observation with exit 6.",
         read_only: true,
@@ -807,7 +808,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "export.fetch",
-        invocation: "franken-snowflake export fetch <statement-handle> [--profile <profile>] --out <path> [--format csv|jsonl|parquet] [--compression none|snappy|gzip] [--max-rows <n>] [--wait-timeout <secs>] [--overwrite] [--sandbox-out] [--require-live] [--progress] --json",
+        invocation: "franken-snowflake export fetch <statement-handle> [--profile <profile>] [--source-receipt <hash>] --out <path> [--format csv|jsonl|parquet] [--compression none|snappy|gzip] [--max-rows <n>] [--wait-timeout <secs>] [--overwrite] [--sandbox-out] [--require-live] [--progress] --json",
         output_contract_id: "fsnow.export.fetch.v1",
         description: "Stream an existing statement's complete result into an atomic, content-addressed local CSV/JSONL/Parquet artifact using GETs only. No SQL is submitted; ending the local wait leaves the remote statement untouched. Batch parents require an individual child handle.",
         read_only: false,
@@ -1588,6 +1589,7 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                     limit: value_after(args, "--limit"),
                     offset: value_after(args, "--offset"),
                     wait_timeout: value_after(args, "--wait-timeout"),
+                    source_receipt: value_after(args, "--source-receipt"),
                     raw_cells: has_flag(args, "--raw-cells"),
                     progress: has_flag(args, "--progress"),
                     require_live: has_flag(args, "--require-live"),
@@ -3844,6 +3846,12 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 ),
                 PROFILE_INPUT,
                 input(
+                    "source_receipt",
+                    "string",
+                    false,
+                    "Verified original submission receipt for this handle and authority; retain dataset evidence and known output formats without resubmitting (--source-receipt)",
+                ),
+                input(
                     "wait_timeout",
                     "integer",
                     false,
@@ -4138,6 +4146,12 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "positional: one existing SQL API statement handle (use a child handle for a batch)",
             ),
             PROFILE_INPUT,
+            input(
+                "source_receipt",
+                "string",
+                false,
+                "Verified original submission receipt for this handle and authority; retain source provenance and known typed output formats (--source-receipt)",
+            ),
             input(
                 "format",
                 "string",
@@ -6901,6 +6915,11 @@ fn query_handle_dispatch(
     if let Err(error) = query_options::parse_fetch_offset(options.offset.as_deref()) {
         return failure(error);
     }
+    if let Some(hash) = options.source_receipt.as_deref()
+        && let Err(error) = query_options::validate_source_receipt_hash(hash)
+    {
+        return failure(error);
+    }
     let Some(ref profile_id) = profile else {
         return usage_error(
             format,
@@ -6973,6 +6992,7 @@ fn query_handle_live_dispatch(
                 "requested_options",
                 json_object(vec![
                     ("wait_timeout", option_json(options.wait_timeout)),
+                    ("source_receipt", option_json(options.source_receipt)),
                     ("limit", option_json(options.limit)),
                     ("offset", option_json(options.offset)),
                     ("raw_cells", Json::Bool(options.raw_cells)),
@@ -7640,6 +7660,7 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--column"
             | "--command-id"
             | "--statement-handle"
+            | "--source-receipt"
             | "--trace-id"
             | "--columns"
             | "--compression"
@@ -10894,6 +10915,8 @@ mod tests {
                     "demo",
                     "--wait-timeout",
                     "17",
+                    "--source-receipt",
+                    "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
                     "--require-live",
                     "--json",
                 ]
@@ -10915,6 +10938,10 @@ mod tests {
             assert_eq!(statement_handle, "01bcaafe-0000");
             assert_eq!(actual, status_only);
             assert_eq!(options.wait_timeout.as_deref(), Some("17"));
+            assert_eq!(
+                options.source_receipt.as_deref(),
+                Some("ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12")
+            );
             assert!(options.require_live);
             let spec = COMMAND_SPECS
                 .iter()

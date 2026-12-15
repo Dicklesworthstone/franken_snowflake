@@ -1,6 +1,7 @@
 //! GET-only recovery of an existing SQL API statement. Observing a handle never
 //! adopts its remote cancellation obligation and never submits replacement SQL.
 
+use super::observation_source::{self, ObservationSource};
 use super::*;
 use franken_snowflake_sqlapi::driver::{
     MultiStatementResult, StatementStatus, check_statement_status_with_auth, fetch_statement_page,
@@ -73,10 +74,24 @@ pub(crate) fn run_query_handle_outcome(
         Ok(None) => None,
         Err(error) => return fail(&error),
     };
+    let source = match options
+        .source_receipt
+        .as_deref()
+        .map(|receipt| observation_source::load(receipt, &profile, &statement_handle))
+        .transpose()
+    {
+        Ok(source) => source,
+        Err(error) => return fail(&error),
+    };
     let conn = match LiveConn::resolve_for_handle(&profile) {
         Ok(conn) => conn,
         Err(error) => return fail(&error),
     };
+    if let Some(source) = &source
+        && let Err(error) = source.require_authority(&profile, &conn.account, &conn.user)
+    {
+        return fail(&error);
+    }
     let poll_plan = PollPlan::with_max_polls(conn.max_polls)
         .with_partition_concurrency(conn.partition_concurrency)
         .with_row_cap(Some(emit_cap))
@@ -145,6 +160,7 @@ pub(crate) fn run_query_handle_outcome(
         statement_handle: &statement_handle,
         wait_seconds,
         stats,
+        source: source.as_ref(),
     };
     match result {
         Err(error) => {
@@ -283,7 +299,7 @@ pub(crate) fn run_query_handle_outcome(
                 None,
                 serde_json::json!({"rows_included": true, "statements": entries}),
             );
-            let encoding = RowEncoding::for_observation(options.raw_cells);
+            let encoding = context.row_encoding(options.raw_cells);
             let mut outcome = if is_batch {
                 batch_success(
                     format,
@@ -385,7 +401,7 @@ fn page_outcome(
             "page": &page_evidence,
         }),
     );
-    let encoding = RowEncoding::for_observation(options.raw_cells);
+    let encoding = context.row_encoding(options.raw_cells);
     let projected = project_rows(&rows, rows.rows.len(), encoding);
     let (_, contract_id) = crate::handle_command_ids(false);
     let mut envelope = base_envelope(
@@ -457,13 +473,15 @@ fn set_page_continuation(
     };
     let handle = context.statement_handle;
     let profile = &context.conn.profile;
-    let prefix = format!("franken-snowflake query fetch {handle} --profile {profile} --json");
+    let source_flag = context.source_flag();
+    let prefix =
+        format!("franken-snowflake query fetch {handle} --profile {profile}{source_flag} --json");
     envelope
         .safe_next_commands
         .retain(|command| command != &prefix);
     if let Some(offset) = next_offset {
         let mut command = format!(
-            "franken-snowflake query fetch {handle} --profile {profile} --offset {offset} --limit {limit} --wait-timeout {}",
+            "franken-snowflake query fetch {handle} --profile {profile}{source_flag} --offset {offset} --limit {limit} --wait-timeout {}",
             context.wait_seconds,
         );
         for (enabled, flag) in [
@@ -488,9 +506,24 @@ pub(super) struct ObservationContext<'a> {
     pub(super) statement_handle: &'a str,
     pub(super) wait_seconds: u32,
     pub(super) stats: DriverStats,
+    pub(super) source: Option<&'a ObservationSource>,
 }
 
 impl ObservationContext<'_> {
+    fn row_encoding(&self, raw_cells: bool) -> RowEncoding {
+        if self.source.is_some_and(ObservationSource::known_jsonv2) {
+            RowEncoding::from_raw_cells(raw_cells)
+        } else {
+            RowEncoding::for_observation(raw_cells)
+        }
+    }
+
+    fn source_flag(&self) -> String {
+        self.source.map_or_else(String::new, |source| {
+            format!(" --source-receipt {}", source.receipt_id())
+        })
+    }
+
     pub(super) fn failure_status(&self, error: &SnowflakeError) -> &'static str {
         error
             .provider_failure
@@ -552,6 +585,7 @@ impl ObservationContext<'_> {
                 "result_bytes": self.stats.result_bytes,
                 "result_byte_cap": self.stats.result_byte_cap,
                 "details": extra,
+                "source_submission": self.source.map(ObservationSource::evidence_json),
             }),
             result_completeness: completeness,
             terminal_failure,
@@ -608,15 +642,30 @@ impl ObservationContext<'_> {
                 ("sql_preview_redacted".to_owned(), Json::Null),
                 ("original_session".to_owned(), Json::Null),
             ]);
+            if let Some(source) = self.source {
+                data.extend([
+                    (
+                        "source_receipt_id".to_owned(),
+                        json_string(source.receipt_id()),
+                    ),
+                    (
+                        "source_submission".to_owned(),
+                        Json::from_value(&source.evidence_json()),
+                    ),
+                ]);
+            }
         }
         let profile = &self.conn.profile;
         let handle = self.statement_handle;
+        let source_flag = self.source_flag();
         let mut commands = vec![format!(
-            "franken-snowflake query status {handle} --profile {profile} --json"
+            "franken-snowflake query status {handle} --profile {profile}{source_flag} --json"
         )];
         if !matches!(status, "failed" | "timed_out") {
             commands.extend([
-                format!("franken-snowflake query fetch {handle} --profile {profile} --json"),
+                format!(
+                    "franken-snowflake query fetch {handle} --profile {profile}{source_flag} --json"
+                ),
                 format!("franken-snowflake query cancel {handle} --profile {profile} --json"),
             ]);
         }

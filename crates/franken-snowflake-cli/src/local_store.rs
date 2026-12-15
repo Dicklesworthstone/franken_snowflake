@@ -347,6 +347,8 @@ pub struct RequestIdentity {
     pub sql_hash: String,
     pub request_fingerprint: String,
     pub bindings_shape_json: String,
+    /// Nonsecret authority and output-format evidence from the exact request.
+    pub observation_context: Option<serde_json::Value>,
 }
 
 /// Facts about a live execution, turned into a content-addressed receipt plus
@@ -832,6 +834,7 @@ fn record_execution_with_origin(
             "unsubmitted_preview.v1"
         },
         "request_fingerprint": request_identity.map(|identity| &identity.request_fingerprint),
+        "observation_context": request_identity.and_then(|identity| identity.observation_context.as_ref()),
         "sql_preview_redacted": sql_preview_redacted,
         "statement_handle": facts.statement_handle,
         "snowflake_query_id": facts.statement_handle,
@@ -1437,6 +1440,7 @@ mod tests {
             sql_hash: "exact-sql-hash".to_owned(),
             request_fingerprint: "exact-request-hash".to_owned(),
             bindings_shape_json: r#"{"1":{"type":"TEXT","value_redacted":true}}"#.to_owned(),
+            observation_context: None,
         };
         for (running, handle, expected_state) in [
             (true, "running-handoff", "running"),
@@ -1525,6 +1529,7 @@ mod tests {
             sql_hash: "sql-hash".to_owned(),
             request_fingerprint: "request-hash".to_owned(),
             bindings_shape_json: "{}".to_owned(),
+            observation_context: None,
         };
         let facts = || ExecutionFacts {
             command_id: "query.submit",
@@ -1589,6 +1594,7 @@ mod tests {
             sql_hash: "NOT_THE_ORIGINAL_SQL_HASH".to_owned(),
             request_fingerprint: "NOT_THE_ORIGINAL_REQUEST".to_owned(),
             bindings_shape_json: "{\"1\":\"TEXT\"}".to_owned(),
+            observation_context: Some(serde_json::json!({"must_not_be_adopted": true})),
         };
         let facts = ExecutionFacts {
             request_identity: Some(&identity),
@@ -1622,6 +1628,7 @@ mod tests {
             "normalized_sql_hash",
             "sql_preview_redacted",
             "request_fingerprint",
+            "observation_context",
             "sql_api_request_id",
             "accepted_by_snowflake",
         ] {

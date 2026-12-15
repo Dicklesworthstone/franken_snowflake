@@ -18,6 +18,7 @@ fn export_error(error: franken_snowflake_export::ExportError) -> SnowflakeError 
 
 struct ParquetSink {
     passive: bool,
+    wire_preserving: bool,
     file: Option<ArtifactFile>,
     writer: Option<StreamingParquetExport<ArtifactFile>>,
     options: ParquetWriterOptions,
@@ -44,7 +45,7 @@ impl ParquetSink {
                 .result_set_meta_data
                 .row_type
                 .iter()
-                .map(|column| export_column(column, self.passive))
+                .map(|column| export_column(column, self.wire_preserving))
                 .collect();
             let file = self.file.take().ok_or_else(|| {
                 SnowflakeError::new(
@@ -125,9 +126,11 @@ pub(super) fn stream_parquet_export(
     created_at_ms: u64,
 ) -> Result<(LiveRows, ExportReceipt, String), SnowflakeError> {
     let passive = query.is_passive();
+    let wire_preserving = query.wire_preserving();
     let deadline = query.publication_deadline();
     let sink = ParquetSink {
         passive,
+        wire_preserving,
         file: Some(file),
         writer: None,
         options,

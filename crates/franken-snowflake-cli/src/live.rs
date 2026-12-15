@@ -113,6 +113,7 @@ mod catalog_list;
 mod copy_tests;
 mod export_fetch;
 mod handle_query;
+mod observation_source;
 mod parquet_export;
 mod recover_query;
 mod submit_query;
@@ -174,12 +175,23 @@ enum ExportQuery<'a> {
         statement_handle: &'a str,
         poll_plan: PollPlan,
         stats: &'a mut DriverStats,
+        known_output_formats: bool,
     },
 }
 
 impl ExportQuery<'_> {
     fn is_passive(&self) -> bool {
         matches!(self, Self::Existing { .. })
+    }
+
+    fn wire_preserving(&self) -> bool {
+        matches!(
+            self,
+            Self::Existing {
+                known_output_formats: false,
+                ..
+            }
+        )
     }
 
     fn publication_deadline(&self) -> Option<Instant> {
@@ -203,6 +215,7 @@ fn execute_export_streaming<S: RowSink + 'static>(
             statement_handle,
             poll_plan,
             stats,
+            ..
         } => export_fetch::fetch_streaming(conn, statement_handle, poll_plan, stats, sink),
     }
 }
@@ -3155,6 +3168,7 @@ struct TextExportOptions {
 
 struct ExportSink {
     passive: bool,
+    wire_preserving: bool,
     options: TextExportOptions,
     file: Option<crate::export_path::ArtifactFile>,
     writer: Option<StreamingTextExport<crate::export_path::ArtifactFile>>,
@@ -3187,7 +3201,7 @@ impl ExportSink {
                 .result_set_meta_data
                 .row_type
                 .iter()
-                .map(|column| export_column(column, self.passive))
+                .map(|column| export_column(column, self.wire_preserving))
                 .collect();
             let Some(file) = self.file.take() else {
                 return Err(SnowflakeError::new(
@@ -3379,9 +3393,11 @@ fn stream_text_export(
     created_at_ms: u64,
 ) -> Result<(LiveRows, ExportReceipt, String), SnowflakeError> {
     let passive = query.is_passive();
+    let wire_preserving = query.wire_preserving();
     let deadline = query.publication_deadline();
     let sink = ExportSink {
         passive,
+        wire_preserving,
         options,
         file: Some(file),
         writer: None,
@@ -5862,6 +5878,9 @@ fn request_identity_for(
         sql_hash: local_store::blake3_hex(&request.statement),
         request_fingerprint: local_store::blake3_hex(&canonical.to_string()),
         bindings_shape_json: serde_json::json!(binding_shapes).to_string(),
+        observation_context: Some(observation_source::capture_context(
+            profile, account, user, request,
+        )),
     }
 }
 

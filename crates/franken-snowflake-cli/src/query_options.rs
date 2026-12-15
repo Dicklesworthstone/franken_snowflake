@@ -34,6 +34,21 @@ pub(crate) fn validate_statement_handle(handle: &str) -> Result<(), SnowflakeErr
     Ok(())
 }
 
+/// Check the public receipt reference before any live-only or file work.
+/// Content, submission identity and authority are verified when it is loaded.
+pub(crate) fn validate_source_receipt_hash(hash: &str) -> Result<(), SnowflakeError> {
+    let hash = hash.trim();
+    let hash = hash.strip_prefix("blake3:").unwrap_or(hash);
+    if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(SnowflakeError::new(
+            SnowflakeErrorCode::MetadataError,
+            "--source-receipt must be a BLAKE3 receipt hash",
+        ))
+    }
+}
+
 /// An explicit offset enables paging within one existing statement result.
 /// The signed bound matches Snowflake's row-count metadata and JSON contracts.
 pub(crate) fn parse_fetch_offset(raw: Option<&str>) -> Result<Option<u64>, SnowflakeError> {

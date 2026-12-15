@@ -508,9 +508,16 @@ fn recovery_success(
     envelope.budget_consumed = submission_budget(&submitted.stats, statement_count);
     let handle = crate::shell_argument(handle);
     let profile = crate::shell_argument(&conn.profile);
+    let source_receipt = recorded.as_ref().ok().map_or_else(String::new, |hash| {
+        format!(" --source-receipt {}", crate::shell_argument(hash))
+    });
     envelope.safe_next_commands = vec![
-        format!("franken-snowflake query status {handle} --profile {profile} --json"),
-        format!("franken-snowflake query fetch {handle} --profile {profile} --json"),
+        format!(
+            "franken-snowflake query status {handle} --profile {profile}{source_receipt} --json"
+        ),
+        format!(
+            "franken-snowflake query fetch {handle} --profile {profile}{source_receipt} --json"
+        ),
         format!("franken-snowflake query cancel {handle} --profile {profile} --json"),
     ];
     match recorded {

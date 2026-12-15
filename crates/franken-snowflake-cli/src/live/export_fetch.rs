@@ -1,6 +1,7 @@
 //! Stream an existing SQL API result to a local artifact using only GETs.
 //! The observation never adopts the remote statement's cancellation obligation.
 
+use super::observation_source::{self, ObservationSource};
 use super::*;
 use crate::export_fetch::ExportFetchSpec;
 use crate::query_options::{parse_wait_timeout, validate_statement_handle};
@@ -38,6 +39,15 @@ pub(crate) fn export_fetch_outcome(
     if let Err(error) = validate_statement_handle(&spec.statement_handle) {
         return fail(&error);
     }
+    let source = match spec
+        .source_receipt
+        .as_deref()
+        .map(|receipt| observation_source::load(receipt, &profile, &spec.statement_handle))
+        .transpose()
+    {
+        Ok(source) => source,
+        Err(error) => return fail(&error),
+    };
     let wait_seconds = match parse_wait_timeout(spec.wait_timeout.as_deref()) {
         Ok(seconds) => seconds,
         Err(error) => return fail(&error),
@@ -117,6 +127,12 @@ pub(crate) fn export_fetch_outcome(
         Ok(conn) => conn.with_progress(spec.progress),
         Err(error) => return fail(&error),
     };
+    if let Some(source) = &source
+        && let Err(error) = source.require_authority(&profile, &conn.account, &conn.user)
+    {
+        return fail(&error);
+    }
+    let known_output_formats = source.as_ref().is_some_and(ObservationSource::known_jsonv2);
     if let Err(error) = enforce_require_live(spec.require_live, DataSource::Live) {
         return fail(&error);
     }
@@ -151,6 +167,7 @@ pub(crate) fn export_fetch_outcome(
         statement_handle: &spec.statement_handle,
         poll_plan,
         stats: &mut stats,
+        known_output_formats,
     };
     let result = if let Some(options) = parquet_options {
         parquet_export::stream_parquet_export(
@@ -187,6 +204,7 @@ pub(crate) fn export_fetch_outcome(
         statement_handle: &spec.statement_handle,
         wait_seconds,
         stats,
+        source: source.as_ref(),
     };
     let (rows, receipt, log_line) = match result {
         Ok(done) => done,
@@ -234,11 +252,12 @@ pub(crate) fn export_fetch_outcome(
         .columns
         .iter()
         .map(|column| {
-            let wire = passive_export_uses_wire(
-                &column.type_name,
-                column.precision.map(i64::from),
-                column.scale.map(i64::from),
-            );
+            let wire = !known_output_formats
+                && passive_export_uses_wire(
+                    &column.type_name,
+                    column.precision.map(i64::from),
+                    column.scale.map(i64::from),
+                );
             serde_json::json!({
                 "name": column.name,
                 "snowflake_type": column.type_name,
@@ -528,6 +547,7 @@ mod tests {
             wait_timeout: Some("17".to_owned()),
             require_live: true,
             progress: false,
+            source_receipt: None,
         }
     }
 
@@ -625,6 +645,228 @@ mod tests {
             assert!(body["sql_api_request_id"].is_null());
             assert!(body["session"]["database"].is_null());
             assert!(!body.to_string().contains("NOT_THE_ORIGINAL_DATABASE"));
+        }
+    }
+
+    /// Use real discovery, semantic planning, async handoff and receipt
+    /// persistence; only the provider exchange is scripted.
+    fn submit_export_dataset(script: &test_support::Script, handle: &str) -> serde_json::Value {
+        let profile = "fetch_export";
+        let conn = LiveConn::resolve(profile, &SessionOverrides::default()).unwrap();
+        let input = CatalogDiscoveryInput {
+            profile_id: profile.to_owned(),
+            profile_fingerprint: conn.catalog_profile_fingerprint(),
+            database: Some("DB".to_owned()),
+            schema: Some("PUBLIC".to_owned()),
+            object: None,
+            snapshot_id: format!("observation-source-{handle}"),
+            discovered_at: "2026-12-14T00:00:00Z".to_owned(),
+            data_source: DataSourceClass::Live,
+            command_id: "catalog.scan".to_owned(),
+            trace_id: format!("observation-source-catalog-{handle}"),
+            redactions_applied: Vec::new(),
+        };
+        let tables = CatalogDiscoveryTables {
+            databases: None,
+            schemas: None,
+            tables: completed(
+                "source-table",
+                &[
+                    ("TABLE_CATALOG", "TEXT"),
+                    ("TABLE_SCHEMA", "TEXT"),
+                    ("TABLE_NAME", "TEXT"),
+                    ("TABLE_TYPE", "TEXT"),
+                ],
+                &[vec![
+                    Some("DB"),
+                    Some("PUBLIC"),
+                    Some("EVENTS"),
+                    Some("BASE TABLE"),
+                ]],
+            ),
+            columns: completed(
+                "source-columns",
+                &[
+                    ("TABLE_CATALOG", "TEXT"),
+                    ("TABLE_SCHEMA", "TEXT"),
+                    ("TABLE_NAME", "TEXT"),
+                    ("COLUMN_NAME", "TEXT"),
+                    ("ORDINAL_POSITION", "FIXED"),
+                    ("DATA_TYPE", "TEXT"),
+                    ("IS_NULLABLE", "TEXT"),
+                ],
+                &[
+                    vec![
+                        Some("DB"),
+                        Some("PUBLIC"),
+                        Some("EVENTS"),
+                        Some("D"),
+                        Some("1"),
+                        Some("DATE"),
+                        Some("YES"),
+                    ],
+                    vec![
+                        Some("DB"),
+                        Some("PUBLIC"),
+                        Some("EVENTS"),
+                        Some("B"),
+                        Some("2"),
+                        Some("BINARY"),
+                        Some("YES"),
+                    ],
+                ],
+            ),
+        };
+        let snapshot = build_snapshot_from_information_schema(&input, &tables);
+        let id = snapshot.datasets[0].id.clone();
+        let store = local_store::open_store().unwrap();
+        persist_snapshot(&*store.cache, &input, &snapshot, 1).unwrap();
+        let spec = crate::dataset_mode::DatasetQuerySpec {
+            dataset_id: id,
+            select: vec!["D".to_owned(), "B".to_owned()],
+            limit: Some("1".to_owned()),
+            ..Default::default()
+        };
+        let options = QueryRunOptions::default();
+        let planned = crate::dataset_mode::plan_dataset_submission(
+            OutputFormat::Json,
+            "source-dataset-handoff",
+            &spec,
+            &options,
+        )
+        .unwrap_or_else(|error| panic!("dataset refused: {}", envelope(error)));
+        script.set_submissions(vec![Ok(
+            franken_snowflake_sqlapi::driver::StatementSubmission::Running(StatementHandle::new(
+                handle,
+            )),
+        )]);
+        let submitted = envelope(submit_query::submit_dataset_query_outcome(
+            OutputFormat::Json,
+            "source-dataset-handoff".to_owned(),
+            planned,
+            &options,
+        ));
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        submitted
+    }
+
+    #[test]
+    fn source_receipt_restores_dataset_and_typed_exports_without_resubmitting() {
+        for format in ["csv", "jsonl", "parquet"] {
+            let directory = ExportDir::new();
+            let handle = format!("source-dataset-{format}");
+            let script = install(
+                "fetch_export",
+                None,
+                None,
+                vec![Ok(completed(
+                    &handle,
+                    &[("D", "DATE"), ("B", "BINARY")],
+                    &[vec![Some("18262"), Some("0A")]],
+                ))],
+            );
+            let submitted = submit_export_dataset(&script, &handle);
+            let source_hash = submitted["receipt_hash"].as_str().unwrap();
+            // GETs do not apply or require the original role/database/schema.
+            test_support::set_catalog_target("xy12345.us-east-1", "SVC_TEST", Some("ANOTHER_ROLE"));
+            let mut spec = spec(&directory, format, &handle);
+            spec.source_receipt = Some(source_hash.to_owned());
+            let out = spec.out.clone().unwrap();
+            let observed = envelope(export_fetch_outcome(
+                OutputFormat::Json,
+                format!("typed-observe-{format}"),
+                spec,
+            ));
+            assert_eq!(observed["ok"], true, "{observed}");
+            assert_eq!(
+                script.submitted().len(),
+                1,
+                "only the original async submission"
+            );
+            assert_eq!(script.observations().len(), 1);
+            assert_eq!(observed["data"]["passive"], true);
+            assert_eq!(observed["data"]["statements_submitted"], 0);
+            assert_eq!(observed["data"]["source_receipt_id"], source_hash);
+            let evidence = &observed["data"]["source_submission"];
+            assert_eq!(
+                evidence["dataset"]["dataset_id"],
+                submitted["data"]["dataset_id"]
+            );
+            assert_eq!(evidence["dataset"]["plan_id"], submitted["data"]["plan_id"]);
+            assert_eq!(
+                evidence["sql_api_request_id"],
+                submitted["data"]["sql_api_request_id"]
+            );
+            assert_eq!(evidence["known_output_formats"], true);
+            assert_eq!(evidence["session"]["database"], "DB");
+            assert!(observed["data"]["sql_api_request_id"].is_null());
+            assert!(observed["data"]["original_session"].is_null());
+            assert!(
+                observed["data"]["export_columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|column| column["wire_preserved"] == false)
+            );
+            let bytes = std::fs::read(&out).unwrap();
+            let receipt: ExportReceipt =
+                serde_json::from_value(observed["data"]["export_receipt"].clone()).unwrap();
+            receipt.content_address.verify(&bytes).unwrap();
+            match format {
+                "csv" => assert_eq!(String::from_utf8(bytes).unwrap(), "D,B\n2020-01-01,0A\n"),
+                "jsonl" => assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({"D":"2020-01-01","B":"0A"})
+                ),
+                _ => {
+                    let decoded =
+                        franken_snowflake_export::parquet::read_parquet_records(&bytes).unwrap();
+                    assert_eq!(decoded.columns[0].snowflake_type, "DATE");
+                    assert_eq!(decoded.columns[1].snowflake_type, "BINARY");
+                    assert_eq!(
+                        decoded.partitions[0].rows,
+                        vec![vec![Some("2020-01-01".to_owned()), Some("0A".to_owned())]]
+                    );
+                }
+            }
+            let store = local_store::open_store().unwrap();
+            let record = store
+                .cache
+                .query_receipt(observed["receipt_hash"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&record.receipt.canonical).unwrap();
+            assert_eq!(body["identity_basis"], "existing_statement.v1");
+            assert_eq!(body["extra"]["source_submission"], *evidence);
+            assert!(!record.is_successful_result_scan_candidate());
+        }
+    }
+
+    #[test]
+    fn source_mismatch_refuses_before_download_or_destination_creation() {
+        let directory = ExportDir::new();
+        let handle = "source-mismatch";
+        let script = install("fetch_export", None, None, Vec::new());
+        let submitted = submit_export_dataset(&script, handle);
+        let source_hash = submitted["receipt_hash"].as_str().unwrap();
+        for (account, user, requested_handle) in [
+            ("xy12345.us-east-1", "SVC_TEST", "another-handle"),
+            ("another-account", "SVC_TEST", handle),
+            ("xy12345.us-east-1", "ANOTHER_USER", handle),
+        ] {
+            test_support::set_catalog_target(account, user, None);
+            let mut spec = spec(&directory, "csv", requested_handle);
+            spec.source_receipt = Some(source_hash.to_owned());
+            let out = PathBuf::from(spec.out.as_ref().unwrap());
+            let refused = envelope(export_fetch_outcome(
+                OutputFormat::Json,
+                "source-mismatch-observe".to_owned(),
+                spec,
+            ));
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert!(script.observations().is_empty());
+            assert_eq!(script.submitted().len(), 1);
+            assert!(!out.exists());
         }
     }
 

@@ -844,7 +844,7 @@ fsnow query fetch 01b2c3d4-0000-abcd-0000-000000000001 --profile demo-prod --lim
 Both commands require a live build and the profile's credentials; a warehouse
 setting is unnecessary. `query fetch` waits through running responses and reads
 the result partitions. It types numeric, boolean, text, and JSON columns using
-their metadata. Date, time, timestamp, and binary columns retain the original
+their metadata. Without verified source evidence, date, time, timestamp, and binary columns retain the original
 wire strings with `json_repr: wire` and a warning, because the original request
 may have supplied custom output formats. `--raw-cells` keeps every column as
 wire strings. A batch handle returns each child's columns and rows in
@@ -853,6 +853,33 @@ order under `data.statements[]`, with the row limit applied to each child.
 partitions. Its exit 6 means the statement was observed still running; the MCP
 `query_status` tool returns that observation as ordinary content. The companion
 MCP tool is `query_fetch`.
+
+For a statement submitted by this connector, pass its original receipt hash to
+retain source evidence across the asynchronous handoff:
+
+```bash
+fsnow query fetch <statement-handle> --profile demo-prod \
+  --source-receipt <submission-receipt-hash> --limit 5000 --json
+fsnow export fetch <statement-handle> --profile demo-prod \
+  --source-receipt <submission-receipt-hash> --format parquet --out events.parquet --json
+```
+
+`query status`, `query fetch`, and `export fetch` verify that receipt's content
+hash, indexed metadata, exact statement handle, profile, and original account/user
+authority before any provider request. New submission receipts capture the output
+format contract from the actual prepared request. When that contract is known,
+fetches and CSV/JSONL/Parquet exports preserve typed temporal and binary values;
+`--raw-cells` on query fetch still requests wire strings. A supplied receipt that
+does not match, is damaged, or predates the authority evidence is refused. Omit
+the option to retrieve an older handle conservatively without this evidence.
+
+The response and observation receipt retain the original dataset selection,
+plan identity, session and request ID under `source_submission`. Those are source
+facts: the current operation still reports zero submitted statements and does
+not acquire cancellation ownership or apply the old session. The selected
+profile continues to supply the GET credentials. Submission and pagination
+follow-up commands retain the source receipt, and the MCP tools accept the same
+optional `source_receipt` field.
 
 For a large result, pass an explicit `--offset` to retrieve a page from one
 statement. Offsets are zero-based; start with `--offset 0`. The connector reads
@@ -1224,13 +1251,16 @@ reads the file incrementally and compares its stored bytes, including any gzip
 trailer, with the length and BLAKE3 digest in the local export ledger.
 The MCP tool `export_verify` accepts a relative file under the exports directory.
 
-Existing handles do not reveal the original session's output-format settings.
-Passive exports therefore preserve temporal and binary cells as their original
+Existing handles alone do not reveal the original session's output-format settings.
+Without a source receipt proving that contract, passive exports preserve temporal and binary cells as their original
 wire strings, including UTF8 columns in Parquet, and report the original and
 exported types. They do not guess a timestamp or binary encoding. Their receipts
 record the observed handle, retrieved partitions, and artifact hash without
-claiming the original SQL, bindings, session, submission request ID, or execution
-cost. Observation receipts are excluded from execution-result cache candidates.
+claiming those original facts as properties of the current observation. With
+`--source-receipt`, verified original SQL-preview, dataset, session and request
+evidence is retained separately under `source_submission`. Historical execution
+cost remains unknown. Observation receipts are excluded from execution-result
+cache candidates.
 
 Receipts, audit events, catalog snapshots, and dataset manifests live in an
 append-only JSONL store under the platform data directory

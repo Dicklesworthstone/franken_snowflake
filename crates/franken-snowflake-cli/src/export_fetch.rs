@@ -13,6 +13,7 @@ const EXAMPLE: &str = "franken-snowflake export fetch <statement-handle> --profi
 pub(crate) struct ExportFetchSpec {
     pub profile: Option<String>,
     pub statement_handle: String,
+    pub source_receipt: Option<String>,
     pub format: Option<String>,
     pub compression: Option<String>,
     pub out: Option<String>,
@@ -62,6 +63,7 @@ pub(super) fn parse(args: &[String], format: OutputFormat) -> Result<ExportFetch
     Ok(ExportFetchSpec {
         profile: crate::resolve_profile(crate::value_after(args, "--profile")),
         statement_handle: handle.clone(),
+        source_receipt: crate::value_after(args, "--source-receipt"),
         format: crate::value_after(args, "--format"),
         compression: crate::value_after(args, "--compression"),
         out: crate::value_after(args, "--out"),
@@ -79,6 +81,9 @@ pub(super) fn parse(args: &[String], format: OutputFormat) -> Result<ExportFetch
 pub(crate) fn validate_spec(spec: &ExportFetchSpec) -> Result<(), SnowflakeError> {
     let usage = |message: &str| SnowflakeError::new(SnowflakeErrorCode::UsageError, message);
     crate::query_options::validate_statement_handle(&spec.statement_handle)?;
+    if let Some(hash) = spec.source_receipt.as_deref() {
+        crate::query_options::validate_source_receipt_hash(hash)?;
+    }
     crate::query_options::parse_wait_timeout(spec.wait_timeout.as_deref())?;
     if let Some(rows) = spec.max_rows.as_deref()
         && rows.parse::<usize>().ok().is_none_or(|rows| rows == 0)
@@ -155,6 +160,7 @@ fn dispatch(format: OutputFormat, request_id: String, spec: ExportFetchSpec) -> 
                 crate::json_string(spec.statement_handle),
             ),
             ("passive", crate::Json::Bool(true)),
+            ("source_receipt", crate::option_json(spec.source_receipt)),
             ("statements_submitted", crate::Json::Number(0)),
             ("artifact_published", crate::Json::Bool(false)),
             ("require_live", crate::Json::Bool(spec.require_live)),
@@ -194,6 +200,8 @@ mod tests {
                 "12345",
                 "--wait-timeout",
                 "27",
+                "--source-receipt",
+                "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
                 "--overwrite",
                 "--sandbox-out",
                 "--require-live",
@@ -216,6 +224,10 @@ mod tests {
         assert_eq!(spec.compression.as_deref(), Some("gzip"));
         assert_eq!(spec.max_rows.as_deref(), Some("12345"));
         assert_eq!(spec.wait_timeout.as_deref(), Some("27"));
+        assert_eq!(
+            spec.source_receipt.as_deref(),
+            Some("ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12")
+        );
         assert!(spec.overwrite && spec.sandbox_out && spec.require_live && spec.progress);
         Ok(())
     }

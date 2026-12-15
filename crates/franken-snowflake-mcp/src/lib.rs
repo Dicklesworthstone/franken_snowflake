@@ -767,7 +767,7 @@ mod fastmcp_surface {
                 },
                 Self::QueryFetch => ToolSpec {
                     name: "query_fetch",
-                    description: "Fetch an existing SQL API statement by handle using GET only, without submitting SQL or cancelling the statement. Wait within a bounded observation window and return typed rows, preserving temporal and binary cells as wire strings because original output formats are unknown (raw_cells keeps every cell as wire). Completed batch children appear in data.statements. Supply offset (including 0) to page one statement or batch child without downloading unrelated partitions; data.page returns has_more and next_offset. Omit offset to retain batch retrieval. Local cancellation or timeout stops observation only.",
+                    description: "Fetch an existing SQL API statement by handle using GET only. Optional source_receipt restores verified original query provenance and recorded output formats under the selected profile. Without it, temporal and binary cells retain wire strings; raw_cells keeps every cell as wire. Completed batch children appear in data.statements. Supply offset (including 0) to page one statement or batch child without downloading unrelated partitions; data.page returns has_more and next_offset. Omit offset to retain batch retrieval. Local cancellation or timeout stops observation only; no SQL is submitted or cancelled.",
                     open_world_hint: true,
                     read_only: true,
                     params: query_handle_params(true),
@@ -775,7 +775,7 @@ mod fastmcp_surface {
                 },
                 Self::QueryStatus => ToolSpec {
                     name: "query_status",
-                    description: "Inspect an existing SQL API statement by handle using GET only. Return its running state or completed metadata without fetching later result partitions, submitting SQL, or cancelling the statement. A still-running answer is an ordinary result (CLI exit 6); local cancellation or timeout stops observation only.",
+                    description: "Inspect an existing SQL API statement by handle using GET only. Optional source_receipt attaches verified original query provenance under the selected profile. Return running state or completed metadata without fetching later result partitions, submitting SQL, or cancelling the statement. A still-running answer is an ordinary result (CLI exit 6); local cancellation or timeout stops observation only.",
                     open_world_hint: true,
                     read_only: true,
                     params: query_handle_params(false),
@@ -914,7 +914,7 @@ mod fastmcp_surface {
                 },
                 Self::ExportFetch => ToolSpec {
                     name: "export_fetch",
-                    description: "Stream one existing SQL API statement handle by GET into an atomic local CSV, JSONL, or Parquet artifact. No SQL is submitted; stopping this download leaves the remote statement unchanged. Records a passive observation and verified artifact receipt.",
+                    description: "Stream one existing SQL API statement handle by GET into an atomic local CSV, JSONL, or Parquet artifact. Optional source_receipt restores verified original query provenance and recorded output formats under the selected profile. No SQL is submitted; stopping this download leaves the remote statement unchanged. Records a passive observation and verified artifact receipt.",
                     open_world_hint: true,
                     read_only: false,
                     params: export_fetch_params(),
@@ -1377,6 +1377,14 @@ mod fastmcp_surface {
 
     /// Existing-handle operations never accept SQL or session overrides. Their
     /// bounds control local observation and transfer, not remote execution.
+    fn source_receipt_param() -> ParamSpec {
+        ParamSpec::string(
+            "source_receipt",
+            "Optional local source receipt hash: 64 hexadecimal digits, optionally prefixed with blake3:. The CLI verifies receipt content, statement handle and authority before using its provenance or recorded output formats. Supplements the explicit/default profile; never selects or overrides a profile.",
+            false,
+        )
+    }
+
     fn query_handle_params(fetch: bool) -> Vec<ParamSpec> {
         let mut params = vec![
             ParamSpec::string(
@@ -1389,6 +1397,7 @@ mod fastmcp_surface {
                 "Profile id whose credentials read the statement (defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE).",
                 false,
             ),
+            source_receipt_param(),
             ParamSpec::bounded_integer(
                 "wait_timeout",
                 "Client observation timeout in seconds (1..86400, default 60); reaching it leaves the remote statement unchanged.",
@@ -1440,6 +1449,11 @@ mod fastmcp_surface {
         ];
         if let Some(profile) = optional_string(arguments, "profile")? {
             args.extend(["--profile".to_owned(), profile]);
+        }
+        if let Some(receipt) = optional_string(arguments, "source_receipt")? {
+            // Keep caller data in one option value, including flag-like input.
+            // The shared CLI validates the hash and the verified receipt.
+            args.push(format!("--source-receipt={receipt}"));
         }
         if let Some(timeout) = optional_bounded_integer(arguments, "wait_timeout", 1, 86_400)? {
             args.extend(["--wait-timeout".to_owned(), timeout.to_string()]);
@@ -1921,6 +1935,7 @@ mod fastmcp_surface {
                 "Profile whose credentials retrieve the result; defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE. No warehouse or session is required.",
                 false,
             ),
+            source_receipt_param(),
             ParamSpec::string(
                 "out",
                 "File path relative to <data_dir>/exports; absolute paths, .. and symlinks are refused.",
@@ -1928,7 +1943,7 @@ mod fastmcp_surface {
             ),
             ParamSpec::string_enum(
                 "format",
-                "Artifact format (default csv). Temporal and binary values retain their wire strings because the original session encoding is unknown.",
+                "Artifact format (default csv). A verified source_receipt can restore recorded temporal and binary output formats; otherwise those cells retain their wire strings.",
                 false,
                 &["csv", "jsonl", "parquet"],
             ),
@@ -1975,6 +1990,9 @@ mod fastmcp_surface {
             if let Some(value) = optional_string(arguments, key)? {
                 args.extend([flag.to_owned(), value]);
             }
+        }
+        if let Some(receipt) = optional_string(arguments, "source_receipt")? {
+            args.push(format!("--source-receipt={receipt}"));
         }
         args.extend(["--out".to_owned(), required_string(arguments, "out")?]);
         if let Some(timeout) = optional_bounded_integer(arguments, "wait_timeout", 1, 86_400)? {
@@ -3125,6 +3143,94 @@ mod fastmcp_surface {
         }
 
         #[test]
+        fn passive_observation_receipts_preserve_profile_choice_and_cannot_add_flags()
+        -> Result<(), String> {
+            for tool in [
+                ReadVerb::QueryFetch,
+                ReadVerb::QueryStatus,
+                ReadVerb::ExportFetch,
+            ] {
+                for receipt in [
+                    "a".repeat(64),
+                    format!("blake3:{}", "ABCDEF01".repeat(8)),
+                    "--profile=receipt-cannot-select-this".to_owned(),
+                    "--require-live".to_owned(),
+                ] {
+                    for profile in [None, Some("selected-profile")] {
+                        let mut arguments = json!({
+                            "statement_handle": "accepted-handle",
+                            "source_receipt": receipt,
+                        });
+                        if let Some(profile) = profile {
+                            arguments["profile"] = json!(profile);
+                        }
+                        if tool == ReadVerb::ExportFetch {
+                            arguments["out"] = json!("results.csv");
+                        }
+                        let args = tool
+                            .cli_args(&arguments)
+                            .map_err(|error| error.to_string())?;
+                        let mut expected = match tool {
+                            ReadVerb::QueryFetch => vec!["query", "fetch", "accepted-handle"],
+                            ReadVerb::QueryStatus => vec!["query", "status", "accepted-handle"],
+                            ReadVerb::ExportFetch => vec!["export", "fetch", "accepted-handle"],
+                            _ => return Err("unexpected passive observation tool".to_owned()),
+                        }
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                        if let Some(profile) = profile {
+                            expected.extend(["--profile".to_owned(), profile.to_owned()]);
+                        }
+                        expected.push(format!("--source-receipt={receipt}"));
+                        if tool == ReadVerb::ExportFetch {
+                            expected.extend(
+                                ["--out", "results.csv", "--sandbox-out"].map(str::to_owned),
+                            );
+                        }
+                        expected.push("--json".to_owned());
+                        assert_eq!(args, expected, "{tool:?} {arguments}");
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn passive_observation_receipts_require_nonempty_strings() {
+            for tool in [
+                ReadVerb::QueryFetch,
+                ReadVerb::QueryStatus,
+                ReadVerb::ExportFetch,
+            ] {
+                for receipt in [
+                    json!(""),
+                    json!(" \t\n"),
+                    json!(64),
+                    json!(false),
+                    json!({"receipt_hash": "a".repeat(64)}),
+                    Value::Null,
+                ] {
+                    let mut arguments = json!({
+                        "statement_handle": "accepted-handle",
+                        "source_receipt": receipt,
+                    });
+                    if tool == ReadVerb::ExportFetch {
+                        arguments["out"] = json!("results.csv");
+                    }
+                    let error = tool
+                        .cli_args(&arguments)
+                        .expect_err("source receipt must be a nonempty string");
+                    assert_eq!(
+                        error.code,
+                        McpErrorCode::InvalidParams,
+                        "{tool:?} {arguments}"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn fetch_pages_forward_explicit_zero_and_large_offsets_without_defaulting()
         -> Result<(), String> {
             for offset in [0_u64, 100_000, i64::MAX as u64] {
@@ -3291,6 +3397,14 @@ mod fastmcp_surface {
                 let properties = &tool.input_schema["properties"];
                 assert_eq!(properties["statement_handle"]["type"], "string");
                 assert_eq!(properties["profile"]["type"], "string");
+                assert_eq!(properties["source_receipt"]["type"], "string");
+                assert!(properties["source_receipt"].get("default").is_none());
+                let receipt_description = properties["source_receipt"]["description"]
+                    .as_str()
+                    .ok_or("missing source receipt contract")?;
+                assert!(receipt_description.contains("64 hexadecimal digits"));
+                assert!(receipt_description.contains("blake3:"));
+                assert!(receipt_description.contains("never selects or overrides a profile"));
                 assert_eq!(properties["require_live"]["type"], "boolean");
                 assert_eq!(properties["wait_timeout"]["type"], "integer");
                 assert_eq!(properties["wait_timeout"]["minimum"], 1);
@@ -5037,6 +5151,14 @@ mod fastmcp_surface {
                 json!(["statement_handle", "out"])
             );
             let properties = &tool.input_schema["properties"];
+            assert_eq!(properties["source_receipt"]["type"], "string");
+            assert!(properties["source_receipt"].get("default").is_none());
+            let receipt_description = properties["source_receipt"]["description"]
+                .as_str()
+                .ok_or("missing source receipt contract")?;
+            assert!(receipt_description.contains("64 hexadecimal digits"));
+            assert!(receipt_description.contains("blake3:"));
+            assert!(receipt_description.contains("never selects or overrides a profile"));
             assert_eq!(
                 properties["format"]["enum"],
                 json!(["csv", "jsonl", "parquet"])
