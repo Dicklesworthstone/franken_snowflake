@@ -62,37 +62,37 @@ fn fixture() -> CatalogSnapshot {
         provenance: provenance.clone(),
         fields: Vec::new(),
     });
-    snapshot.columns = ["Tenant ID", "Customer/column:ID", "Alternate ID", "Unrelated"]
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| ColumnCatalogEntry {
-            dataset_id: "orders".to_owned(),
-            database: object.database.clone(),
-            schema: object.schema.clone(),
-            object: object.name.clone(),
-            column: name.to_owned(),
-            ordinal: (index + 1) as u32,
-            snowflake_type: "TEXT".to_owned(),
-            dtype_class: DtypeClass::String,
-            nullable: true,
-            precision: None,
-            scale: None,
-            length: None,
-            aliases: Vec::new(),
-            comment: None,
-            tags: Vec::new(),
-            provenance: Some(provenance.clone()),
-        })
-        .collect();
+    snapshot.columns = [
+        "Tenant ID",
+        "Customer/column:ID",
+        "Alternate ID",
+        "Unrelated",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, name)| ColumnCatalogEntry {
+        dataset_id: "orders".to_owned(),
+        database: object.database.clone(),
+        schema: object.schema.clone(),
+        object: object.name.clone(),
+        column: name.to_owned(),
+        ordinal: (index + 1) as u32,
+        snowflake_type: "TEXT".to_owned(),
+        dtype_class: DtypeClass::String,
+        nullable: true,
+        precision: None,
+        scale: None,
+        length: None,
+        aliases: Vec::new(),
+        comment: None,
+        tags: Vec::new(),
+        provenance: Some(provenance.clone()),
+    })
+    .collect();
     snapshot
 }
 
-fn mapping(
-    from: ObjectRef,
-    to: ObjectRef,
-    constraint: &str,
-    pairs: &[(&str, &str)],
-) -> ForeignKey {
+fn mapping(from: ObjectRef, to: ObjectRef, constraint: &str, pairs: &[(&str, &str)]) -> ForeignKey {
     ForeignKey {
         from,
         to,
@@ -286,7 +286,11 @@ fn partial_discovery_keeps_observed_pairs_and_legacy_relations_do_not_guess_colu
         CatalogEdgeKind::ForeignKey,
     ));
     assert!(!legacy.nodes.contains_key(&target));
-    assert!(legacy.lineage(&source, LineageDirection::Upstream).is_empty());
+    assert!(
+        legacy
+            .lineage(&source, LineageDirection::Upstream)
+            .is_empty()
+    );
 
     snapshot.foreign_keys.push(mapping(
         owner(),
@@ -304,7 +308,12 @@ fn partial_discovery_keeps_observed_pairs_and_legacy_relations_do_not_guess_colu
         detail: "Only the first observed constraint was available".to_owned(),
     });
     let partial = CatalogGraph::from_snapshot(&snapshot);
-    assert!(has_edge(&partial, &source, &target, CatalogEdgeKind::ForeignKey));
+    assert!(has_edge(
+        &partial,
+        &source,
+        &target,
+        CatalogEdgeKind::ForeignKey
+    ));
     assert!(!partial.nodes.contains_key(&column(&owner(), "Tenant ID")));
     assert!(
         !partial
@@ -350,8 +359,18 @@ fn column_lineage_traverses_mapping_chains_in_both_directions_without_containmen
     assert_eq!(
         upstream,
         [
-            (middle.clone(), 1, CatalogEdgeKind::ForeignKey, source.clone()),
-            (target.clone(), 2, CatalogEdgeKind::ForeignKey, middle.clone()),
+            (
+                middle.clone(),
+                1,
+                CatalogEdgeKind::ForeignKey,
+                source.clone()
+            ),
+            (
+                target.clone(),
+                2,
+                CatalogEdgeKind::ForeignKey,
+                middle.clone()
+            ),
         ]
     );
     let downstream = graph
@@ -362,12 +381,30 @@ fn column_lineage_traverses_mapping_chains_in_both_directions_without_containmen
     assert_eq!(
         downstream,
         [
-            (middle.clone(), 1, CatalogEdgeKind::ForeignKey, target.clone()),
-            (source.clone(), 2, CatalogEdgeKind::ForeignKey, middle.clone()),
+            (
+                middle.clone(),
+                1,
+                CatalogEdgeKind::ForeignKey,
+                target.clone()
+            ),
+            (
+                source.clone(),
+                2,
+                CatalogEdgeKind::ForeignKey,
+                middle.clone()
+            ),
         ]
     );
-    assert!(graph.lineage(&source, LineageDirection::Downstream).is_empty());
-    assert!(graph.lineage(&target, LineageDirection::Upstream).is_empty());
+    assert!(
+        graph
+            .lineage(&source, LineageDirection::Downstream)
+            .is_empty()
+    );
+    assert!(
+        graph
+            .lineage(&target, LineageDirection::Upstream)
+            .is_empty()
+    );
     assert!(graph.what_relates_to(&source, 1).iter().any(|related| {
         related.node == middle && related.depth == 1 && related.outgoing && !related.incoming
     }));

@@ -112,11 +112,13 @@ mod catalog_list;
 mod export_fetch;
 mod handle_query;
 mod parquet_export;
+mod recover_query;
 mod submit_query;
 
 pub(crate) use catalog_list::catalog_list_outcome;
 pub(crate) use export_fetch::export_fetch_outcome;
 pub(crate) use handle_query::run_query_handle_outcome;
+pub(crate) use recover_query::recover_query_outcome;
 pub(crate) use submit_query::{submit_dataset_query_outcome, submit_query_outcome};
 
 /// Poll budget if a profile does not override `<PREFIX>_MAX_POLLS`.
@@ -5215,6 +5217,23 @@ fn with_terminal_receipt(
 /// identity even if acceptance is uncertain or execution ends without rows.
 /// Callers must omit SQL and binding values from this summary.
 fn with_terminal_receipt_context(
+    outcome: crate::Outcome,
+    command_id: &str,
+    conn: &LiveConn,
+    trace_id: &str,
+    sql: &str,
+    error: &SnowflakeError,
+    dataset: Option<&serde_json::Value>,
+) -> crate::Outcome {
+    with_terminal_receipt_details(
+        outcome, command_id, conn, trace_id, sql, error, dataset, None,
+    )
+}
+
+/// Recovery is another attempt at the same submitted request. Keep the source
+/// receipt in the durable failure evidence as well as in the returned envelope.
+#[allow(clippy::too_many_arguments)]
+fn with_terminal_receipt_details(
     mut outcome: crate::Outcome,
     command_id: &str,
     conn: &LiveConn,
@@ -5222,6 +5241,7 @@ fn with_terminal_receipt_context(
     sql: &str,
     error: &SnowflakeError,
     dataset: Option<&serde_json::Value>,
+    source_receipt_id: Option<&str>,
 ) -> crate::Outcome {
     let outcome_kind = match error.cancel_kind.map(cancel_outcome_kind) {
         Some(OutcomeKind::Timeout) => "timeout",
@@ -5246,6 +5266,9 @@ fn with_terminal_receipt_context(
     }
     if let (Some(dataset), Some(fields)) = (dataset, extra.as_object_mut()) {
         fields.insert("dataset".to_owned(), dataset.clone());
+    }
+    if let Some(source) = source_receipt_id {
+        extra["source_receipt_id"] = serde_json::json!(source);
     }
     let facts = ExecutionFacts {
         command_id,
@@ -5284,6 +5307,9 @@ fn with_terminal_receipt_context(
     if let crate::Body::Envelope { envelope, .. } = &mut outcome.body {
         if let Json::Object(data) = &mut envelope.data {
             data.push(("submission".to_owned(), Json::from_value(&submission)));
+            if let Some(source) = source_receipt_id {
+                data.push(("source_receipt_id".to_owned(), json_string(source)));
+            }
             if let Some(dataset) = dataset {
                 data.push(("dataset".to_owned(), Json::from_value(dataset)));
             }
@@ -5310,6 +5336,17 @@ fn with_terminal_receipt_context(
                 envelope
                     .safe_next_commands
                     .insert(0, receipt_show_command(Some(&hash)));
+                if let Some(command) = recover_query::terminal_recovery_hint(
+                    command_id,
+                    conn,
+                    sql,
+                    &run,
+                    &submission,
+                    dataset,
+                    &hash,
+                ) {
+                    envelope.safe_next_commands.insert(1, command);
+                }
                 envelope.receipt_hash = Some(hash);
             }
             Err(message) => envelope
@@ -5699,6 +5736,17 @@ fn build_auth_profile(prefix: &str, lane: &str) -> Result<AuthProfile, Snowflake
 /// only the digest and binding types enter durable state. QUERY_TAG is trace
 /// metadata, so a new invocation of the same query keeps the same identity.
 fn request_identity(conn: &LiveConn, request: &SubmitStatementRequest) -> RequestIdentity {
+    request_identity_for(&conn.profile, &conn.account, &conn.user, request)
+}
+
+/// The same exact identity is available to recovery preflight before resolving
+/// credential handles, opening TLS files, or constructing an authenticator.
+fn request_identity_for(
+    profile: &str,
+    account: &str,
+    user: &str,
+    request: &SubmitStatementRequest,
+) -> RequestIdentity {
     let parameters: BTreeMap<_, _> = request
         .parameters
         .iter()
@@ -5721,9 +5769,9 @@ fn request_identity(conn: &LiveConn, request: &SubmitStatementRequest) -> Reques
         .collect();
     let canonical = serde_json::json!({
         "schema_version": "fsnow.submitted_request.v1",
-        "profile": conn.profile,
-        "account": conn.account,
-        "user": conn.user,
+        "profile": profile,
+        "account": account,
+        "user": user,
         "statement": request.statement,
         "bindings": bindings,
         "database": request.database,

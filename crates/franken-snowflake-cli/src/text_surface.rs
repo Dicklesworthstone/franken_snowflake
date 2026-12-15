@@ -354,15 +354,21 @@ impl TextFetchFailure {
             Self::MissingIndex(message) => {
                 (SnowflakeErrorCode::MetadataError, "missing_index", message)
             }
-            Self::MissingVersion(message) => {
-                (SnowflakeErrorCode::MetadataError, "missing_version", message)
-            }
-            Self::MissingDocument(message) => {
-                (SnowflakeErrorCode::MetadataError, "missing_document", message)
-            }
-            Self::ForeignDocument(message) => {
-                (SnowflakeErrorCode::MetadataError, "foreign_document", message)
-            }
+            Self::MissingVersion(message) => (
+                SnowflakeErrorCode::MetadataError,
+                "missing_version",
+                message,
+            ),
+            Self::MissingDocument(message) => (
+                SnowflakeErrorCode::MetadataError,
+                "missing_document",
+                message,
+            ),
+            Self::ForeignDocument(message) => (
+                SnowflakeErrorCode::MetadataError,
+                "foreign_document",
+                message,
+            ),
             Self::Broken(message) => (SnowflakeErrorCode::CacheError, "corrupt_index", message),
         }
     }
@@ -395,9 +401,7 @@ fn validate_fetch_handle(handle: &str) -> Result<(), TextFetchFailure> {
                 {
                     return false;
                 }
-            } else if !byte.is_ascii_alphanumeric()
-                && !matches!(byte, b'-' | b'.' | b'_' | b'~')
-            {
+            } else if !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'.' | b'_' | b'~') {
                 return false;
             }
         }
@@ -420,10 +424,7 @@ fn validate_fetch_handle(handle: &str) -> Result<(), TextFetchFailure> {
 }
 
 #[cfg(feature = "frankensearch")]
-fn open_fetch_file(
-    directory: &cap_std::fs::Dir,
-    name: &str,
-) -> std::io::Result<cap_std::fs::File> {
+fn open_fetch_file(directory: &cap_std::fs::Dir, name: &str) -> std::io::Result<cap_std::fs::File> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 
     let mut options = cap_std::fs::OpenOptions::new();
@@ -481,9 +482,7 @@ pub fn fetch_index_document(
         validate_fetch_version(version)?;
     }
     let data_dir = crate::local_store::data_dir().ok_or_else(|| {
-        TextFetchFailure::Broken(
-            "no data directory; set FRANKEN_SNOWFLAKE_DATA_DIR".to_owned(),
-        )
+        TextFetchFailure::Broken("no data directory; set FRANKEN_SNOWFLAKE_DATA_DIR".to_owned())
     })?;
     let root = cap_std::fs::Dir::open_ambient_dir(&data_dir, cap_std::ambient_authority())
         .and_then(|dir| dir.open_dir_nofollow("text-indexes"))
@@ -534,7 +533,9 @@ pub fn fetch_index_document(
         }
     })?;
     let file = open_fetch_file(&directory, "manifest.json").map_err(|error| {
-        TextFetchFailure::Broken(format!("the selected index manifest cannot be read: {error}"))
+        TextFetchFailure::Broken(format!(
+            "the selected index manifest cannot be read: {error}"
+        ))
     })?;
     let manifest: TextIndexManifest = read_fetch_json(file, "selected index manifest")?;
     if manifest.schema != TEXT_INDEX_SCHEMA
@@ -566,7 +567,9 @@ pub fn fetch_index_document(
     }
 
     let file = open_fetch_file(&directory, "documents.jsonl").map_err(|error| {
-        TextFetchFailure::Broken(format!("the selected document ledger cannot be read: {error}"))
+        TextFetchFailure::Broken(format!(
+            "the selected document ledger cannot be read: {error}"
+        ))
     })?;
     let byte_len = file
         .metadata()
@@ -655,11 +658,8 @@ fn validate_fetched_chunk(
             .as_ref()
             .is_none_or(|hash| hash.as_str() == manifest.receipt_hash),
     };
-    let expected = TextDocumentHandle::from_source(
-        &chunk.source,
-        &chunk.column_or_path,
-        chunk.chunk_ordinal,
-    );
+    let expected =
+        TextDocumentHandle::from_source(&chunk.source, &chunk.column_or_path, chunk.chunk_ordinal);
     if chunk.validate().is_err()
         || expected != chunk.handle
         || !source_matches
@@ -759,20 +759,21 @@ pub fn text_fetch_outcome(
             )));
         }
     };
-    let (manifest, chunk) = match fetch_index_document(
-        &spec.name,
-        &spec.handle,
-        spec.version.as_deref(),
-    ) {
-        Ok(found) => found,
-        Err(error) => return fail(error),
-    };
+    let (manifest, chunk) =
+        match fetch_index_document(&spec.name, &spec.handle, spec.version.as_deref()) {
+            Ok(found) => found,
+            Err(error) => return fail(error),
+        };
     let (text, text_chars, redacted) = bounded_document_text(&chunk.text, max_chars);
     let returned_chars = text.chars().count();
     let truncated = returned_chars < text_chars;
     let mut envelope = base_envelope(
         true,
-        if truncated { "partial_success" } else { "success" },
+        if truncated {
+            "partial_success"
+        } else {
+            "success"
+        },
         COMMAND,
         CONTRACT,
         request_id,
@@ -795,7 +796,10 @@ pub fn text_fetch_outcome(
                     ("text", json_string(text)),
                     ("source", Json::from_value(&chunk.source)),
                     ("rights_class", Json::from_value(&chunk.rights_class)),
-                    ("sensitivity_tags", Json::from_value(&chunk.sensitivity_tags)),
+                    (
+                        "sensitivity_tags",
+                        Json::from_value(&chunk.sensitivity_tags),
+                    ),
                 ]),
             ),
         ]),
@@ -803,8 +807,8 @@ pub fn text_fetch_outcome(
     envelope.data_source = DATA_SOURCE_CACHE;
     envelope.profile_id = Some(manifest.profile_id.clone());
     envelope.receipt_hash = Some(manifest.receipt_hash.clone());
-    envelope.statement_handle = (!manifest.statement_handle.is_empty())
-        .then(|| manifest.statement_handle.clone());
+    envelope.statement_handle =
+        (!manifest.statement_handle.is_empty()).then(|| manifest.statement_handle.clone());
     envelope.query_id = envelope.statement_handle.clone();
     if redacted {
         envelope
@@ -1236,7 +1240,9 @@ mod tests {
         meta
     }
 
-    fn fetched_json(spec: TextFetchSpec) -> (franken_snowflake_core::exit::ExitCode, serde_json::Value) {
+    fn fetched_json(
+        spec: TextFetchSpec,
+    ) -> (franken_snowflake_core::exit::ExitCode, serde_json::Value) {
         let outcome = crate::sanitize_outcome(text_fetch_outcome(
             OutputFormat::Json,
             "fetch-test".to_owned(),
@@ -1294,7 +1300,10 @@ mod tests {
         assert_eq!(body["receipt_hash"], "receipt-cli-new");
         assert_eq!(body["data"]["index"], name);
         assert_eq!(body["data"]["version"], "v2");
-        assert_eq!(body["data"]["document"]["handle"], current[0].handle.as_str());
+        assert_eq!(
+            body["data"]["document"]["handle"],
+            current[0].handle.as_str()
+        );
         assert_eq!(body["data"]["document"]["id"], "N1");
         assert_eq!(body["data"]["document"]["text"], "ab🦀é");
         assert_eq!(body["data"]["text_chars"], 6);
@@ -1329,7 +1338,10 @@ mod tests {
         use franken_snowflake_core::ids::{DatasetId, QueryId, StatementHandle};
 
         let name = fetch_name("full");
-        let text = format!("{}last paragraph beyond the snippet", "long note 🦀. ".repeat(40));
+        let text = format!(
+            "{}last paragraph beyond the snippet",
+            "long note 🦀. ".repeat(40)
+        );
         let mut documents = chunks("fetch-receipt", &[("note-1", &text)]);
         documents[0].source = TextSourceRef::QueryResult {
             receipt_hash: ReceiptHash::new("fetch-receipt"),
@@ -1382,8 +1394,8 @@ mod tests {
         let new = chunks("receipt-new", &[("new", "current document")]);
         publish_fetch_fixture(&name, "v1", "receipt-old", &old);
         publish_fetch_fixture(&name, "v2", "receipt-new", &new);
-        let (source, document) = fetch_index_document(&name, new[0].handle.as_str(), None)
-            .expect("current document");
+        let (source, document) =
+            fetch_index_document(&name, new[0].handle.as_str(), None).expect("current document");
         assert_eq!(source.version, "v2");
         assert_eq!(document.text, "current document");
         assert!(matches!(
@@ -1395,8 +1407,11 @@ mod tests {
         assert_eq!(source.version, "v1");
         assert_eq!(document.text, "archived document");
         // Explicit immutable references work independently of the moving pointer.
-        std::fs::write(index_root(&name).unwrap().join("current.json"), "invalid pointer")
-            .expect("corrupt current pointer");
+        std::fs::write(
+            index_root(&name).unwrap().join("current.json"),
+            "invalid pointer",
+        )
+        .expect("corrupt current pointer");
         assert!(fetch_index_document(&name, old[0].handle.as_str(), Some("v1")).is_ok());
         assert!(matches!(
             fetch_index_document(&name, new[0].handle.as_str(), None),
@@ -1466,12 +1481,54 @@ mod tests {
         let foreign = chunks("other-receipt", &[("F1", "foreign")]);
         let missing = chunks("receipt-errors", &[("0", "zero"), ("1", "one")]);
         let cases = [
-            (TextFetchSpec { name: fetch_name("absent"), ..base.clone() }, "missing_index", "FSNOW-7002"),
-            (TextFetchSpec { version: Some("no-such-version".to_owned()), ..base.clone() }, "missing_version", "FSNOW-7002"),
-            (TextFetchSpec { handle: foreign[0].handle.as_str().to_owned(), ..base.clone() }, "foreign_document", "FSNOW-7002"),
-            (TextFetchSpec { handle: missing[1].handle.as_str().to_owned(), ..base.clone() }, "missing_document", "FSNOW-7002"),
-            (TextFetchSpec { handle: "not-a-handle".to_owned(), ..base.clone() }, "invalid_argument", "FSNOW-1002"),
-            (TextFetchSpec { name: "../other-index".to_owned(), ..base.clone() }, "invalid_argument", "FSNOW-1002"),
+            (
+                TextFetchSpec {
+                    name: fetch_name("absent"),
+                    ..base.clone()
+                },
+                "missing_index",
+                "FSNOW-7002",
+            ),
+            (
+                TextFetchSpec {
+                    version: Some("no-such-version".to_owned()),
+                    ..base.clone()
+                },
+                "missing_version",
+                "FSNOW-7002",
+            ),
+            (
+                TextFetchSpec {
+                    handle: foreign[0].handle.as_str().to_owned(),
+                    ..base.clone()
+                },
+                "foreign_document",
+                "FSNOW-7002",
+            ),
+            (
+                TextFetchSpec {
+                    handle: missing[1].handle.as_str().to_owned(),
+                    ..base.clone()
+                },
+                "missing_document",
+                "FSNOW-7002",
+            ),
+            (
+                TextFetchSpec {
+                    handle: "not-a-handle".to_owned(),
+                    ..base.clone()
+                },
+                "invalid_argument",
+                "FSNOW-1002",
+            ),
+            (
+                TextFetchSpec {
+                    name: "../other-index".to_owned(),
+                    ..base.clone()
+                },
+                "invalid_argument",
+                "FSNOW-1002",
+            ),
         ];
         for (spec, reason, code) in cases {
             let (_, body) = fetched_json(spec);
@@ -1522,10 +1579,17 @@ mod tests {
                 ledger.push_str("not-json-private-document-text\n");
             }
             std::fs::write(directory.join("documents.jsonl"), ledger).unwrap();
-            std::fs::write(directory.join("manifest.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+            std::fs::write(
+                directory.join("manifest.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
             let (_, body) = fetched_json(fetch_spec(&name, &documents[0]));
             assert_eq!(body["error"]["code"], "FSNOW-7001", "{scenario}: {body}");
-            assert_eq!(body["data"]["reason"], "corrupt_index", "{scenario}: {body}");
+            assert_eq!(
+                body["data"]["reason"], "corrupt_index",
+                "{scenario}: {body}"
+            );
             assert!(!body.to_string().contains("not-json-private-document-text"));
         }
     }
@@ -1534,7 +1598,12 @@ mod tests {
     fn text_fetch_finds_late_documents_without_an_engine_or_index_directory() {
         let name = fetch_name("ledger");
         let rows: Vec<(String, String)> = (0..1500)
-            .map(|row| (format!("row-{row}"), format!("document {row}: {}", "text ".repeat(20))))
+            .map(|row| {
+                (
+                    format!("row-{row}"),
+                    format!("document {row}: {}", "text ".repeat(20)),
+                )
+            })
             .collect();
         let borrowed: Vec<(&str, &str)> = rows
             .iter()
@@ -1551,7 +1620,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn text_fetch_never_follows_index_version_or_ledger_symlinks() {
-        for component in ["index", "version", "current.json", "manifest.json", "documents.jsonl"] {
+        for component in [
+            "index",
+            "version",
+            "current.json",
+            "manifest.json",
+            "documents.jsonl",
+        ] {
             let name = fetch_name("links");
             let documents = chunks("receipt-links", &[("L1", "linked document")]);
             publish_fetch_fixture(&name, "v1", "receipt-links", &documents);
@@ -1600,6 +1675,12 @@ mod fetch_feature_off_tests {
         assert!(!envelope.ok);
         assert_eq!(envelope.command_id, "text.fetch");
         assert_eq!(envelope.output_contract_id, "fsnow.text.fetch.v1");
-        assert!(envelope.error.unwrap().message.contains("--features frankensearch"));
+        assert!(
+            envelope
+                .error
+                .unwrap()
+                .message
+                .contains("--features frankensearch")
+        );
     }
 }

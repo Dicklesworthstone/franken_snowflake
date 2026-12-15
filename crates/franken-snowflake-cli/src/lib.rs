@@ -80,7 +80,8 @@ enum ReceiptSelector {
 }
 
 #[derive(Debug)]
-enum Command {    Help,
+enum Command {
+    Help,
     Onboard,
     Capabilities {
         /// Also report the SHA-256 of the running executable.
@@ -166,6 +167,12 @@ enum Command {    Help,
         sql: Option<String>,
         options: QueryRunOptions,
         dataset: Option<dataset_mode::DatasetQuerySpec>,
+    },
+    QueryRecover {
+        receipt_hash: String,
+        profile: Option<String>,
+        sql: Option<String>,
+        options: QueryRunOptions,
     },
     QueryWrite {
         profile: Option<String>,
@@ -626,6 +633,16 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         invocation: "franken-snowflake query submit [--profile <profile>] (--sql <sql> [--allow-multiple-statements] | --dataset <id>) [--entity <key>] [--from <date>] [--to <date>] [--as-of <instant>] [--select <columns> | --summarize <json>] [--order-by <json>] [--filter <json>] [--limit <rows>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json",
         output_contract_id: "fsnow.query.submit.v1",
         description: "Submit raw reads or a catalog dataset asynchronously and return its handle without polling or fetching results. Dataset mode preserves typed bindings, catalog provenance, server LIMIT and timeout. Success means accepted handoff; use query status/fetch/cancel or export fetch afterward. Requires a finite server timeout and refuses client credit caps that cannot be monitored after handoff.",
+        read_only: true,
+        provider_network: true,
+        mutates_local_state: true,
+        sensitive_output: true,
+    },
+    CommandSpec {
+        id: "query.recover",
+        invocation: "franken-snowflake query recover <receipt-hash> --profile <profile> --sql <original-sql> [--bindings-env <env-var>] [--role <role>] [--warehouse <wh>] [--statement-timeout <secs>] [--allow-multiple-statements] [--progress] --json",
+        output_contract_id: "fsnow.query.recover.v1",
+        description: "Recover an uncertain raw read or read batch using its verified receipt and original SQL API request ID. Resupply the exact original SQL and bindings under the same authority/session/timeout; the original query tag is restored. Reuses requestId with retry=true and returns an accepted handle without polling. This can execute a read not previously executed; it is not a passive status lookup. Dataset, write, completed, and known-handle receipts are refused.",
         read_only: true,
         provider_network: true,
         mutates_local_state: true,
@@ -1506,6 +1523,24 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
                 dataset,
             })
         }
+        Some("recover") => {
+            let Some(receipt_hash) = args.get(2).filter(|value| !value.starts_with('-')) else {
+                return Err(usage_error(
+                    output,
+                    "query.recover",
+                    "fsnow.query.recover.v1",
+                    "Missing source receipt hash for query recover.",
+                    vec!["franken-snowflake query recover <receipt-hash> --profile <profile> --sql <original-sql> --json".to_owned()],
+                    vec![],
+                ));
+            };
+            Ok(Command::QueryRecover {
+                receipt_hash: receipt_hash.clone(),
+                profile: resolve_profile(value_after(args, "--profile")),
+                sql: raw_value_after(args, "--sql"),
+                options: query_run_options(args),
+            })
+        }
         Some("write") => Ok(Command::QueryWrite {
             profile: resolve_profile(value_after(args, "--profile")),
             sql: raw_value_after(args, "--sql"),
@@ -1570,7 +1605,7 @@ fn parse_query(args: &[String], output: OutputFormat) -> Result<Command, Outcome
             did_you_mean(
                 other,
                 &[
-                    "plan", "run", "submit", "write", "fetch", "status", "cancel",
+                    "plan", "run", "submit", "recover", "write", "fetch", "status", "cancel",
                 ],
             ),
         )),
@@ -1695,7 +1730,14 @@ fn dataset_spec(
     output_contract_id: &'static str,
 ) -> Result<Option<dataset_mode::DatasetQuerySpec>, Outcome> {
     const AXIS_FLAGS: [&str; 8] = [
-        "--entity", "--from", "--to", "--as-of", "--select", "--order-by", "--summarize", "--filter",
+        "--entity",
+        "--from",
+        "--to",
+        "--as-of",
+        "--select",
+        "--order-by",
+        "--summarize",
+        "--filter",
     ];
     let dataset_id = value_after(args, "--dataset");
     let axis_present: Vec<&str> = AXIS_FLAGS
@@ -1759,8 +1801,14 @@ fn dataset_spec(
         ));
     }
     if flag_present(args, "--select") && flag_present(args, "--summarize") {
-        return Err(usage_error(output, command_id, output_contract_id,
-            "--select and --summarize both define the output columns; choose one.", vec![], vec![]));
+        return Err(usage_error(
+            output,
+            command_id,
+            output_contract_id,
+            "--select and --summarize both define the output columns; choose one.",
+            vec![],
+            vec![],
+        ));
     }
     Ok(Some(dataset_mode::DatasetQuerySpec {
         dataset_id,
@@ -2233,6 +2281,19 @@ fn dispatch(invocation: Invocation) -> Outcome {
             sql,
             options,
             dataset,
+        ),
+        Command::QueryRecover {
+            receipt_hash,
+            profile,
+            sql,
+            options,
+        } => query_recover::outcome(
+            invocation.output,
+            request_id,
+            receipt_hash,
+            profile,
+            sql,
+            options,
         ),
         Command::QueryWrite {
             profile,
@@ -3569,6 +3630,64 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             inputs.push(OUTPUT_INPUT);
             inputs
         }
+        "query.recover" => vec![
+            input(
+                "receipt_hash",
+                "string",
+                true,
+                "positional: verified receipt hash of an uncertain raw read submission",
+            ),
+            PROFILE_INPUT,
+            input(
+                "sql",
+                "string",
+                true,
+                "Exact original raw read SQL (--sql); values must be resupplied, not reconstructed from a redacted receipt preview",
+            ),
+            input(
+                "bindings_env",
+                "string",
+                false,
+                "Env var with the original positional typed binding values (--bindings-env)",
+            ),
+            input(
+                "role",
+                "string",
+                false,
+                "Original session role override (--role)",
+            ),
+            input(
+                "warehouse",
+                "string",
+                false,
+                "Original session warehouse override (--warehouse)",
+            ),
+            input(
+                "statement_timeout",
+                "integer",
+                false,
+                "Original server timeout in seconds, 1..=86400 (--statement-timeout); must match the receipt",
+            ),
+            input(
+                "allow_multiple_statements",
+                "boolean",
+                false,
+                "Explicitly permit recovery of the original counted read-only batch (--allow-multiple-statements)",
+            ),
+            input(
+                "require_live",
+                "boolean",
+                false,
+                "Require a live recovery attempt (--require-live)",
+            ),
+            input(
+                "progress",
+                "boolean",
+                false,
+                "Emit submission progress as NDJSON on stderr (--progress)",
+            ),
+            OUTPUT_INPUT,
+        ],
         "query.submit" => {
             let mut inputs = vec![
                 PROFILE_INPUT,
@@ -3732,7 +3851,9 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
                 "Filter by exact command id, for example query.submit (--command-id)",
             ),
             input(
-                "statement_handle", "string", false,
+                "statement_handle",
+                "string",
+                false,
                 "Only receipts recording this exact Snowflake statement handle (--statement-handle)",
             ),
             input(
@@ -4123,9 +4244,24 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
         ],
         "text.fetch" => vec![
             input("index", "string", true, "positional: index name"),
-            input("handle", "string", true, "positional: exact document handle returned by text search"),
-            input("version", "string", false, "Retained immutable index version (--version); defaults to the current version"),
-            input("max_chars", "integer", false, "Maximum Unicode characters to return, 1-1000000 (--max-chars; default 65536); partial output reports exact counts and truncation"),
+            input(
+                "handle",
+                "string",
+                true,
+                "positional: exact document handle returned by text search",
+            ),
+            input(
+                "version",
+                "string",
+                false,
+                "Retained immutable index version (--version); defaults to the current version",
+            ),
+            input(
+                "max_chars",
+                "integer",
+                false,
+                "Maximum Unicode characters to return, 1-1000000 (--max-chars; default 65536); partial output reports exact counts and truncation",
+            ),
             OUTPUT_INPUT,
         ],
         "mcp.serve" => vec![
@@ -7214,6 +7350,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::QueryPlan { .. } => "query.plan",
         Command::QueryRun { .. } => "query.run",
         Command::QuerySubmit { .. } => "query.submit",
+        Command::QueryRecover { .. } => "query.recover",
         Command::QueryWrite { .. } => "query.write",
         Command::QueryCancel { .. } => "query.cancel",
         Command::QueryHandle { status_only, .. } => handle_command_ids(*status_only).0,
@@ -7810,6 +7947,7 @@ mod export_verify;
 mod health;
 mod local_store;
 mod query_options;
+mod query_recover;
 mod query_submit;
 mod wif_profile;
 

@@ -645,6 +645,7 @@ fsnow dataset profile events_daily --json
 | `fsnow query run --dataset <id> ... --json` | Dataset mode: plan as above, then execute live with the same bindings |
 | `fsnow query submit --profile <profile> --sql <sql> [--allow-multiple-statements] [--statement-timeout <secs>] [--role <r>] [--warehouse <w>] [--bindings-env <env-var>] [--query-tag <tag>] [--progress] --json` | Submit one read asynchronously and return a handle for later status/fetch/cancel. Accepted handoff is exit 0; the response reports running/completed separately and includes no rows. A finite server timeout remains in force. An explicitly allowed read batch returns one parent handle. Client credit caps and result-fetch options are refused |
 | `fsnow query submit --dataset <id> [--entity <key>] [--from <date>] [--to <date>] [--select <columns>] [--filter <json>] [--limit <rows>] --json` | Submit a catalog dataset asynchronously with the same bound predicates, source authority, session overrides and SQL row limit as `query run --dataset`. The response and receipt identify the dataset and semantic plan |
+| `fsnow query recover <receipt-hash> --profile <profile> --sql <original-sql> [--bindings-env <env-var>] [--role <r>] [--warehouse <w>] [--statement-timeout <secs>] [--allow-multiple-statements] --json` | Recover an uncertain raw read using its verified receipt and original SQL API request ID. Exact SQL, typed bindings, authority, session and timeout must match before credentials or provider I/O; the original query tag is restored. Returns an accepted handle without polling. This may execute a read that was not previously executed; write, dataset, completed and known-handle receipts are refused |
 | `fsnow query write --profile <profile> --sql <sql> [--bindings-env <env-var>] [--dry-run \| --confirm <token>] --json` | Execute a mutation with optional typed positional parameters; direct once `WRITE_ENABLED` is set, with `--dry-run` as an optional preview (see [Writes](#writes)) |
 | `fsnow query --sql <sql> --profile <profile> --json` | Shorthand that maps to `query run` |
 | `fsnow query fetch <statement-handle> --profile <profile> [--wait-timeout <secs>] [--limit <rows>] [--offset <rows>] [--raw-cells] [--progress] --json` | Retrieve an existing statement by GET, with bounded polling, typed rows, partition downloads, and ordered batch children. Explicit `--offset` enables bounded pages of one statement or batch child. No SQL submission or implicit remote cancellation |
@@ -722,6 +723,42 @@ caller deadline. `--statement-timeout` sets the finite server execution timeout
 handoff. A successful handoff leaves cancellation to the caller through
 `query cancel`. Failure or cancellation before handoff retains bounded
 idempotent recovery and cleanup.
+
+### Recovering a submission after losing its response
+
+When a network interruption leaves acceptance unknown and no handle was recovered,
+the failure receipt retains the original SQL API request ID and exact prepared
+request fingerprint. Use that receipt with `query recover` to continue across
+CLI invocations:
+
+```bash
+fsnow receipt list --profile demo-prod --command-id query.submit --limit 5 --json
+fsnow query recover '<receipt-hash>' --profile demo-prod \
+  --sql 'SELECT customer_id, amount FROM events WHERE customer_id = ?' \
+  --bindings-env ORIGINAL_BINDINGS --statement-timeout 60 --json
+```
+
+Supply the original SQL byte for byte and, when it used bindings, the original
+typed binding values. A redacted receipt preview cannot reconstruct either.
+The resolved account, user, database, schema, role, warehouse and server timeout
+must match the recorded request. Restore any original role/warehouse/timeout
+overrides as well. Recovery restores the recorded query tag and rejects a new
+`--query-tag`, dataset selectors, and row-fetch options.
+
+The operation uses the same request ID with `retry=true`, following
+[Snowflake's documented resubmission protocol](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests#resubmitting-a-request-to-execute-sql-statements).
+It can execute a read that the initial attempt did not execute; it is an
+execution/recovery operation. A validated handoff returns exit 0 with the
+statement handle, `request_id_reused: true`, and `source_receipt_id`. Both
+successful recovery and another uncertain failure produce linked receipts, so
+the latter can be used for another bounded recovery attempt. SQL and binding
+values are not copied into those receipts beyond the existing redacted preview.
+
+Recovery accepts uncertain raw `query.run`, `query.submit`, and `query.recover`
+receipts with exact submitted identity and no known handle. Read batches require
+`--allow-multiple-statements` again. For a known handle, continue with
+`query status`, `query fetch`, or `export fetch`. The MCP `query_recover` tool
+uses the same checks and handler, with `receipt_hash` and `sql` as required inputs.
 
 Submission receipts preserve the SQL/request identity and session settings,
 record the observed server state, and leave row counts and result completeness

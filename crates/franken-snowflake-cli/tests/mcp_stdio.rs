@@ -275,6 +275,8 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"catalog_lineage","arguments":{"profile":"column-lineage","object":"DB.PUBLIC.EVENTS.OWNER_ID","direction":"up"}}}"#,
         r#"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"catalog_lineage","arguments":{"profile":"column-lineage","object":"REFERENCE.PUBLIC.PEOPLE.ID","direction":"down"}}}"#,
         r#"{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"text_fetch","arguments":{"index":"notes","handle":"fsnow-text:v1:query:receipt:BODY:0","version":"v1","max_chars":400}}}"#,
+        r#"{"jsonrpc":"2.0","id":204,"method":"tools/call","params":{"name":"query_recover","arguments":{"receipt_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"demo","sql":"SELECT event_seq.NEXTVAL","bindings_env":"MISSING_RECOVERY_BINDINGS"}}}"#,
+        r#"{"jsonrpc":"2.0","id":205,"method":"tools/call","params":{"name":"query_recover","arguments":{"receipt_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"demo","sql":"SELECT 1","require_live":true}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -323,7 +325,14 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             .expect("column lineage envelope");
         let via_mcp: serde_json::Value = serde_json::from_str(text).expect("MCP lineage JSON");
         let cli = Command::new(BIN)
-            .args(["catalog", "lineage", "column-lineage", object, direction, "--json"])
+            .args([
+                "catalog",
+                "lineage",
+                "column-lineage",
+                object,
+                direction,
+                "--json",
+            ])
             .env_clear()
             .env("HOME", &data_dir)
             .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
@@ -340,8 +349,13 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     }
     let fetch_cli = Command::new(BIN)
         .args([
-            "text", "fetch", "notes", "fsnow-text:v1:query:receipt:BODY:0",
-            "--version=v1", "--max-chars=400", "--json",
+            "text",
+            "fetch",
+            "notes",
+            "fsnow-text:v1:query:receipt:BODY:0",
+            "--version=v1",
+            "--max-chars=400",
+            "--json",
         ])
         .env_clear()
         .env("HOME", &data_dir)
@@ -350,13 +364,65 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .expect("CLI text fetch");
     let via_cli: serde_json::Value =
         serde_json::from_slice(&fetch_cli.stdout).expect("CLI text fetch JSON");
-    assert_eq!(fetch_cli.status.code(), Some(if cfg!(feature = "frankensearch") { 7 } else { 64 }));
+    assert_eq!(
+        fetch_cli.status.code(),
+        Some(if cfg!(feature = "frankensearch") {
+            7
+        } else {
+            64
+        })
+    );
     assert_eq!(via_cli["command_id"], "text.fetch");
     let via_mcp: serde_json::Value = serde_json::from_str(
         responses[&203]["result"]["content"][0]["text"]
-            .as_str().expect("text fetch shared envelope"),
-    ).expect("MCP text fetch JSON");
+            .as_str()
+            .expect("text fetch shared envelope"),
+    )
+    .expect("MCP text fetch JSON");
     assert_eq!(stable(via_mcp), stable(via_cli));
+    for (id, sql, options) in [
+        (
+            204,
+            "SELECT event_seq.NEXTVAL",
+            vec!["--bindings-env", "MISSING_RECOVERY_BINDINGS"],
+        ),
+        (205, "SELECT 1", vec!["--require-live"]),
+    ] {
+        let mut args = vec![
+            "query",
+            "recover",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--profile",
+            "demo",
+            "--sql",
+            sql,
+            "--json",
+        ];
+        args.extend(options);
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .output()
+            .expect("CLI receipt recovery");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("recovery JSON");
+        assert!(!cli.status.success(), "{via_cli}");
+        assert_eq!(via_cli["command_id"], "query.recover");
+        assert_eq!(via_cli["output_contract_id"], "fsnow.query.recover.v1");
+        if id == 204 {
+            assert_eq!(via_cli["error"]["code"], "FSNOW-3001");
+            assert!(!String::from_utf8_lossy(&cli.stdout).contains("MISSING_RECOVERY_BINDINGS"));
+        }
+        let via_mcp: serde_json::Value = serde_json::from_str(
+            responses[&id]["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP recovery envelope"),
+        )
+        .expect("MCP recovery JSON");
+        assert_eq!(stable(via_mcp), stable(via_cli));
+    }
     for (id, target, database, expected_exit) in [
         (34, "diff-target", None, 0),
         (35, "diff-other-profile", None, 7),
@@ -487,6 +553,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "query_plan",
         "query_run",
         "query_submit",
+        "query_recover",
         "query_fetch",
         "query_status",
         "query_cancel",

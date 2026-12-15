@@ -22,8 +22,8 @@ pub struct CliContractOutput {
 /// cancelled (a `notifications/cancelled` for it, or the client went away).
 /// The CLI stops local work when it turns true. A statement submitted by that
 /// invocation also receives remote cleanup until ownership is transferred by a
-/// successful `query submit`; passive `query status` / `query fetch` observers
-/// leave the existing statement running (reality-check bead E2).
+/// successful `query submit` or `query recover`; passive `query status` and
+/// `query fetch` observers leave the existing statement running (reality-check bead E2).
 pub type CancelProbe = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Minimal contract this adapter needs from the CLI crate.
@@ -273,6 +273,7 @@ mod fastmcp_surface {
         QueryPlan,
         QueryRun,
         QuerySubmit,
+        QueryRecover,
         QueryFetch,
         QueryStatus,
         QueryCancel,
@@ -313,6 +314,7 @@ mod fastmcp_surface {
         ReadVerb::QueryPlan,
         ReadVerb::QueryRun,
         ReadVerb::QuerySubmit,
+        ReadVerb::QueryRecover,
         ReadVerb::QueryFetch,
         ReadVerb::QueryStatus,
         ReadVerb::QueryCancel,
@@ -753,6 +755,14 @@ mod fastmcp_surface {
                     params: query_submit_params(),
                     tags: &["query", "snowflake", "submit"],
                 },
+                Self::QueryRecover => ToolSpec {
+                    name: "query_recover",
+                    description: "Recover an unconfirmed raw read or explicitly allowed read batch from a verified local receipt by retrying its original SQL API requestId with retry=true. This may execute the read if its first attempt was not executed. Supply the exact original SQL and typed bindings under the same profile, account, user, resolved session and server timeout; the original query tag is restored from the receipt. Writes, dataset receipts and known statement handles are refused. Returns an accepted asynchronous handle without polling or fetching rows; use query_status, query_fetch or query_cancel afterward.",
+                    open_world_hint: true,
+                    read_only: true,
+                    params: query_recover_params(),
+                    tags: &["query", "snowflake", "recovery"],
+                },
                 Self::QueryFetch => ToolSpec {
                     name: "query_fetch",
                     description: "Fetch an existing SQL API statement by handle using GET only, without submitting SQL or cancelling the statement. Wait within a bounded observation window and return typed rows, preserving temporal and binary cells as wire strings because original output formats are unknown (raw_cells keeps every cell as wire). Completed batch children appear in data.statements. Supply offset (including 0) to page one statement or batch child without downloading unrelated partitions; data.page returns has_more and next_offset. Omit offset to retain batch retrieval. Local cancellation or timeout stops observation only.",
@@ -804,7 +814,11 @@ mod fastmcp_surface {
                             "Filter by exact command id, for example query.submit.",
                             false,
                         ),
-                        ParamSpec::string("statement_handle", "Restrict this profile's history to one exact Snowflake statement handle.", false),
+                        ParamSpec::string(
+                            "statement_handle",
+                            "Restrict this profile's history to one exact Snowflake statement handle.",
+                            false,
+                        ),
                         ParamSpec::bounded_integer("limit", "Maximum recent receipts.", 1, 100, 20),
                     ],
                     tags: &["receipt", "offline"],
@@ -815,8 +829,16 @@ mod fastmcp_surface {
                     open_world_hint: false,
                     read_only: true,
                     params: vec![
-                        ParamSpec::string("receipt_hash", "Receipt hash. Supply one of receipt_hash and trace_id.", false),
-                        ParamSpec::string("trace_id", "Exact crashpack trace id. Shared traces return candidate receipt hashes.", false),
+                        ParamSpec::string(
+                            "receipt_hash",
+                            "Receipt hash. Supply one of receipt_hash and trace_id.",
+                            false,
+                        ),
+                        ParamSpec::string(
+                            "trace_id",
+                            "Exact crashpack trace id. Shared traces return candidate receipt hashes.",
+                            false,
+                        ),
                     ],
                     tags: &["receipt", "offline"],
                 },
@@ -926,9 +948,23 @@ mod fastmcp_surface {
                     read_only: true,
                     params: vec![
                         ParamSpec::string("index", "Index name.", true),
-                        ParamSpec::string("handle", "Exact document handle returned by text_search.", true),
-                        ParamSpec::string("version", "Immutable version from a search result; defaults to the current version.", false),
-                        ParamSpec::bounded_integer("max_chars", "Maximum Unicode characters to return; partial text reports exact counts and truncation.", 1, 1_000_000, 65_536),
+                        ParamSpec::string(
+                            "handle",
+                            "Exact document handle returned by text_search.",
+                            true,
+                        ),
+                        ParamSpec::string(
+                            "version",
+                            "Immutable version from a search result; defaults to the current version.",
+                            false,
+                        ),
+                        ParamSpec::bounded_integer(
+                            "max_chars",
+                            "Maximum Unicode characters to return; partial text reports exact counts and truncation.",
+                            1,
+                            1_000_000,
+                            65_536,
+                        ),
                     ],
                     tags: &["text", "retrieval", "offline"],
                 },
@@ -1187,6 +1223,7 @@ mod fastmcp_surface {
                 Self::QueryPlan => query_args("plan", arguments),
                 Self::QueryRun => query_args("run", arguments),
                 Self::QuerySubmit => query_submit_args(arguments),
+                Self::QueryRecover => query_recover_args(arguments),
                 Self::QueryFetch => query_handle_args("fetch", arguments),
                 Self::QueryStatus => query_handle_args("status", arguments),
                 Self::QueryCancel => {
@@ -1204,7 +1241,11 @@ mod fastmcp_surface {
                 }
                 Self::ReceiptList => {
                     let mut args = vec!["receipt".to_owned(), "list".to_owned()];
-                    for (key, flag) in [("profile", "--profile"), ("command_id", "--command-id"), ("statement_handle", "--statement-handle")] {
+                    for (key, flag) in [
+                        ("profile", "--profile"),
+                        ("command_id", "--command-id"),
+                        ("statement_handle", "--statement-handle"),
+                    ] {
                         if let Some(value) = optional_string(arguments, key)? {
                             args.push(format!("{flag}={value}"));
                         }
@@ -1222,7 +1263,12 @@ mod fastmcp_surface {
                     ) {
                         (Some(hash), None) if !hash.starts_with('-') => hash,
                         (None, Some(trace)) => format!("--trace-id={trace}"),
-                        _ => return Err(invalid_params("Supply one receipt hash or trace id.", None)),
+                        _ => {
+                            return Err(invalid_params(
+                                "Supply one receipt hash or trace id.",
+                                None,
+                            ));
+                        }
                     };
                     Ok(json_args_with(&["receipt", "show"], vec![selector]))
                 }
@@ -1284,14 +1330,17 @@ mod fastmcp_surface {
                 }
                 Self::TextFetch => {
                     let mut args = vec![
-                        "text".to_owned(), "fetch".to_owned(),
+                        "text".to_owned(),
+                        "fetch".to_owned(),
                         required_string(arguments, "index")?,
                         required_string(arguments, "handle")?,
                     ];
                     if let Some(version) = optional_string(arguments, "version")? {
                         args.push(format!("--version={version}"));
                     }
-                    if let Some(max_chars) = optional_bounded_integer(arguments, "max_chars", 1, 1_000_000)? {
+                    if let Some(max_chars) =
+                        optional_bounded_integer(arguments, "max_chars", 1, 1_000_000)?
+                    {
                         args.push(format!("--max-chars={max_chars}"));
                     }
                     args.push("--json".to_owned());
@@ -1391,7 +1440,8 @@ mod fastmcp_surface {
             if let Some(limit) = optional_bounded_integer(arguments, "limit", 1, 100_000)? {
                 args.extend(["--limit".to_owned(), limit.to_string()]);
             }
-            if let Some(offset) = optional_bounded_integer(arguments, "offset", 0, i64::MAX as u64)? {
+            if let Some(offset) = optional_bounded_integer(arguments, "offset", 0, i64::MAX as u64)?
+            {
                 args.extend(["--offset".to_owned(), offset.to_string()]);
             }
             for (key, flag) in [("raw_cells", "--raw-cells"), ("progress", "--progress")] {
@@ -1567,6 +1617,89 @@ mod fastmcp_surface {
         for (key, flag) in [
             ("require_live", "--require-live"),
             ("progress", "--progress"),
+        ] {
+            if optional_bool(arguments, key)?.unwrap_or(false) {
+                args.push(flag.to_owned());
+            }
+        }
+        args.push("--json".to_owned());
+        Ok(args)
+    }
+
+    fn query_recover_params() -> Vec<ParamSpec> {
+        vec![
+            ParamSpec::string(
+                "receipt_hash",
+                "Verified local receipt hash for an unconfirmed raw query.run, query.submit or query.recover attempt with no known statement handle.",
+                true,
+            ),
+            ParamSpec::string(
+                "sql",
+                "Exact original side-effect-free SQL bytes; a read batch requires allow_multiple_statements. The shared CLI verifies the recorded request identity before provider I/O.",
+                true,
+            ),
+            ParamSpec::string(
+                "profile",
+                "Original profile id (defaults to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE). Its resolved authority and session must match the receipt.",
+                false,
+            ),
+            ParamSpec::string(
+                "bindings_env",
+                "Env var containing the original typed positional bindings. Exact types and values must match; binding values are never echoed.",
+                false,
+            ),
+            ParamSpec::string("role", "Original session role override.", false),
+            ParamSpec::string("warehouse", "Original session warehouse override.", false),
+            ParamSpec::optional_integer(
+                "statement_timeout",
+                "Original finite server timeout in seconds; when omitted, the resolved profile/default value must match the source receipt.",
+                1,
+                86_400,
+            ),
+            ParamSpec::boolean(
+                "allow_multiple_statements",
+                "Explicitly recover a counted read-only batch without bindings.",
+                false,
+            ),
+            ParamSpec::boolean(
+                "progress",
+                "Emit submission progress events on stderr.",
+                false,
+            ),
+            ParamSpec::boolean("require_live", "Require live SQL API transport.", false),
+        ]
+    }
+
+    fn query_recover_args(arguments: &Value) -> McpResult<Vec<String>> {
+        let receipt_hash = required_string(arguments, "receipt_hash")?;
+        if receipt_hash.starts_with('-') {
+            return Err(invalid_params(
+                "receipt_hash must name a receipt, not a CLI flag",
+                None,
+            ));
+        }
+        let mut args = vec!["query".to_owned(), "recover".to_owned(), receipt_hash];
+        if let Some(profile) = optional_string(arguments, "profile")? {
+            args.extend(["--profile".to_owned(), profile]);
+        }
+        args.extend(["--sql".to_owned(), required_string(arguments, "sql")?]);
+        for (key, flag) in [
+            ("bindings_env", "--bindings-env"),
+            ("role", "--role"),
+            ("warehouse", "--warehouse"),
+        ] {
+            if let Some(value) = optional_string(arguments, key)? {
+                args.extend([flag.to_owned(), value]);
+            }
+        }
+        if let Some(timeout) = optional_bounded_integer(arguments, "statement_timeout", 1, 86_400)?
+        {
+            args.extend(["--statement-timeout".to_owned(), timeout.to_string()]);
+        }
+        for (key, flag) in [
+            ("allow_multiple_statements", "--allow-multiple-statements"),
+            ("progress", "--progress"),
+            ("require_live", "--require-live"),
         ] {
             if optional_bool(arguments, key)?.unwrap_or(false) {
                 args.push(flag.to_owned());
@@ -2163,9 +2296,15 @@ mod fastmcp_surface {
                 annotations: Some(
                     ToolAnnotations::new()
                         .read_only(spec.read_only)
-                        // A new async handoff creates a new remote execution;
-                        // its internal retries retain one request ID instead.
-                        .idempotent(spec.read_only && self.verb != ReadVerb::QuerySubmit)
+                        // Async handoff can execute a read. Recovery retains
+                        // the original request ID but is not a passive lookup.
+                        .idempotent(
+                            spec.read_only
+                                && !matches!(
+                                    self.verb,
+                                    ReadVerb::QuerySubmit | ReadVerb::QueryRecover
+                                ),
+                        )
                         .destructive(!spec.read_only)
                         .open_world_hint(spec.open_world_hint),
                 ),
@@ -2195,7 +2334,9 @@ mod fastmcp_surface {
             // cancellation arrives just after the irreversible boundary. The
             // shared CLI checks cancellation before either boundary.
             let completed_effect = match self.verb {
-                ReadVerb::QuerySubmit => successful_submit_handoff(&output),
+                ReadVerb::QuerySubmit | ReadVerb::QueryRecover => {
+                    successful_submit_handoff(self.verb, &output)
+                }
                 ReadVerb::ExportRun | ReadVerb::ExportFetch => {
                     successful_export_publication(self.verb, &output)
                 }
@@ -2485,7 +2626,12 @@ mod fastmcp_surface {
         McpError::with_data(McpErrorCode::InvalidParams, message, Value::Object(payload))
     }
 
-    fn successful_submit_handoff(output: &CliContractOutput) -> bool {
+    fn successful_submit_handoff(verb: ReadVerb, output: &CliContractOutput) -> bool {
+        let (command_id, output_contract_id) = match verb {
+            ReadVerb::QuerySubmit => ("query.submit", "fsnow.query.submit.v1"),
+            ReadVerb::QueryRecover => ("query.recover", "fsnow.query.recover.v1"),
+            _ => return false,
+        };
         if output.exit_code != 0 {
             return false;
         }
@@ -2493,10 +2639,18 @@ mod fastmcp_surface {
             return false;
         };
         envelope["ok"] == true
-            && envelope["command_id"] == "query.submit"
-            && envelope["output_contract_id"] == "fsnow.query.submit.v1"
+            && envelope["command_id"] == command_id
+            && envelope["output_contract_id"] == output_contract_id
             && envelope["outcome_kind"] == "success"
             && envelope["data"]["accepted_by_snowflake"] == true
+            && (verb != ReadVerb::QueryRecover
+                || (envelope["data"]["request_id_reused"] == true
+                    && envelope["data"]["execution_handed_off"] == true
+                    && envelope["data"]["source_receipt_id"]
+                        .as_str()
+                        .is_some_and(|hash| {
+                            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })))
             && matches!(
                 envelope["data"]["statement_status"].as_str(),
                 Some("running" | "completed")
@@ -3136,6 +3290,214 @@ mod fastmcp_surface {
         }
 
         #[test]
+        fn recover_tool_preserves_exact_raw_inputs_and_optional_session_settings()
+        -> Result<(), String> {
+            let receipt = format!("blake3:{}", "a".repeat(64));
+            let sql = "-- preserve the original bytes;\n SELECT ? AS \"Value\" ";
+            let args = ReadVerb::QueryRecover
+                .cli_args(&json!({
+                    "receipt_hash": receipt, "sql": sql, "profile": "demo",
+                    "bindings_env": "ORIGINAL_BINDS", "role": "ANALYST",
+                    "warehouse": "ORIGINAL_WH", "statement_timeout": 600,
+                    "progress": true, "require_live": true,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "query",
+                    "recover",
+                    receipt.as_str(),
+                    "--profile",
+                    "demo",
+                    "--sql",
+                    sql,
+                    "--bindings-env",
+                    "ORIGINAL_BINDS",
+                    "--role",
+                    "ANALYST",
+                    "--warehouse",
+                    "ORIGINAL_WH",
+                    "--statement-timeout",
+                    "600",
+                    "--progress",
+                    "--require-live",
+                    "--json",
+                ]
+                .map(str::to_owned)
+            );
+            let args = ReadVerb::QueryRecover
+                .cli_args(&json!({
+                    "receipt_hash": receipt, "sql": "SELECT 1; SELECT 2",
+                    "allow_multiple_statements": true, "progress": false,
+                    "require_live": false,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "query",
+                    "recover",
+                    receipt.as_str(),
+                    "--sql",
+                    "SELECT 1; SELECT 2",
+                    "--allow-multiple-statements",
+                    "--json",
+                ]
+                .map(str::to_owned)
+            );
+            // Do not inject a profile, timeout, tag, or fresh request ID: the
+            // shared handler must verify the original request's identity.
+            for flag in [
+                "--profile",
+                "--statement-timeout",
+                "--query-tag",
+                "--request-id",
+            ] {
+                assert!(!args.iter().any(|arg| arg == flag));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn recover_tool_schema_exposes_only_receipt_backed_raw_reads() -> Result<(), String> {
+            let tools = build_mcp_server(fake_runner).tools();
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == "query_recover")
+                .ok_or("recover tool missing")?;
+            assert_eq!(
+                tool.input_schema["required"],
+                json!(["receipt_hash", "sql"])
+            );
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            let properties = tool.input_schema["properties"]
+                .as_object()
+                .ok_or("recover schema has no properties")?;
+            assert_eq!(properties.len(), 10);
+            for field in [
+                "receipt_hash",
+                "sql",
+                "profile",
+                "bindings_env",
+                "role",
+                "warehouse",
+            ] {
+                assert_eq!(properties[field]["type"], "string", "{field}");
+            }
+            for field in ["allow_multiple_statements", "progress", "require_live"] {
+                assert_eq!(properties[field]["type"], "boolean", "{field}");
+            }
+            assert_eq!(properties["statement_timeout"]["type"], "integer");
+            assert_eq!(properties["statement_timeout"]["minimum"], 1);
+            assert_eq!(properties["statement_timeout"]["maximum"], 86_400);
+            assert!(properties["statement_timeout"].get("default").is_none());
+            let annotations =
+                serde_json::to_value(&tool.annotations).map_err(|error| error.to_string())?;
+            assert_eq!(annotations["readOnlyHint"], true);
+            assert_eq!(annotations["openWorldHint"], true);
+            assert_eq!(annotations["idempotentHint"], false);
+            assert_eq!(annotations["destructiveHint"], false);
+            assert!(read_only_tool_names().contains(&"query_recover"));
+            for field in [
+                "dataset_id",
+                "entity",
+                "from",
+                "to",
+                "as_of",
+                "select",
+                "filter",
+                "limit",
+                "raw_cells",
+                "wait_timeout",
+                "query_tag",
+                "bindings_json",
+                "statement_handle",
+                "query_id",
+                "request_id",
+                "receipt_id",
+            ] {
+                assert!(
+                    properties.get(field).is_none(),
+                    "unexpected schema field {field}"
+                );
+                let mut arguments = json!({"receipt_hash": "a".repeat(64), "sql": "SELECT 1"});
+                arguments[field] = json!("unexpected");
+                let error = ReadVerb::QueryRecover
+                    .cli_args(&arguments)
+                    .expect_err("unsupported recovery inputs must never be ignored");
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{field}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn recover_tool_rejects_missing_selectors_and_invalid_scalar_types() -> Result<(), String> {
+            let valid = json!({"receipt_hash": "a".repeat(64), "sql": "SELECT 1"});
+            for field in ["receipt_hash", "sql"] {
+                let mut missing = valid.clone();
+                missing
+                    .as_object_mut()
+                    .ok_or("object fixture")?
+                    .remove(field);
+                assert!(ReadVerb::QueryRecover.cli_args(&missing).is_err());
+            }
+            for field in [
+                "receipt_hash",
+                "sql",
+                "profile",
+                "bindings_env",
+                "role",
+                "warehouse",
+            ] {
+                for value in [json!(""), json!(" \n"), json!(true), json!(10), Value::Null] {
+                    let mut arguments = valid.clone();
+                    arguments[field] = value;
+                    let error = ReadVerb::QueryRecover
+                        .cli_args(&arguments)
+                        .expect_err("string input must preserve a nonempty exact value");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{field}");
+                }
+            }
+            let mut flag = valid.clone();
+            flag["receipt_hash"] = json!("--profile=other");
+            assert!(ReadVerb::QueryRecover.cli_args(&flag).is_err());
+            for value in [
+                json!(0),
+                json!(86_401),
+                json!(-1),
+                json!(1.5),
+                json!("60"),
+                Value::Null,
+            ] {
+                let mut arguments = valid.clone();
+                arguments["statement_timeout"] = value;
+                assert!(ReadVerb::QueryRecover.cli_args(&arguments).is_err());
+            }
+            for value in [1, 86_400] {
+                let mut arguments = valid.clone();
+                arguments["statement_timeout"] = json!(value);
+                let args = ReadVerb::QueryRecover
+                    .cli_args(&arguments)
+                    .map_err(|error| format!("{error:?}"))?;
+                assert!(args.windows(2).any(|pair| {
+                    pair[0] == "--statement-timeout" && pair[1] == value.to_string()
+                }));
+            }
+            for field in ["allow_multiple_statements", "progress", "require_live"] {
+                for value in [json!("true"), json!(1), Value::Null] {
+                    let mut arguments = valid.clone();
+                    arguments[field] = value;
+                    assert!(
+                        ReadVerb::QueryRecover.cli_args(&arguments).is_err(),
+                        "{field}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
         fn async_submit_dataset_forwards_axes_and_session_settings() -> Result<(), String> {
             let args = ReadVerb::QuerySubmit
                 .cli_args(&json!({
@@ -3256,7 +3618,17 @@ mod fastmcp_surface {
                     .expect_err("invalid asynchronous source or options");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
             }
-            for key in ["entity", "from", "to", "as_of", "select", "order_by", "summarize", "filter", "limit"] {
+            for key in [
+                "entity",
+                "from",
+                "to",
+                "as_of",
+                "select",
+                "order_by",
+                "summarize",
+                "filter",
+                "limit",
+            ] {
                 let mut arguments = json!({"sql": "SELECT 1"});
                 arguments[key] = json!("10");
                 let error = ReadVerb::QuerySubmit
@@ -3270,7 +3642,12 @@ mod fastmcp_surface {
         #[test]
         fn grouped_summary_arguments_reach_every_dataset_query_entry() -> Result<(), String> {
             let summary = r#"{"group_by":["region"],"metrics":[{"op":"count","as":"n"}],"having":{"column":"n","op":"gte","value":5}}"#;
-            for verb in [ReadVerb::QueryPlan, ReadVerb::QueryRun, ReadVerb::QuerySubmit, ReadVerb::ExportRun] {
+            for verb in [
+                ReadVerb::QueryPlan,
+                ReadVerb::QueryRun,
+                ReadVerb::QuerySubmit,
+                ReadVerb::ExportRun,
+            ] {
                 let mut args = json!({"dataset_id":"sales","summarize":summary});
                 if verb == ReadVerb::ExportRun {
                     args["out"] = json!("totals.csv");
@@ -3323,7 +3700,7 @@ mod fastmcp_surface {
                     stdout: envelope.to_string(),
                     stderr: None,
                 };
-                assert!(successful_submit_handoff(&output));
+                assert!(successful_submit_handoff(ReadVerb::QuerySubmit, &output));
                 let content = cli_output_to_mcp_result(ReadVerb::QuerySubmit, output)
                     .map_err(|error| format!("{error:?}"))?;
                 assert_eq!(
@@ -3344,19 +3721,96 @@ mod fastmcp_surface {
                 let mut envelope = accepted.clone();
                 *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
                 assert!(
-                    !successful_submit_handoff(&CliContractOutput {
-                        exit_code: 0,
-                        stdout: envelope.to_string(),
-                        stderr: None,
-                    }),
+                    !successful_submit_handoff(
+                        ReadVerb::QuerySubmit,
+                        &CliContractOutput {
+                            exit_code: 0,
+                            stdout: envelope.to_string(),
+                            stderr: None,
+                        }
+                    ),
                     "{pointer}"
                 );
             }
-            assert!(!successful_submit_handoff(&CliContractOutput {
-                exit_code: 6,
-                stdout: accepted.to_string(),
+            assert!(!successful_submit_handoff(
+                ReadVerb::QuerySubmit,
+                &CliContractOutput {
+                    exit_code: 6,
+                    stdout: accepted.to_string(),
+                    stderr: None,
+                }
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn accepted_recovery_preserves_handoff_and_keeps_shared_cli_refusals() -> Result<(), String>
+        {
+            let accepted = json!({
+                "ok": true, "outcome_kind": "success", "command_id": "query.recover",
+                "output_contract_id": "fsnow.query.recover.v1", "statement_handle": "01b2-recovered",
+                "data": {
+                    "accepted_by_snowflake": true, "statement_status": "running", "rows_included": false,
+                    "source_receipt_id": "a".repeat(64), "request_id_reused": true, "execution_handed_off": true,
+                },
+            });
+            for status in ["running", "completed"] {
+                let mut envelope = accepted.clone();
+                envelope["data"]["statement_status"] = json!(status);
+                let output = CliContractOutput {
+                    exit_code: 0,
+                    stdout: envelope.to_string(),
+                    stderr: None,
+                };
+                assert!(successful_submit_handoff(ReadVerb::QueryRecover, &output));
+                assert!(!successful_submit_handoff(ReadVerb::QuerySubmit, &output));
+                let content = cli_output_to_mcp_result(ReadVerb::QueryRecover, output)
+                    .map_err(|error| format!("{error:?}"))?;
+                assert_eq!(
+                    serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                    envelope.to_string()
+                );
+            }
+            for (pointer, value) in [
+                ("/ok", json!(false)),
+                ("/outcome_kind", json!("cancelled")),
+                ("/command_id", json!("query.submit")),
+                ("/output_contract_id", json!("fsnow.query.submit.v1")),
+                ("/statement_handle", Value::Null),
+                ("/statement_handle", json!("../invalid")),
+                ("/data/accepted_by_snowflake", Value::Null),
+                ("/data/statement_status", json!("unconfirmed")),
+                ("/data/source_receipt_id", json!("not-a-receipt")),
+                ("/data/request_id_reused", json!(false)),
+                ("/data/execution_handed_off", json!(false)),
+            ] {
+                let mut envelope = accepted.clone();
+                *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
+                let output = CliContractOutput {
+                    exit_code: 0,
+                    stdout: envelope.to_string(),
+                    stderr: None,
+                };
+                assert!(
+                    !successful_submit_handoff(ReadVerb::QueryRecover, &output),
+                    "{pointer}"
+                );
+            }
+            let refused = json!({
+                "ok": false, "command_id": "query.recover", "outcome_kind": "error",
+                "output_contract_id": "fsnow.query.recover.v1",
+                "error": {"code": "FSNOW-5001", "message": "recovery request identity does not match"},
+            });
+            let output = CliContractOutput {
+                exit_code: 2,
+                stdout: refused.to_string(),
                 stderr: None,
-            }));
+            };
+            assert!(!successful_submit_handoff(ReadVerb::QueryRecover, &output));
+            let error = cli_output_to_mcp_result(ReadVerb::QueryRecover, output)
+                .expect_err("the shared CLI refusal must remain an MCP error");
+            assert_eq!(error.code, McpErrorCode::ToolExecutionError);
+            assert_eq!(error.message, refused.to_string());
             Ok(())
         }
 
@@ -4153,12 +4607,26 @@ mod fastmcp_surface {
         }
 
         #[test]
-        fn text_fetch_preserves_version_and_output_bound_as_an_offline_read() -> Result<(), String> {
-            let args = ReadVerb::TextFetch.cli_args(&json!({
-                "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0",
-                "version": "v123-old", "max_chars": 400,
-            })).map_err(|error| format!("{error:?}"))?;
-            assert_eq!(args, ["text", "fetch", "notes", "fsnow-text:v1:query:receipt:BODY:0", "--version=v123-old", "--max-chars=400", "--json"]);
+        fn text_fetch_preserves_version_and_output_bound_as_an_offline_read() -> Result<(), String>
+        {
+            let args = ReadVerb::TextFetch
+                .cli_args(&json!({
+                    "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0",
+                    "version": "v123-old", "max_chars": 400,
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "text",
+                    "fetch",
+                    "notes",
+                    "fsnow-text:v1:query:receipt:BODY:0",
+                    "--version=v123-old",
+                    "--max-chars=400",
+                    "--json"
+                ]
+            );
             for invalid in [json!(0), json!(1_000_001), json!(1.5), json!("400")] {
                 assert!(ReadVerb::TextFetch.cli_args(&json!({
                     "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0", "max_chars": invalid,
@@ -4168,12 +4636,22 @@ mod fastmcp_surface {
                 "index": "notes", "handle": "fsnow-text:v1:query:receipt:BODY:0", "sql": "select 1",
             })).is_err());
             let tools = build_mcp_server(fake_runner).tools();
-            let tool = tools.iter().find(|tool| tool.name == "text_fetch").ok_or("missing text_fetch")?;
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == "text_fetch")
+                .ok_or("missing text_fetch")?;
             assert_eq!(tool.input_schema["required"], json!(["index", "handle"]));
-            assert_eq!(tool.input_schema["properties"]["max_chars"]["default"], 65_536);
-            assert_eq!(tool.input_schema["properties"]["max_chars"]["maximum"], 1_000_000);
-            let annotations = serde_json::to_value(tool.annotations.as_ref().ok_or("missing annotations")?)
-                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                tool.input_schema["properties"]["max_chars"]["default"],
+                65_536
+            );
+            assert_eq!(
+                tool.input_schema["properties"]["max_chars"]["maximum"],
+                1_000_000
+            );
+            let annotations =
+                serde_json::to_value(tool.annotations.as_ref().ok_or("missing annotations")?)
+                    .map_err(|error| error.to_string())?;
             assert_eq!(annotations["readOnlyHint"], true);
             assert_eq!(annotations["openWorldHint"], false);
             assert!(read_only_tool_names().contains(&"text_fetch"));

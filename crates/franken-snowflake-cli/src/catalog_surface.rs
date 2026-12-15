@@ -3706,9 +3706,9 @@ mod dataset_identity_tests {
         let (status, related) = graph_cli(profile, "relates", &child, &["--depth", "1"])?;
         assert_eq!(status, 0, "{related}");
         assert!(related["data"]["related"].as_array().is_some_and(|nodes| {
-            nodes.iter().any(|node| {
-                node["node"]["key"] == parent && node["outgoing"] == true
-            })
+            nodes
+                .iter()
+                .any(|node| node["node"]["key"] == parent && node["outgoing"] == true)
         }));
 
         let output = crate::execute_cli_contract(
@@ -3731,9 +3731,11 @@ mod dataset_identity_tests {
                     .as_str()
                     .is_some_and(|detail| detail.contains("FK_EVENT_OWNER"))
         }));
-        assert!(rendered["data"]["mermaid"]
-            .as_str()
-            .is_some_and(|diagram| diagram.contains("foreign_key")));
+        assert!(
+            rendered["data"]["mermaid"]
+                .as_str()
+                .is_some_and(|diagram| diagram.contains("foreign_key"))
+        );
         Ok(())
     }
 

@@ -8,12 +8,12 @@ use franken_snowflake_sqlapi::driver::{
 
 const MAX_SUBMISSION_WAIT: Duration = Duration::from_secs(60);
 
-struct SubmittedQuery {
-    submission: StatementSubmission,
-    stats: DriverStats,
-    sql_api_request_id: String,
-    identity: RequestIdentity,
-    query_tag: Option<String>,
+pub(super) struct SubmittedQuery {
+    pub(super) submission: StatementSubmission,
+    pub(super) stats: DriverStats,
+    pub(super) sql_api_request_id: String,
+    pub(super) identity: RequestIdentity,
+    pub(super) query_tag: Option<String>,
 }
 
 /// Submit a single raw read without polling it or downloading its result.
@@ -207,7 +207,7 @@ fn with_dataset_summary(
     outcome
 }
 
-fn submission_plan(conn: &LiveConn) -> Result<PollPlan, SnowflakeError> {
+pub(super) fn submission_plan(conn: &LiveConn) -> Result<PollPlan, SnowflakeError> {
     // Do not call cost_quota(): its warehouse-rate lookup submits SQL, and a
     // detached statement cannot honor that client-side cap after handoff.
     if conn.max_microcredits.is_some() {
@@ -240,9 +240,19 @@ fn submit_request(
     request: SubmitStatementRequest,
     poll_plan: PollPlan,
 ) -> Result<SubmittedQuery, SnowflakeError> {
+    submit_request_with_id(conn, request, poll_plan, unique_request_id())
+}
+
+/// Only receipt-verified read recovery supplies an existing request ID. Normal
+/// submissions keep allocating their own ID through `submit_request` above.
+pub(super) fn submit_request_with_id(
+    conn: &LiveConn,
+    request: SubmitStatementRequest,
+    poll_plan: PollPlan,
+    sql_api_request_id: String,
+) -> Result<SubmittedQuery, SnowflakeError> {
     let identity = request_identity(conn, &request);
     let query_tag = prepared_query_tag(&request).map(str::to_owned);
-    let sql_api_request_id = unique_request_id();
     let params = SubmitQueryParams {
         request_id: Some(sql_api_request_id.clone()),
         retry: true,
@@ -447,7 +457,7 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn submission_budget(stats: &DriverStats, statement_count: usize) -> Json {
+pub(super) fn submission_budget(stats: &DriverStats, statement_count: usize) -> Json {
     let mut budget = budget_consumed(stats.polls, stats, 0);
     if let Json::Object(fields) = &mut budget {
         for (key, _) in fields.iter_mut() {
