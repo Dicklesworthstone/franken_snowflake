@@ -9,8 +9,8 @@
 //! plan for the envelope; the live module executes it with the same bindings.
 
 use franken_snowflake_catalog::planner::{
-    DatasetQueryRequest, DatasetQueryTagPolicy, DatasetSortKey, DatasetSummary, PlanRefusal, QueryPlan,
-    plan_dataset_query_with_byte_cap,
+    DatasetQueryRequest, DatasetQueryTagPolicy, DatasetSortKey, DatasetSummary, PlanRefusal,
+    QueryPlan, plan_dataset_copy_source_with_byte_cap, plan_dataset_query_with_byte_cap,
 };
 use franken_snowflake_catalog::predicate::PredicateAst;
 use franken_snowflake_core::error::SnowflakeErrorCode;
@@ -53,6 +53,9 @@ pub struct PlannedDataset {
     pub profile: String,
     /// Export refusal boundary, independent of an intentional SQL `--limit`.
     pub export_max_rows: Option<usize>,
+    /// Server COPY source bounds are separate from its small response metadata.
+    pub server_copy: bool,
+    pub source_row_limit: Option<u64>,
     pub(crate) settings: ResolvedDatasetSettings,
     execution_command_id: &'static str,
 }
@@ -61,6 +64,7 @@ enum DatasetPlanPurpose<'a> {
     Query,
     Submission,
     Export { max_rows: Option<&'a str> },
+    CopySource,
 }
 
 /// Map a planner refusal code to the CLI's stable error code.
@@ -197,6 +201,28 @@ pub fn plan_dataset_export(
     )
 }
 
+/// Compile a server-side COPY source without inheriting the interactive LIMIT
+/// or the local-export overflow detection row. An explicit --limit still bounds
+/// the source SQL; provider response caps apply only to COPY metadata.
+pub(crate) fn plan_dataset_copy(
+    format: OutputFormat,
+    command_id: &'static str,
+    output_contract_id: &'static str,
+    request_id: &str,
+    spec: &DatasetQuerySpec,
+    options: &QueryRunOptions,
+) -> Result<PlannedDataset, Outcome> {
+    plan_dataset_for(
+        format,
+        command_id,
+        output_contract_id,
+        request_id,
+        spec,
+        DatasetPlanPurpose::CopySource,
+        options,
+    )
+}
+
 fn plan_dataset_for(
     format: OutputFormat,
     command_id: &'static str,
@@ -272,7 +298,9 @@ fn plan_dataset_for(
                 usage(format!("--order-by requires a JSON array of sort keys with a column, optional direction (asc/desc), and optional nulls (first/last): {err}"))
             })?;
             if keys.is_empty() {
-                return Err(usage("--order-by must name at least one sort column".to_owned()));
+                return Err(usage(
+                    "--order-by must name at least one sort column".to_owned(),
+                ));
             }
             keys
         }
@@ -338,7 +366,9 @@ fn plan_dataset_for(
     .map_err(&failure)?;
 
     let export_max_rows = match purpose {
-        DatasetPlanPurpose::Query | DatasetPlanPurpose::Submission => None,
+        DatasetPlanPurpose::Query
+        | DatasetPlanPurpose::Submission
+        | DatasetPlanPurpose::CopySource => None,
         DatasetPlanPurpose::Export { max_rows: flag } => {
             let max_rows = crate::query_options::export_max_rows(flag, &profile)
                 .map_err(|error| usage(error.message))?;
@@ -358,7 +388,11 @@ fn plan_dataset_for(
         }
     };
 
-    let execution_command_id = if export_max_rows.is_some() {
+    let server_copy = matches!(purpose, DatasetPlanPurpose::CopySource);
+    let source_row_limit = limit;
+    let execution_command_id = if server_copy {
+        "export.copy"
+    } else if export_max_rows.is_some() {
         "export.run"
     } else if command_id == "query.submit" {
         "query.submit"
@@ -376,7 +410,7 @@ fn plan_dataset_for(
         as_of: spec.as_of.clone(),
         filter,
         limit,
-        export_mode: export_max_rows.is_some(),
+        export_mode: export_max_rows.is_some() || server_copy,
         confirmation_token: None,
         warehouse: settings.session.warehouse.clone(),
         role: settings.session.role.clone(),
@@ -403,15 +437,27 @@ fn plan_dataset_for(
     )
     .map_err(&failure)?;
     let planner_cx = franken_snowflake_core::capabilities::current_planner_cx();
-    let plan = plan_dataset_query_with_byte_cap(
-        &planner_cx,
-        &dataset.manifest,
-        &columns,
-        &dataset.snapshot.operators,
-        &request,
-        result_byte_cap,
-    )
-    .map_err(|refusals| {
+    let planned = if server_copy {
+        plan_dataset_copy_source_with_byte_cap(
+            &planner_cx,
+            &dataset.manifest,
+            &columns,
+            &dataset.snapshot.operators,
+            &request,
+            result_byte_cap,
+        )
+        .map(|source| source.plan)
+    } else {
+        plan_dataset_query_with_byte_cap(
+            &planner_cx,
+            &dataset.manifest,
+            &columns,
+            &dataset.snapshot.operators,
+            &request,
+            result_byte_cap,
+        )
+    };
+    let plan = planned.map_err(|refusals| {
         refusals_outcome(
             format,
             command_id,
@@ -427,6 +473,8 @@ fn plan_dataset_for(
         dataset,
         profile,
         export_max_rows,
+        server_copy,
+        source_row_limit,
         settings,
         execution_command_id,
     })
@@ -446,9 +494,12 @@ pub(crate) fn submission_summary(planned: &PlannedDataset) -> serde_json::Value 
             "statement_timeout_seconds": planned.plan.guardrails.statement_timeout_seconds,
             "statement_timeout_source": planned.settings.statement_timeout_source,
             "result_row_cap": planned.plan.guardrails.result_row_cap,
-            "row_cap_enforcement": "sql_limit",
+            "row_cap_enforcement": if planned.server_copy { "copy_response_metadata" } else { "sql_limit" },
+            "source_row_limit": planned.source_row_limit,
             "result_byte_cap": planned.plan.guardrails.result_byte_cap,
-            "result_byte_cap_scope": if planned.execution_command_id == "query.submit" {
+            "result_byte_cap_scope": if planned.server_copy {
+                "copy_response_metadata"
+            } else if planned.execution_command_id == "query.submit" {
                 "submission_response"
             } else {
                 "statement_result"

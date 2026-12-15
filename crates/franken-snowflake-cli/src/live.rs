@@ -109,6 +109,8 @@ use crate::{
 mod cancel_query;
 mod cancel_receipt;
 mod catalog_list;
+#[cfg(test)]
+mod copy_tests;
 mod export_fetch;
 mod handle_query;
 mod parquet_export;
@@ -1081,6 +1083,25 @@ pub fn run_write_outcome(
     profile: String,
     write: &AuthorizedWrite<'_>,
 ) -> crate::Outcome {
+    run_write_outcome_with_context(
+        format,
+        request_id,
+        profile,
+        write,
+        &crate::write_context::WriteContext::default(),
+    )
+}
+
+/// Execute the same authorized write with a pinned semantic source/session.
+pub(crate) fn run_write_outcome_with_context(
+    format: OutputFormat,
+    request_id: String,
+    profile: String,
+    write: &AuthorizedWrite<'_>,
+    context: &crate::write_context::WriteContext,
+) -> crate::Outcome {
+    let (command_id, contract_id) = context.command_ids();
+    let row_cap = context.result_row_cap.unwrap_or(ROW_EMIT_CAP);
     let input = crate::WriteInput::with_bindings(
         write.sql,
         write
@@ -1094,12 +1115,13 @@ pub fn run_write_outcome(
                     binding.value.as_str(),
                 )
             }),
-    );
+    )
+    .with_context(context.confirmation_context.as_deref());
     if !write.grant.covers_bindings(write.sql, input.bindings()) {
         return failure_outcome(
             format,
-            "query.write",
-            "fsnow.query.write.v1",
+            command_id,
+            contract_id,
             request_id,
             profile,
             &SnowflakeError::new(
@@ -1108,20 +1130,24 @@ pub fn run_write_outcome(
             ),
         );
     }
-    let overrides = SessionOverrides {
-        database: write.database.clone(),
-        schema: write.schema.clone(),
-        ..SessionOverrides::default()
-    };
-    let conn = match LiveConn::resolve(&profile, &overrides) {
-        Ok(conn) => conn.tagged("query.write", &request_id),
+    let mut overrides = context.session.clone();
+    if write.database.is_some() {
+        overrides.database = write.database.clone();
+    }
+    if write.schema.is_some() {
+        overrides.schema = write.schema.clone();
+    }
+    let mut conn = match LiveConn::resolve(&profile, &overrides) {
+        Ok(conn) => conn
+            .tagged(command_id, &request_id)
+            .with_progress(context.progress),
         Err(error) => {
             // An authorized write that never reached Snowflake is still an
             // attempt on the ledger (bead B4: audit every attempt).
             if let Ok(store) = local_store::open_store() {
                 let _ = local_store::append_audit(
                     &store,
-                    "query.write",
+                    command_id,
                     &request_id,
                     "write_not_submitted",
                     &serde_json::json!({
@@ -1133,14 +1159,24 @@ pub fn run_write_outcome(
                     None,
                 );
             }
-            return failure_outcome(
-                format,
-                "query.write",
-                "fsnow.query.write.v1",
-                request_id,
-                profile,
-                &error,
-            );
+            return failure_outcome(format, command_id, contract_id, request_id, profile, &error);
+        }
+    };
+    if let Some(policy) = &context.query_tag_policy {
+        conn.query_tag = policy.for_request(command_id, &request_id);
+    }
+    if let Some(expected) = &context.catalog_profile_fingerprint
+        && let Err(error) = conn.require_catalog_target(expected)
+    {
+        return failure_outcome(format, command_id, contract_id, request_id, profile, &error);
+    }
+    conn.result_byte_cap = match crate::query_options::planned_result_byte_cap(
+        conn.result_byte_cap,
+        context.result_byte_cap,
+    ) {
+        Ok(cap) => cap,
+        Err(error) => {
+            return failure_outcome(format, command_id, contract_id, request_id, profile, &error);
         }
     };
     if let Some(confirm_id) = &write.confirmed_request_id {
@@ -1176,7 +1212,7 @@ pub fn run_write_outcome(
         .and_then(|store| {
             local_store::append_audit(
                 &store,
-                "query.write",
+                command_id,
                 &request_id,
                 "write_submitted",
                 &serde_json::json!({
@@ -1193,8 +1229,8 @@ pub fn run_write_outcome(
     if let Err(message) = audited {
         return failure_outcome(
             format,
-            "query.write",
-            "fsnow.query.write.v1",
+            command_id,
+            contract_id,
             request_id,
             profile,
             &SnowflakeError::new(
@@ -1208,25 +1244,31 @@ pub fn run_write_outcome(
     let options = QueryRequestOptions {
         sql_api_request_id: Some(write.idempotency_request_id.clone()),
         bindings: write.bindings.clone(),
-        row_cap: Some(ROW_EMIT_CAP),
+        row_cap: Some(row_cap),
         ..QueryRequestOptions::default()
     };
     match execute_authorized_write(&conn, write.grant, write.sql, options) {
         Ok(rows) => {
             let (receipt_hash, mut warnings) = record_receipt_with_result(
-                "query.write",
+                command_id,
                 &conn,
                 &request_id,
                 write.sql,
                 &rows,
                 "write_executed",
-                serde_json::json!({
-                    "statement_kind": write.statement_kind,
-                    "safety_class": write.safety_class,
-                    "idempotency_request_id": write.idempotency_request_id,
-                    "rows_affected": rows.completed.result_set.affected_rows(write.grant.plan().statement_kind, &rows.rows),
-                }),
-                Some(rows.completeness(ROW_EMIT_CAP)),
+                {
+                    let mut extra = serde_json::json!({
+                        "statement_kind": write.statement_kind,
+                        "safety_class": write.safety_class,
+                        "idempotency_request_id": write.idempotency_request_id,
+                        "rows_affected": rows.completed.result_set.affected_rows(write.grant.plan().statement_kind, &rows.rows),
+                    });
+                    if let Some(source) = &context.receipt_context {
+                        extra["export_copy"] = source.clone();
+                    }
+                    extra
+                },
+                Some(rows.completeness(row_cap)),
             );
             // The confirmation is single-use once its write completed.
             if let Some(confirm_id) = &write.confirmed_request_id {
@@ -1255,22 +1297,26 @@ pub fn run_write_outcome(
                 &rows,
                 receipt_hash,
                 warnings,
+                context,
             )
         }
-        Err(error) => with_terminal_receipt(
+        Err(error) => with_terminal_receipt_full_details(
             failure_outcome(
                 format,
-                "query.write",
-                "fsnow.query.write.v1",
+                command_id,
+                contract_id,
                 request_id.clone(),
                 profile,
                 &error,
             ),
-            "query.write",
+            command_id,
             &conn,
             &request_id,
             write.sql,
             &error,
+            None,
+            None,
+            context.receipt_context.as_ref(),
         ),
     }
 }
@@ -1283,9 +1329,12 @@ fn write_success(
     rows: &LiveRows,
     receipt_hash: Option<String>,
     mut warnings: Vec<Json>,
+    context: &crate::write_context::WriteContext,
 ) -> crate::Outcome {
-    let returned = rows.rows.len().min(ROW_EMIT_CAP);
-    let completeness = rows.completeness(ROW_EMIT_CAP);
+    let (command_id, contract_id) = context.command_ids();
+    let row_cap = context.result_row_cap.unwrap_or(ROW_EMIT_CAP);
+    let returned = rows.rows.len().min(row_cap);
+    let completeness = rows.completeness(row_cap);
     let truncated = completeness.truncated;
     let rows_affected = rows
         .completed
@@ -1297,8 +1346,8 @@ fn write_success(
     let mut envelope = base_envelope(
         true,
         completeness.outcome_kind(),
-        "query.write",
-        "fsnow.query.write.v1",
+        command_id,
+        contract_id,
         request_id,
         json_object(vec![
             ("profile_id", json_string(profile.clone())),
@@ -1330,7 +1379,7 @@ fn write_success(
                 "partitions_fetched",
                 Json::Number(i64::from(rows.fetched_partitions)),
             ),
-            ("row_emit_cap", Json::Number(ROW_EMIT_CAP as i64)),
+            ("row_emit_cap", Json::Number(row_cap as i64)),
             ("truncated", Json::Bool(truncated)),
             (
                 "sql_api_request_id",
@@ -5234,6 +5283,30 @@ fn with_terminal_receipt_context(
 /// receipt in the durable failure evidence as well as in the returned envelope.
 #[allow(clippy::too_many_arguments)]
 fn with_terminal_receipt_details(
+    outcome: crate::Outcome,
+    command_id: &str,
+    conn: &LiveConn,
+    trace_id: &str,
+    sql: &str,
+    error: &SnowflakeError,
+    dataset: Option<&serde_json::Value>,
+    source_receipt_id: Option<&str>,
+) -> crate::Outcome {
+    with_terminal_receipt_full_details(
+        outcome,
+        command_id,
+        conn,
+        trace_id,
+        sql,
+        error,
+        dataset,
+        source_receipt_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_terminal_receipt_full_details(
     mut outcome: crate::Outcome,
     command_id: &str,
     conn: &LiveConn,
@@ -5242,6 +5315,7 @@ fn with_terminal_receipt_details(
     error: &SnowflakeError,
     dataset: Option<&serde_json::Value>,
     source_receipt_id: Option<&str>,
+    export_copy: Option<&serde_json::Value>,
 ) -> crate::Outcome {
     let outcome_kind = match error.cancel_kind.map(cancel_outcome_kind) {
         Some(OutcomeKind::Timeout) => "timeout",
@@ -5269,6 +5343,9 @@ fn with_terminal_receipt_details(
     }
     if let Some(source) = source_receipt_id {
         extra["source_receipt_id"] = serde_json::json!(source);
+    }
+    if let Some(source) = export_copy {
+        extra["export_copy"] = source.clone();
     }
     let facts = ExecutionFacts {
         command_id,

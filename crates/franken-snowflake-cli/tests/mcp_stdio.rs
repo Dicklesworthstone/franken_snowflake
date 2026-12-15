@@ -16,6 +16,15 @@ const BIN: &str = env!("CARGO_BIN_EXE_franken-snowflake");
 const NUMERIC_BINDS: &str = r#"{"1":{"type":"DECFLOAT","value":"1.2345678901234567890123456789012345678e1000"},"2":{"type":"DECFLOAT","value":"-1e-1000"},"3":{"type":"REAL","value":"NaN"},"4":{"type":"REAL","value":"inf"},"5":{"type":"REAL","value":"-inf"}}"#;
 const INVALID_DECFLOAT_BIND: &str = r#"{"1":{"type":"DECFLOAT","value":"NaN"}}"#;
 
+const STAGE_COPY_ENV: [(&str, &str); 6] = [
+    ("FRANKEN_SNOWFLAKE_STAGECOPY_ACCOUNT", "example-account"),
+    ("FRANKEN_SNOWFLAKE_STAGECOPY_USER", "fixture-reader"),
+    ("FRANKEN_SNOWFLAKE_STAGECOPY_WAREHOUSE", "COPY_WH"),
+    ("FRANKEN_SNOWFLAKE_STAGECOPY_DATABASE", "DB"),
+    ("FRANKEN_SNOWFLAKE_STAGECOPY_SCHEMA", "PUBLIC"),
+    ("FRANKEN_SNOWFLAKE_STAGECOPY_ROLE", "ANALYST"),
+];
+
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fsnow-mcp-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -192,12 +201,123 @@ fn seed_column_lineage(dir: &std::path::Path) {
     persist_snapshot(&cache, &input, &snapshot, 1).expect("seed column mappings");
 }
 
+/// A complete no-account catalog source for stage planning. The matching
+/// authority fingerprint contains only synthetic account/user/role labels.
+fn seed_stage_copy_dataset(dir: &std::path::Path) {
+    use franken_snowflake_cache::{ContentAddress, FileCache};
+    use franken_snowflake_catalog::discovery::{CatalogDiscoveryInput, persist_snapshot};
+    use franken_snowflake_catalog::model::{
+        CatalogDiscoveryScope, CatalogSnapshot, ColumnCatalogEntry, DataSourceClass, DatasetField,
+        DatasetKind, DatasetManifest, DtypeClass, FieldRole, RightsClass, RoleConfidence,
+    };
+    use franken_snowflake_catalog::operator::built_in_operator_catalog;
+
+    let cache = FileCache::open(dir).expect("stage COPY catalog");
+    let authority = serde_json::json!([
+        "fsnow.catalog_target.v1",
+        "example-account",
+        "fixture-reader",
+        "ANALYST",
+    ])
+    .to_string();
+    let input = CatalogDiscoveryInput {
+        profile_id: "stagecopy".to_owned(),
+        profile_fingerprint: format!(
+            "catalog-target-v1:{}",
+            ContentAddress::blake3(authority.as_bytes()).digest_hex,
+        ),
+        database: Some("DB".to_owned()),
+        schema: Some("PUBLIC".to_owned()),
+        object: None,
+        snapshot_id: "stagecopy-snapshot".to_owned(),
+        discovered_at: "2026-12-14T00:00:00Z".to_owned(),
+        data_source: DataSourceClass::Fixture,
+        command_id: "catalog.scan".to_owned(),
+        trace_id: "stagecopy-fixture".to_owned(),
+        redactions_applied: Vec::new(),
+    };
+    let field = |column: &str, role: FieldRole, dtype: DtypeClass| DatasetField {
+        column: column.to_owned(),
+        role,
+        dtype,
+        required: matches!(role, FieldRole::EntityKey | FieldRole::TimeIndex),
+        role_confidence: RoleConfidence::Confirmed,
+    };
+    let mut snapshot = CatalogSnapshot::empty(input.provenance());
+    snapshot.discovery_scope = Some(CatalogDiscoveryScope {
+        database: input.database.clone(),
+        schema: input.schema.clone(),
+        object: None,
+        tables_complete: true,
+        columns_complete: Some(true),
+    });
+    snapshot.datasets.push(DatasetManifest {
+        id: "stagecopy-events".to_owned(),
+        profile: input.profile_id.clone(),
+        database: "DB".to_owned(),
+        schema: "PUBLIC".to_owned(),
+        object: "EVENTS".to_owned(),
+        kind: DatasetKind::Table,
+        rights_class: RightsClass::Restricted,
+        default_limit: 1_000,
+        max_rows_without_export: 50_000,
+        approx_row_count: Some(100_000),
+        bytes: Some(8_000_000),
+        description: None,
+        provenance: input.provenance(),
+        fields: vec![
+            field("EVENT_DATE", FieldRole::TimeIndex, DtypeClass::Date),
+            field("ENTITY_ID", FieldRole::EntityKey, DtypeClass::String),
+            field("VALUE", FieldRole::Feature, DtypeClass::Number),
+        ],
+    });
+    snapshot.columns = [
+        ("EVENT_DATE", "DATE", DtypeClass::Date),
+        ("ENTITY_ID", "TEXT", DtypeClass::String),
+        ("VALUE", "NUMBER", DtypeClass::Number),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (column, snowflake_type, dtype_class))| ColumnCatalogEntry {
+            dataset_id: "stagecopy-events".to_owned(),
+            database: "DB".to_owned(),
+            schema: "PUBLIC".to_owned(),
+            object: "EVENTS".to_owned(),
+            column: column.to_owned(),
+            ordinal: index as u32 + 1,
+            snowflake_type: snowflake_type.to_owned(),
+            dtype_class,
+            nullable: false,
+            precision: if dtype_class == DtypeClass::Number {
+                Some(38)
+            } else {
+                None
+            },
+            scale: if dtype_class == DtypeClass::Number {
+                Some(3)
+            } else {
+                None
+            },
+            length: None,
+            aliases: Vec::new(),
+            comment: None,
+            tags: Vec::new(),
+            provenance: Some(input.provenance()),
+        },
+    )
+    .collect();
+    snapshot.operators = built_in_operator_catalog();
+    persist_snapshot(&cache, &input, &snapshot, 2).expect("seed stage COPY dataset");
+}
+
 #[test]
 fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     let data_dir = temp_dir("stdio");
     seed_receipt_history(&data_dir);
     seed_catalog_diff_history(&data_dir);
     seed_column_lineage(&data_dir);
+    seed_stage_copy_dataset(&data_dir);
     let mut child = Command::new(BIN)
         .args(["mcp", "serve", "--stdio"])
         .env_clear()
@@ -209,6 +329,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         )
         .env("NUMERIC_BINDS", NUMERIC_BINDS)
         .env("INVALID_DECFLOAT_BIND", INVALID_DECFLOAT_BIND)
+        .envs(STAGE_COPY_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -277,6 +398,9 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         r#"{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"text_fetch","arguments":{"index":"notes","handle":"fsnow-text:v1:query:receipt:BODY:0","version":"v1","max_chars":400}}}"#,
         r#"{"jsonrpc":"2.0","id":204,"method":"tools/call","params":{"name":"query_recover","arguments":{"receipt_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"demo","sql":"SELECT event_seq.NEXTVAL","bindings_env":"MISSING_RECOVERY_BINDINGS"}}}"#,
         r#"{"jsonrpc":"2.0","id":205,"method":"tools/call","params":{"name":"query_recover","arguments":{"receipt_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"demo","sql":"SELECT 1","require_live":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":206,"method":"tools/call","params":{"name":"export_plan","arguments":{"dataset_id":"stagecopy-events","entity":"stage-copy-entity-canary","from":"2024-01-01","to":"2024-12-31","as_of":"2025-01-01T00:00:00Z","select":"EVENT_DATE,VALUE","filter":"{\"column\":\"VALUE\",\"op\":\"gte\",\"value\":\"100.125\"}","order_by":"[{\"column\":\"EVENT_DATE\",\"direction\":\"desc\"}]","limit":"17","location":"@exports/events","format":"csv","compression":"gzip","header":"false","max_file_size":"2000000","role":"ANALYST","warehouse":"COPY_WH","statement_timeout":97,"query_tag":"mcp-copy-parity"}}}"#,
+        r#"{"jsonrpc":"2.0","id":207,"method":"tools/call","params":{"name":"export_copy","arguments":{"dataset_id":"stagecopy-events","entity":"stage-copy-entity-canary","from":"2024-01-01","to":"2024-12-31","as_of":"2025-01-01T00:00:00Z","select":"EVENT_DATE,VALUE","filter":"{\"column\":\"VALUE\",\"op\":\"gte\",\"value\":\"100.125\"}","order_by":"[{\"column\":\"EVENT_DATE\",\"direction\":\"desc\"}]","limit":"17","location":"@exports/events","format":"csv","compression":"gzip","header":"false","max_file_size":"2000000","role":"ANALYST","warehouse":"COPY_WH","statement_timeout":97,"query_tag":"mcp-copy-parity"}}}"#,
+        r#"{"jsonrpc":"2.0","id":208,"method":"tools/call","params":{"name":"export_copy","arguments":{"profile":"demo","sql":"SELECT 1","location":"@exports/dry-refusal","dry_run":true}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -423,6 +547,141 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .expect("MCP recovery JSON");
         assert_eq!(stable(via_mcp), stable(via_cli));
     }
+    // The new stage surface keeps semantic source planning and write refusal
+    // identical through the real MCP server and separate CLI invocations.
+    let dataset_copy_args = [
+        "--dataset",
+        "stagecopy-events",
+        "--entity",
+        "stage-copy-entity-canary",
+        "--from",
+        "2024-01-01",
+        "--to",
+        "2024-12-31",
+        "--as-of",
+        "2025-01-01T00:00:00Z",
+        "--select",
+        "EVENT_DATE,VALUE",
+        "--filter",
+        r#"{"column":"VALUE","op":"gte","value":"100.125"}"#,
+        "--order-by",
+        r#"[{"column":"EVENT_DATE","direction":"desc"}]"#,
+        "--limit",
+        "17",
+        "--location",
+        "@exports/events",
+        "--format",
+        "csv",
+        "--compression",
+        "gzip",
+        "--header",
+        "false",
+        "--max-file-size",
+        "2000000",
+        "--role",
+        "ANALYST",
+        "--warehouse",
+        "COPY_WH",
+        "--statement-timeout",
+        "97",
+        "--query-tag",
+        "mcp-copy-parity",
+    ];
+    for (id, verb, source) in [
+        (206, "plan", dataset_copy_args.to_vec()),
+        (207, "copy", dataset_copy_args.to_vec()),
+        (
+            208,
+            "copy",
+            vec![
+                "--profile",
+                "demo",
+                "--sql",
+                "SELECT 1",
+                "--location",
+                "@exports/dry-refusal",
+                "--dry-run",
+            ],
+        ),
+    ] {
+        let mut args = vec!["export", verb];
+        args.extend(source);
+        args.push("--json");
+        let cli = Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .env("HOME", &data_dir)
+            .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .envs(STAGE_COPY_ENV)
+            .output()
+            .expect("CLI stage export");
+        let via_cli: serde_json::Value =
+            serde_json::from_slice(&cli.stdout).expect("CLI stage export envelope");
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("MCP stage export shared envelope");
+        let via_mcp: serde_json::Value = serde_json::from_str(text).expect("MCP stage export JSON");
+        assert_eq!(via_cli["command_id"], format!("export.{verb}"));
+        assert_eq!(
+            via_cli["output_contract_id"],
+            format!("fsnow.export.{verb}.v1")
+        );
+        assert_eq!(via_cli["data"]["execution_enabled"], false);
+        assert!(via_cli["statement_handle"].is_null());
+        if id == 206 {
+            assert!(cli.status.success(), "{via_cli}");
+            assert_eq!(via_cli["ok"], true);
+            assert_eq!(via_cli["profile_id"], "stagecopy");
+            assert_eq!(via_cli["data"]["will_submit"], false);
+            let sql = via_cli["data"]["plan_sql"]
+                .as_str()
+                .expect("COPY source SQL");
+            assert!(sql.contains("COPY INTO"), "{sql}");
+            assert!(sql.contains(r#""DB"."PUBLIC"."EVENTS""#), "{sql}");
+            assert!(sql.contains("LIMIT ?"), "{sql}");
+            assert_eq!(via_cli["data"]["source_context"]["source_row_limit"], 17);
+            assert!(sql.contains('?'), "{sql}");
+            assert!(
+                !sql.contains("stage-copy-entity-canary"),
+                "values must remain bound"
+            );
+            assert!(!sql.contains("100.125"), "decimal values must remain bound");
+            let plan_hash = via_cli["data"]["plan_hash"]
+                .as_str()
+                .expect("content-addressed COPY identity");
+            assert_eq!(plan_hash.len(), 64);
+            assert_eq!(via_cli["data"]["copy_plan_hash"], plan_hash);
+            assert_eq!(
+                via_cli["data"]["source_context"]["dataset_id"],
+                "stagecopy-events"
+            );
+        } else {
+            assert!(!cli.status.success(), "{via_cli}");
+            assert_eq!(via_cli["ok"], false);
+            assert_eq!(via_cli["error"]["code"], "FSNOW-3007", "{via_cli}");
+            assert_eq!(responses[&id]["result"]["isError"], true);
+            assert_ne!(via_cli["data_source"], "live");
+        }
+        let stable_plan = |value| {
+            let mut value = stable(value);
+            if let Some(receipt) = value
+                .get_mut("data")
+                .and_then(|data| data.get_mut("receipt"))
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                // Plan receipts identify the same immutable content but record
+                // the local instant at which each caller requested the plan.
+                receipt.remove("created_at_ms");
+            }
+            value
+        };
+        assert_eq!(
+            stable_plan(via_mcp),
+            stable_plan(via_cli),
+            "stage export request {id}"
+        );
+    }
+
     for (id, target, database, expected_exit) in [
         (34, "diff-target", None, 0),
         (35, "diff-other-profile", None, 7),
@@ -561,6 +820,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         "receipt_show",
         "receipt_refetch",
         "export_plan",
+        "export_copy",
         "export_run",
         "export_fetch",
         "export_verify",
@@ -588,6 +848,12 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
     assert_eq!(hint("query_run", "readOnlyHint"), Some(true.into()));
     assert_eq!(hint("query_submit", "readOnlyHint"), Some(true.into()));
     assert_eq!(hint("query_submit", "idempotentHint"), Some(false.into()));
+    assert_eq!(hint("export_plan", "readOnlyHint"), Some(true.into()));
+    assert_eq!(hint("export_plan", "openWorldHint"), Some(false.into()));
+    assert_eq!(hint("export_copy", "readOnlyHint"), Some(false.into()));
+    assert_eq!(hint("export_copy", "openWorldHint"), Some(true.into()));
+    assert_eq!(hint("export_copy", "idempotentHint"), Some(false.into()));
+    assert_eq!(hint("export_copy", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("export_run", "destructiveHint"), Some(true.into()));
     assert_eq!(hint("export_fetch", "readOnlyHint"), Some(false.into()));
     assert_eq!(hint("export_fetch", "destructiveHint"), Some(true.into()));

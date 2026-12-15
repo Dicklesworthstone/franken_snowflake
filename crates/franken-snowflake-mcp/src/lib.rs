@@ -281,6 +281,7 @@ mod fastmcp_surface {
         ReceiptShow,
         ReceiptRefetch,
         ExportPlan,
+        ExportCopy,
         ExportRun,
         ExportVerify,
         ExportFetch,
@@ -322,6 +323,7 @@ mod fastmcp_surface {
         ReadVerb::ReceiptShow,
         ReadVerb::ReceiptRefetch,
         ReadVerb::ExportPlan,
+        ReadVerb::ExportCopy,
         ReadVerb::ExportRun,
         ReadVerb::ExportVerify,
         ReadVerb::ExportFetch,
@@ -869,11 +871,19 @@ mod fastmcp_surface {
                 },
                 Self::ExportPlan => ToolSpec {
                     name: "export_plan",
-                    description: "Build a content-addressed COPY INTO <stage> plan (Snowflake-side unload) and the exact `query write` command that executes it; nothing runs.",
+                    description: "Build a content-addressed COPY INTO <stage> plan from raw SQL, RESULT_SCAN, or a semantic dataset selection. Preserves typed bindings, source authority and execution settings for export_copy; no SQL is submitted.",
                     open_world_hint: false,
                     read_only: true,
                     params: export_params(true),
                     tags: &["export", "offline"],
+                },
+                Self::ExportCopy => ToolSpec {
+                    name: "export_copy",
+                    description: "Unload raw SQL, RESULT_SCAN, or a semantic dataset selection directly to a Snowflake stage with COPY INTO. Preserves typed bindings and catalog authority, and uses the existing write policy, confirmation tokens and audit receipts. dry_run prepares the write without executing it. This writes remote stage files, not a local artifact.",
+                    open_world_hint: true,
+                    read_only: false,
+                    params: export_copy_params(),
+                    tags: &["export", "snowflake", "write"],
                 },
                 Self::ExportRun => ToolSpec {
                     name: "export_run",
@@ -1291,6 +1301,7 @@ mod fastmcp_surface {
                     Ok(args)
                 }
                 Self::ExportPlan => export_args("plan", arguments),
+                Self::ExportCopy => export_args("copy", arguments),
                 Self::ExportRun => export_args("run", arguments),
                 Self::ExportVerify => Ok(vec![
                     "export".into(),
@@ -1984,28 +1995,28 @@ mod fastmcp_surface {
         Ok(args)
     }
 
-    /// Parameters for `export_plan` (stage unload plan) and `export_run` (local file).
-    fn export_params(plan: bool) -> Vec<ParamSpec> {
+    /// Shared source and output options for Snowflake stage plans/copies and local exports.
+    fn export_params(stage: bool) -> Vec<ParamSpec> {
         let mut params = vec![
             ParamSpec::string(
                 "profile",
                 "Profile id; dataset exports default to their catalog profile, raw exports to FRANKEN_SNOWFLAKE_DEFAULT_PROFILE.",
-                plan,
+                false,
             ),
             ParamSpec::string(
                 "sql",
-                "Read-only SELECT to export. Mutually exclusive with query_id.",
+                "Read-only SELECT to export. Mutually exclusive with query_id and dataset_id.",
                 false,
             ),
             ParamSpec::string(
                 "query_id",
-                "Snowflake query id to export via RESULT_SCAN. Mutually exclusive with sql.",
+                "Snowflake query id to export via RESULT_SCAN. Mutually exclusive with sql and dataset_id.",
                 false,
             ),
-            if plan {
+            if stage {
                 ParamSpec::string_enum(
                     "format",
-                    "Output format.",
+                    "Stage output format.",
                     false,
                     &["csv", "jsonl", "parquet"],
                 )
@@ -2018,7 +2029,43 @@ mod fastmcp_surface {
                 )
             },
         ];
-        if plan {
+        params.extend([
+            ParamSpec::string(
+                "dataset_id",
+                "Catalog dataset id; exclusive with sql and query_id. The planner supplies typed positional bindings and records source authority.",
+                false,
+            ),
+            ParamSpec::string("entity", "Dataset entity-axis value.", false),
+            ParamSpec::string("from", "Inclusive start of the dataset time range.", false),
+            ParamSpec::string("to", "Inclusive end of the dataset time range.", false),
+            ParamSpec::string("as_of", "Dataset Time Travel timestamp.", false),
+            ParamSpec::string("select", "Comma-separated dataset projection columns.", false),
+            ParamSpec::string(
+                "summarize",
+                "Dataset aggregation JSON with group_by columns, metrics [{op,column,as}] and optional having predicate on exact output names. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
+                false,
+            ),
+            ParamSpec::string(
+                "order_by",
+                "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
+                false,
+            ),
+            ParamSpec::string(
+                "filter",
+                "Dataset predicate AST as a JSON string; values become typed bindings.",
+                false,
+            ),
+            ParamSpec::string(
+                "limit",
+                if stage {
+                    "Intentionally unload at most this many dataset rows through a SQL LIMIT. Without it, unload the full matching selection; the local export row cap does not apply."
+                } else {
+                    "Intentionally export at most this many dataset rows (must not exceed max_rows). Without it, export all matching rows or refuse if max_rows is exceeded."
+                },
+                false,
+            ),
+        ]);
+        if stage {
             params.extend([
                 ParamSpec::string(
                     "location",
@@ -2034,47 +2081,43 @@ mod fastmcp_surface {
                 ),
                 ParamSpec::boolean("single", "Write a single file.", false),
                 ParamSpec::string("max_file_size", "Maximum stage file size in bytes.", false),
+                ParamSpec::string(
+                    "role",
+                    "Session role override; dataset exports must match the catalog's authority.",
+                    false,
+                ),
+                ParamSpec::string(
+                    "warehouse",
+                    "Session warehouse override for the server-side unload.",
+                    false,
+                ),
+                ParamSpec::optional_integer(
+                    "statement_timeout",
+                    "Finite server execution timeout in seconds; else the profile setting, else 60 seconds.",
+                    1,
+                    86_400,
+                ),
+                ParamSpec::string(
+                    "query_tag",
+                    "Explicit QUERY_TAG for the stage export; overrides the profile policy.",
+                    false,
+                ),
+                ParamSpec::string(
+                    "bindings_env",
+                    "Raw SQL only: environment variable holding typed positional bindings. Dataset bindings come from the planner; values are not echoed.",
+                    false,
+                ),
             ]);
         } else {
             params.extend([
                 ParamSpec::string(
-                    "dataset_id",
-                    "Catalog dataset id; exclusive with sql and query_id.",
-                    false,
-                ),
-                ParamSpec::string("entity", "Dataset entity-axis value.", false),
-                ParamSpec::string("from", "Inclusive start of the dataset time range.", false),
-                ParamSpec::string("to", "Inclusive end of the dataset time range.", false),
-                ParamSpec::string("as_of", "Dataset Time Travel timestamp.", false),
-                ParamSpec::string("select", "Comma-separated dataset projection columns.", false),
-                ParamSpec::string(
-                    "summarize",
-                    "Dataset aggregation JSON with group_by columns, metrics [{op,column,as}] and optional having predicate on exact output names. Supports count, count_distinct, sum, avg, min and max. Omit column for COUNT(*).",
-                    false,
-                ),
-                ParamSpec::string(
-                    "order_by",
-                    "Dataset sort keys as a JSON array of {column, direction, nulls}. Direction defaults to asc and nulls to last.",
-                    false,
-                ),
-                ParamSpec::string(
-                    "filter",
-                    "Dataset predicate AST as a JSON string; values become typed bindings.",
-                    false,
-                ),
-                ParamSpec::string(
-                    "limit",
-                    "Intentionally export at most this many dataset rows (must not exceed max_rows). Without it, export all matching rows or refuse if max_rows is exceeded.",
-                    false,
-                ),
-                ParamSpec::string(
                     "out",
-                    "File path relative to the server's export directory (<data_dir>/exports); absolute paths, `..` and symlinks are refused.",
+                    "File path relative to the server's export directory (<data_dir>/exports); absolute paths, .. and symlinks are refused.",
                     true,
                 ),
                 ParamSpec::boolean(
                     "overwrite",
-                    "Replace an existing regular file at `out` (never a symlink).",
+                    "Replace an existing regular file at out (never a symlink).",
                     false,
                 ),
                 ParamSpec::string_enum(
@@ -2093,61 +2136,120 @@ mod fastmcp_surface {
         params
     }
 
+    fn export_copy_params() -> Vec<ParamSpec> {
+        let mut params = export_params(true);
+        params.extend([
+            ParamSpec::boolean(
+                "dry_run",
+                "Prepare the stage write and confirmation token without submitting COPY INTO.",
+                false,
+            ),
+            ParamSpec::string(
+                "confirm",
+                "Confirmation token for this exact write; always validated when supplied.",
+                false,
+            ),
+            ParamSpec::boolean(
+                "progress",
+                "Emit statement lifecycle progress events on stderr.",
+                false,
+            ),
+        ]);
+        params
+    }
+
     fn export_args(verb: &str, arguments: &Value) -> McpResult<Vec<String>> {
+        let stage = verb != "run";
         let mut args = vec!["export".to_string(), verb.to_string()];
-        if verb == "plan" {
-            args.extend([
-                "--profile".to_owned(),
-                required_string(arguments, "profile")?,
-            ]);
-        } else if let Some(profile) = optional_string(arguments, "profile")? {
-            args.extend(["--profile".to_owned(), profile]);
+        // Preserve data beginning with '-' as a value, including values that
+        // happen to spell write-control flags such as --overwrite or --confirm.
+        let push_value = |args: &mut Vec<String>, flag: &str, value: String| {
+            if value.starts_with('-') {
+                args.push(format!("{flag}={value}"));
+            } else {
+                args.extend([flag.to_owned(), value]);
+            }
+        };
+        if let Some(profile) = optional_string(arguments, "profile")? {
+            push_value(&mut args, "--profile", profile);
         }
+        let sql = optional_string(arguments, "sql")?;
+        let query_id = optional_string(arguments, "query_id")?;
         let dataset = optional_string(arguments, "dataset_id")?;
-        if verb == "plan" && dataset.is_some() {
-            return Err(invalid_params(
-                "dataset_id is supported by export_run; export_plan requires sql or query_id",
-                None,
-            ));
-        }
+        let raw_sql_mode = sql.is_some();
         let dataset_mode = dataset.is_some();
-        match (
-            optional_string(arguments, "sql")?,
-            optional_string(arguments, "query_id")?,
-            dataset,
-        ) {
-            (Some(sql), None, None) => args.extend(["--sql".to_owned(), sql]),
-            (None, Some(query_id), None) => args.extend(["--query-id".to_owned(), query_id]),
-            (None, None, Some(dataset)) => args.extend(["--dataset".to_owned(), dataset]),
+        match (sql, query_id, dataset) {
+            (Some(sql), None, None) => push_value(&mut args, "--sql", sql),
+            (None, Some(query_id), None) => push_value(&mut args, "--query-id", query_id),
+            (None, None, Some(dataset)) => push_value(&mut args, "--dataset", dataset),
             (None, None, None) => {
                 return Err(invalid_params(
-                    "one of `dataset_id`, `sql` or `query_id` is required",
+                    "one of dataset_id, sql or query_id is required",
                     None,
                 ));
             }
             _ => {
                 return Err(invalid_params(
-                    "pass exactly one of `dataset_id`, `sql` or `query_id`",
+                    "pass exactly one of dataset_id, sql or query_id",
                     None,
                 ));
             }
         }
         if let Some(format) = optional_string(arguments, "format")? {
-            args.extend(["--format".to_owned(), format]);
+            push_value(&mut args, "--format", format);
         }
-        if verb == "plan" {
-            args.extend([
-                "--location".to_owned(),
+        for (key, flag) in [
+            ("entity", "--entity"),
+            ("from", "--from"),
+            ("to", "--to"),
+            ("as_of", "--as-of"),
+            ("select", "--select"),
+            ("summarize", "--summarize"),
+            ("order_by", "--order-by"),
+            ("filter", "--filter"),
+            ("limit", "--limit"),
+        ] {
+            if let Some(value) = optional_string(arguments, key)? {
+                if !dataset_mode {
+                    return Err(invalid_params(
+                        "dataset selection fields require dataset_id",
+                        Some(json!({"field": key})),
+                    ));
+                }
+                push_value(&mut args, flag, value);
+            }
+        }
+        if stage {
+            push_value(
+                &mut args,
+                "--location",
                 required_string(arguments, "location")?,
-            ]);
+            );
             for (key, flag) in [
                 ("compression", "--compression"),
                 ("header", "--header"),
                 ("max_file_size", "--max-file-size"),
+                ("role", "--role"),
+                ("warehouse", "--warehouse"),
+                ("query_tag", "--query-tag"),
             ] {
                 if let Some(value) = optional_string(arguments, key)? {
-                    args.extend([flag.to_owned(), value]);
+                    push_value(&mut args, flag, value);
                 }
+            }
+            if let Some(bindings_env) = optional_string(arguments, "bindings_env")? {
+                if !raw_sql_mode {
+                    return Err(invalid_params(
+                        "bindings_env requires raw sql; dataset bindings come from the planner and RESULT_SCAN accepts no caller bindings",
+                        None,
+                    ));
+                }
+                push_value(&mut args, "--bindings-env", bindings_env);
+            }
+            if let Some(timeout) =
+                optional_bounded_integer(arguments, "statement_timeout", 1, 86_400)?
+            {
+                args.extend(["--statement-timeout".to_owned(), timeout.to_string()]);
             }
             if optional_bool(arguments, "overwrite")?.unwrap_or(false) {
                 args.push("--overwrite".to_owned());
@@ -2155,35 +2257,24 @@ mod fastmcp_surface {
             if optional_bool(arguments, "single")?.unwrap_or(false) {
                 args.push("--single".to_owned());
             }
-        } else {
-            for (key, flag) in [
-                ("entity", "--entity"),
-                ("from", "--from"),
-                ("to", "--to"),
-                ("as_of", "--as-of"),
-                ("select", "--select"),
-                ("summarize", "--summarize"),
-                ("order_by", "--order-by"),
-                ("filter", "--filter"),
-                ("limit", "--limit"),
-            ] {
-                if let Some(value) = optional_string(arguments, key)? {
-                    if !dataset_mode {
-                        return Err(invalid_params(
-                            "dataset selection fields require `dataset_id`",
-                            Some(json!({"field": key})),
-                        ));
+            if verb == "copy" {
+                if let Some(confirm) = optional_string(arguments, "confirm")? {
+                    push_value(&mut args, "--confirm", confirm);
+                }
+                for (key, flag) in [("dry_run", "--dry-run"), ("progress", "--progress")] {
+                    if optional_bool(arguments, key)?.unwrap_or(false) {
+                        args.push(flag.to_owned());
                     }
-                    args.extend([flag.to_owned(), value]);
                 }
             }
+        } else {
             if let Some(compression) = optional_string(arguments, "compression")? {
-                args.extend(["--compression".to_owned(), compression]);
+                push_value(&mut args, "--compression", compression);
             }
             if let Some(max_rows) = optional_string(arguments, "max_rows")? {
-                args.extend(["--max-rows".to_owned(), max_rows]);
+                push_value(&mut args, "--max-rows", max_rows);
             }
-            args.extend(["--out".to_owned(), required_string(arguments, "out")?]);
+            push_value(&mut args, "--out", required_string(arguments, "out")?);
             if optional_bool(arguments, "overwrite")?.unwrap_or(false) {
                 args.push("--overwrite".to_owned());
             }
@@ -2340,6 +2431,7 @@ mod fastmcp_surface {
                 ReadVerb::ExportRun | ReadVerb::ExportFetch => {
                     successful_export_publication(self.verb, &output)
                 }
+                ReadVerb::ExportCopy => successful_stage_copy(self.verb, &output),
                 _ => false,
             };
             if !completed_effect {
@@ -2360,6 +2452,7 @@ mod fastmcp_surface {
                 "Snowflake SQL API tools. Each tool delegates to the same franken-snowflake \
                  CLI handler and returns the same deterministic envelope. `export_run` and \
                  `export_fetch` write local artifacts, `text_index` writes a local index, and \
+                 `export_copy` writes Snowflake stage files under the configured write policy. \
                  `query_cancel` cancels a remote statement. `export_fetch` retrieves an \
                  existing handle without submitting SQL or owning its remote execution.",
             )
@@ -2664,6 +2757,57 @@ mod fastmcp_surface {
             })
     }
 
+    fn successful_stage_copy(verb: ReadVerb, output: &CliContractOutput) -> bool {
+        if verb != ReadVerb::ExportCopy || output.exit_code != 0 {
+            return false;
+        }
+        let Ok(envelope) = serde_json::from_str::<Value>(&output.stdout) else {
+            return false;
+        };
+        let data = &envelope["data"];
+        envelope["ok"] == true
+            && envelope["command_id"] == "export.copy"
+            && envelope["output_contract_id"] == "fsnow.export.copy.v1"
+            && envelope["data_source"] == "live"
+            // COPY can finish while its result rows exceed the envelope cap.
+            // That partial presentation does not undo its remote side effect.
+            && matches!(
+                envelope["outcome_kind"].as_str(),
+                Some("success" | "partial_success")
+            )
+            && data["server_copy"] == true
+            && data["copy_completed"] == true
+            && data["execution_enabled"] == true
+            && data["safety_class"] == "external_file"
+            && matches!(
+                data["statement_kind"].as_str(),
+                Some("copy_into_stage" | "copy_into_external")
+            )
+            && data["copy_plan_hash"].as_str().is_some_and(|hash| {
+                hash.len() == 64
+                    && hash.bytes().all(|byte| {
+                        byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                    })
+            })
+            && data["sql_api_request_id"].as_str().is_some_and(|request_id| {
+                request_id.len() == 36
+                    && request_id.bytes().enumerate().all(|(position, byte)| {
+                        if matches!(position, 8 | 13 | 18 | 23) {
+                            byte == b'-'
+                        } else {
+                            byte.is_ascii_hexdigit()
+                        }
+                    })
+            })
+            && envelope["statement_handle"].as_str().is_some_and(|handle| {
+                !handle.is_empty()
+                    && handle.len() <= 128
+                    && handle
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+    }
+
     fn successful_export_publication(verb: ReadVerb, output: &CliContractOutput) -> bool {
         let (command_id, output_contract_id) = match verb {
             ReadVerb::ExportRun => ("export.run", "fsnow.export.run.v1"),
@@ -2831,7 +2975,7 @@ mod fastmcp_surface {
                     .and_then(|annotations| annotations.read_only);
                 if matches!(
                     tool.name.as_str(),
-                    "query_cancel" | "export_run" | "export_fetch" | "text_index"
+                    "query_cancel" | "export_copy" | "export_run" | "export_fetch" | "text_index"
                 ) {
                     assert_eq!(read_only, Some(false), "{} has side effects", tool.name);
                 } else {
@@ -3646,12 +3790,16 @@ mod fastmcp_surface {
                 ReadVerb::QueryPlan,
                 ReadVerb::QueryRun,
                 ReadVerb::QuerySubmit,
+                ReadVerb::ExportPlan,
+                ReadVerb::ExportCopy,
                 ReadVerb::ExportRun,
             ] {
                 let mut args = json!({"dataset_id":"sales","summarize":summary});
                 if verb == ReadVerb::ExportRun {
                     args["out"] = json!("totals.csv");
                     args["format"] = json!("csv");
+                } else if matches!(verb, ReadVerb::ExportPlan | ReadVerb::ExportCopy) {
+                    args["location"] = json!("@exports/totals");
                 }
                 let cli = verb.cli_args(&args).map_err(|error| format!("{error:?}"))?;
                 assert!(cli.windows(2).any(|pair| pair == ["--summarize", summary]));
@@ -3811,6 +3959,149 @@ mod fastmcp_surface {
                 .expect_err("the shared CLI refusal must remain an MCP error");
             assert_eq!(error.code, McpErrorCode::ToolExecutionError);
             assert_eq!(error.message, refused.to_string());
+            Ok(())
+        }
+
+        fn completed_stage_copy_envelope() -> Value {
+            json!({
+                "ok": true,
+                "outcome_kind": "success",
+                "command_id": "export.copy",
+                "output_contract_id": "fsnow.export.copy.v1",
+                "data_source": "live",
+                "statement_handle": "01b2-stage-copied",
+                "data": {
+                    "server_copy": true,
+                    "copy_completed": true,
+                    "execution_enabled": true,
+                    "statement_kind": "copy_into_stage",
+                    "safety_class": "external_file",
+                    "copy_plan_hash": "a".repeat(64),
+                    "sql_api_request_id": "12345678-1234-4234-8234-123456789abc",
+                },
+                // Durable receipt failure does not undo a completed remote write.
+                "receipt_hash": null,
+                "warnings": ["The COPY completed, but its receipt could not be persisted."],
+            })
+        }
+
+        #[test]
+        fn stage_copy_cancellation_requires_live_completed_write_evidence() -> Result<(), String> {
+            let completed = completed_stage_copy_envelope();
+            for kind in ["copy_into_stage", "copy_into_external"] {
+                for outcome in ["success", "partial_success"] {
+                    let mut envelope = completed.clone();
+                    envelope["data"]["statement_kind"] = json!(kind);
+                    envelope["outcome_kind"] = json!(outcome);
+                    let output = CliContractOutput {
+                        exit_code: 0,
+                        stdout: envelope.to_string(),
+                        stderr: None,
+                    };
+                    assert!(successful_stage_copy(ReadVerb::ExportCopy, &output));
+                    assert!(!successful_stage_copy(ReadVerb::ExportPlan, &output));
+                    assert!(!successful_stage_copy(ReadVerb::ExportRun, &output));
+                }
+            }
+            for (pointer, value) in [
+                ("/ok", json!(false)),
+                ("/outcome_kind", json!("cancelled")),
+                ("/command_id", json!("query.write")),
+                ("/output_contract_id", json!("fsnow.query.write.v1")),
+                ("/data_source", json!("local_cache")),
+                ("/statement_handle", Value::Null),
+                ("/statement_handle", json!("../invalid")),
+                ("/data/server_copy", json!(false)),
+                ("/data/copy_completed", json!(false)),
+                ("/data/execution_enabled", json!(false)),
+                ("/data/statement_kind", json!("select")),
+                ("/data/safety_class", json!("read")),
+                ("/data/copy_plan_hash", Value::Null),
+                ("/data/copy_plan_hash", json!("g".repeat(64))),
+                ("/data/copy_plan_hash", json!("a".repeat(63))),
+                ("/data/sql_api_request_id", Value::Null),
+                ("/data/sql_api_request_id", json!("not-a-request-id")),
+                (
+                    "/data/sql_api_request_id",
+                    json!("123456781123412234132341123456789abc"),
+                ),
+            ] {
+                let mut envelope = completed.clone();
+                *envelope.pointer_mut(pointer).ok_or("test field missing")? = value;
+                assert!(
+                    !successful_stage_copy(
+                        ReadVerb::ExportCopy,
+                        &CliContractOutput {
+                            exit_code: 0,
+                            stdout: envelope.to_string(),
+                            stderr: None,
+                        }
+                    ),
+                    "{pointer}"
+                );
+            }
+            assert!(!successful_stage_copy(
+                ReadVerb::ExportCopy,
+                &CliContractOutput {
+                    exit_code: 130,
+                    stdout: completed.to_string(),
+                    stderr: None,
+                }
+            ));
+            assert!(!successful_stage_copy(
+                ReadVerb::ExportCopy,
+                &CliContractOutput {
+                    exit_code: 0,
+                    stdout: "not an envelope".to_owned(),
+                    stderr: None,
+                }
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn real_mcp_cancellation_preserves_completed_stage_copy_without_a_receipt()
+        -> Result<(), String> {
+            for completed in [false, true] {
+                for outcome in ["success", "partial_success"] {
+                    let runtime = mcp_runtime();
+                    let cx = runtime.request_cx_with_budget(fastmcp_rust::Budget::INFINITE);
+                    let context = McpContext::new(cx.clone(), 86754);
+                    let mut envelope = completed_stage_copy_envelope();
+                    envelope["data"]["copy_completed"] = json!(completed);
+                    envelope["outcome_kind"] = json!(outcome);
+                    let expected = envelope.to_string();
+                    let output = CliContractOutput {
+                        exit_code: 0,
+                        stdout: expected.clone(),
+                        stderr: None,
+                    };
+                    let runner = Arc::new(move |args: Vec<String>, cancel: CancelProbe| {
+                        assert_eq!(args[0..2], ["export", "copy"]);
+                        assert!(!cancel());
+                        cx.cancel_with(
+                            franken_snowflake_core::cancel::CancelKind::User,
+                            Some("cancelled after COPY completion decision"),
+                        );
+                        assert!(cancel());
+                        output.clone()
+                    });
+                    let result = ReadTool::new(ReadVerb::ExportCopy, runner).call(
+                        &context,
+                        json!({"profile":"demo", "sql":"SELECT 1", "location":"@exports/result"}),
+                    );
+                    assert!(context.checkpoint().is_err(), "cancellation must be real");
+                    if completed {
+                        let content = result.map_err(|error| format!("{error:?}"))?;
+                        assert_eq!(
+                            serde_json::to_value(content).map_err(|error| error.to_string())?[0]["text"],
+                            expected,
+                        );
+                    } else {
+                        assert!(result.is_err(), "an incomplete COPY must remain cancelled");
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -4272,25 +4563,308 @@ mod fastmcp_surface {
                     "{arguments}"
                 );
             }
-            assert!(
-                ReadVerb::ExportPlan
-                    .cli_args(&json!({
-                        "profile":"demo", "dataset_id":"orders", "location":"@exports"
-                    }))
-                    .is_err()
+            for stage in [false, true] {
+                let params = export_params(stage);
+                assert!(params.iter().any(|param| param.name == "dataset_id"));
+                assert!(
+                    params
+                        .iter()
+                        .any(|param| param.name == "profile" && !param.required)
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stage_dataset_tools_preserve_selection_and_session_contract() -> Result<(), String> {
+            let filter = r#"{"column":"AMOUNT","op":"gte","value":"12345678901234567890.123"}"#;
+            let order_by = r#"[{"column":"AMOUNT","direction":"desc","nulls":"last"}]"#;
+            let source = json!({
+                "dataset_id": "orders",
+                "entity": "customer ' 1",
+                "from": "2024-01-01",
+                "to": "2024-12-31",
+                "as_of": "2025-01-01T00:00:00Z",
+                "select": "EVENT_DATE,AMOUNT",
+                "filter": filter,
+                "order_by": order_by,
+                "limit": "5000000",
+                "location": "@exports/orders",
+                "format": "parquet",
+                "compression": "snappy",
+                "header": "false",
+                "max_file_size": "500000000",
+                "role": "READER",
+                "warehouse": "COPY_WH",
+                "statement_timeout": 300,
+                "query_tag": "dataset stage export",
+                "overwrite": true,
+                "single": true,
+            });
+            let mut planned = ReadVerb::ExportPlan
+                .cli_args(&source)
+                .map_err(|error| format!("{error:?}"))?;
+            let copied = ReadVerb::ExportCopy
+                .cli_args(&source)
+                .map_err(|error| format!("{error:?}"))?;
+            planned[1] = "copy".to_owned();
+            assert_eq!(
+                planned, copied,
+                "plan and copy must preserve the same source"
             );
-            let params = export_params(false);
-            assert!(params.iter().any(|param| param.name == "dataset_id"));
+            for (flag, value) in [
+                ("--dataset", "orders"),
+                ("--entity", "customer ' 1"),
+                ("--from", "2024-01-01"),
+                ("--to", "2024-12-31"),
+                ("--as-of", "2025-01-01T00:00:00Z"),
+                ("--select", "EVENT_DATE,AMOUNT"),
+                ("--filter", filter),
+                ("--order-by", order_by),
+                ("--limit", "5000000"),
+                ("--location", "@exports/orders"),
+                ("--format", "parquet"),
+                ("--compression", "snappy"),
+                ("--header", "false"),
+                ("--max-file-size", "500000000"),
+                ("--role", "READER"),
+                ("--warehouse", "COPY_WH"),
+                ("--statement-timeout", "300"),
+                ("--query-tag", "dataset stage export"),
+            ] {
+                assert!(
+                    copied.windows(2).any(|pair| pair == [flag, value]),
+                    "{flag}: {copied:?}"
+                );
+            }
+            assert!(copied.iter().any(|arg| arg == "--overwrite"));
+            assert!(copied.iter().any(|arg| arg == "--single"));
+            for flag in [
+                "--profile",
+                "--sandbox-out",
+                "--out",
+                "--max-rows",
+                "--bindings-env",
+            ] {
+                assert!(!copied.iter().any(|arg| arg == flag), "{copied:?}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stage_copy_fields_obey_types_scope_and_write_controls() -> Result<(), String> {
+            let raw = json!({
+                "profile": "demo",
+                "sql": "SELECT ? AS amount",
+                "location": "@exports/amounts",
+                "bindings_env": "ORIGINAL_TYPED_BINDINGS",
+                "dry_run": true,
+                "progress": true,
+            });
+            let cli = ReadVerb::ExportCopy
+                .cli_args(&raw)
+                .map_err(|error| format!("{error:?}"))?;
             assert!(
-                params
-                    .iter()
-                    .any(|param| param.name == "profile" && !param.required)
+                cli.windows(2)
+                    .any(|pair| pair == ["--bindings-env", "ORIGINAL_TYPED_BINDINGS"])
             );
+            assert!(cli.iter().any(|arg| arg == "--dry-run"));
+            assert!(cli.iter().any(|arg| arg == "--progress"));
+            assert!(!cli.iter().any(|arg| arg == "--statement-timeout"));
+            assert!(!cli.iter().any(|arg| arg == "--confirm"));
+            let mut confirmed = raw.clone();
+            confirmed["dry_run"] = json!(false);
+            confirmed["confirm"] = json!("exact-copy-confirmation-token");
+            let cli = ReadVerb::ExportCopy
+                .cli_args(&confirmed)
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(!cli.iter().any(|arg| arg == "--dry-run"));
             assert!(
-                !export_params(true)
-                    .iter()
-                    .any(|param| param.name == "dataset_id")
+                cli.windows(2)
+                    .any(|pair| pair == ["--confirm", "exact-copy-confirmation-token"])
             );
+
+            for verb in [ReadVerb::ExportPlan, ReadVerb::ExportCopy] {
+                for arguments in [
+                    json!({"dataset_id":"orders", "sql":"SELECT 1", "location":"@exports"}),
+                    json!({"dataset_id":"orders", "query_id":"qid", "location":"@exports"}),
+                    json!({"query_id":"qid", "sql":"SELECT 1", "location":"@exports"}),
+                    json!({"dataset_id":"orders", "bindings_env":"UNREAD", "location":"@exports"}),
+                    json!({"query_id":"qid", "bindings_env":"UNREAD", "location":"@exports"}),
+                    json!({"location":"@exports"}),
+                    json!({"dataset_id":"orders"}),
+                ] {
+                    let error = verb
+                        .cli_args(&arguments)
+                        .expect_err("invalid source or destination must be refused");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{arguments}");
+                }
+                for field in [
+                    "entity",
+                    "from",
+                    "to",
+                    "as_of",
+                    "select",
+                    "summarize",
+                    "order_by",
+                    "filter",
+                    "limit",
+                ] {
+                    let mut arguments = json!({"sql":"SELECT 1", "location":"@exports"});
+                    arguments[field] = json!("selection");
+                    assert!(verb.cli_args(&arguments).is_err(), "{arguments}");
+                }
+                for value in [
+                    json!(0),
+                    json!(86401),
+                    json!(-1),
+                    json!(1.5),
+                    json!("60"),
+                    Value::Null,
+                ] {
+                    let mut arguments = json!({"sql":"SELECT 1", "location":"@exports"});
+                    arguments["statement_timeout"] = value;
+                    assert!(verb.cli_args(&arguments).is_err(), "{arguments}");
+                }
+                for value in [1, 86400] {
+                    let arguments =
+                        json!({"sql":"SELECT 1", "location":"@exports", "statement_timeout":value});
+                    let cli = verb
+                        .cli_args(&arguments)
+                        .map_err(|error| format!("{error:?}"))?;
+                    assert!(cli.windows(2).any(|pair| {
+                        pair[0] == "--statement-timeout" && pair[1] == value.to_string()
+                    }));
+                }
+                for field in [
+                    "out",
+                    "sandbox_out",
+                    "max_rows",
+                    "raw_cells",
+                    "allow_multiple_statements",
+                    "bindings",
+                    "request_id",
+                    "sql_api_request_id",
+                ] {
+                    let mut arguments = json!({"sql":"SELECT 1", "location":"@exports"});
+                    arguments[field] = json!(true);
+                    assert!(verb.cli_args(&arguments).is_err(), "{arguments}");
+                }
+            }
+            for field in ["dry_run", "confirm", "progress"] {
+                let mut arguments = json!({"sql":"SELECT 1", "location":"@exports"});
+                arguments[field] = json!(true);
+                assert!(
+                    ReadVerb::ExportPlan.cli_args(&arguments).is_err(),
+                    "{arguments}"
+                );
+            }
+            for field in ["dry_run", "progress", "overwrite", "single"] {
+                for value in [json!("true"), json!(1), Value::Null] {
+                    let mut arguments = json!({"sql":"SELECT 1", "location":"@exports"});
+                    arguments[field] = value;
+                    assert!(
+                        ReadVerb::ExportCopy.cli_args(&arguments).is_err(),
+                        "{arguments}"
+                    );
+                }
+            }
+            for value in [json!(""), json!(" \n"), json!(true), json!(10), Value::Null] {
+                let mut arguments = json!({"sql":"SELECT 1", "location":"@exports"});
+                arguments["confirm"] = value;
+                assert!(
+                    ReadVerb::ExportCopy.cli_args(&arguments).is_err(),
+                    "{arguments}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stage_copy_data_values_cannot_become_cli_options() -> Result<(), String> {
+            let args = ReadVerb::ExportCopy
+                .cli_args(&json!({
+                    "dataset_id":"--overwrite",
+                    "profile":"--dry-run",
+                    "entity":"--confirm=other",
+                    "location":"--single",
+                    "role":"--progress",
+                    "warehouse":"--query-tag=changed",
+                    "query_tag":"--confirm",
+                    "confirm":"--overwrite",
+                }))
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                args,
+                [
+                    "export",
+                    "copy",
+                    "--profile=--dry-run",
+                    "--dataset=--overwrite",
+                    "--entity=--confirm=other",
+                    "--location=--single",
+                    "--role=--progress",
+                    "--warehouse=--query-tag=changed",
+                    "--query-tag=--confirm",
+                    "--confirm=--overwrite",
+                    "--json",
+                ]
+            );
+            for flag in ["--overwrite", "--dry-run", "--single", "--progress"] {
+                assert!(!args.iter().any(|arg| arg == flag), "{args:?}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stage_copy_schema_separates_planning_and_mutation() -> Result<(), String> {
+            let tools = build_mcp_server(fake_runner).tools();
+            for name in ["export_plan", "export_copy"] {
+                let tool = tools.iter().find(|tool| tool.name == name).ok_or(name)?;
+                let schema = &tool.input_schema;
+                assert_eq!(schema["required"], json!(["location"]));
+                assert_eq!(schema["additionalProperties"], false);
+                let properties = &schema["properties"];
+                for field in [
+                    "profile",
+                    "dataset_id",
+                    "entity",
+                    "from",
+                    "to",
+                    "as_of",
+                    "select",
+                    "summarize",
+                    "order_by",
+                    "filter",
+                    "limit",
+                    "role",
+                    "warehouse",
+                    "query_tag",
+                    "bindings_env",
+                ] {
+                    assert_eq!(properties[field]["type"], "string", "{name}.{field}");
+                }
+                assert_eq!(properties["statement_timeout"]["type"], "integer");
+                assert_eq!(properties["statement_timeout"]["minimum"], 1);
+                assert_eq!(properties["statement_timeout"]["maximum"], 86400);
+                assert!(properties["statement_timeout"].get("default").is_none());
+                for field in ["out", "sandbox_out", "max_rows", "raw_cells", "bindings"] {
+                    assert!(properties.get(field).is_none(), "{name}.{field}");
+                }
+                let annotations = tool.annotations.as_ref().ok_or("missing annotations")?;
+                assert_eq!(annotations.read_only, Some(name == "export_plan"));
+                assert_eq!(annotations.open_world_hint, Some(name == "export_copy"));
+                if name == "export_copy" {
+                    assert_eq!(annotations.idempotent, Some(false));
+                    assert_eq!(properties["dry_run"]["type"], "boolean");
+                    assert_eq!(properties["progress"]["type"], "boolean");
+                    assert_eq!(properties["confirm"]["type"], "string");
+                } else {
+                    for field in ["dry_run", "confirm", "progress"] {
+                        assert!(properties.get(field).is_none(), "{name}.{field}");
+                    }
+                }
+            }
             Ok(())
         }
 

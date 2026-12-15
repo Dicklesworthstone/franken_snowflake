@@ -3036,3 +3036,175 @@ fn export_verify_checks_stored_bytes_from_the_cli() {
     assert_ne!(missing.exit, 0);
     assert!(!file.exists());
 }
+
+#[test]
+fn semantic_server_copy_plans_full_selection_and_confirms_exact_bound_request() {
+    let h = Harness::new("dataset-copy");
+    h.seed_dataset("events-copy");
+    let source = [
+        "--dataset",
+        "events-copy",
+        "--entity",
+        "tenant-copy-sensitive-value",
+        "--from",
+        "2024-01-01",
+        "--filter",
+        r#"{"column":"VALUE","op":"gte","value":"9007199254740993.01"}"#,
+        "--location",
+        "@exports/semantic",
+        "--format",
+        "jsonl",
+        "--compression",
+        "gzip",
+        "--statement-timeout",
+        "600",
+    ];
+    let mut args = vec!["export", "plan"];
+    args.extend(source);
+    args.push("--json");
+    let planned = h.run(&args);
+    assert_eq!(planned.exit, 0, "{}", planned.stdout);
+    let plan = assert_envelope(&planned, "export.plan");
+    assert_eq!(plan["profile_id"], "e2e");
+    let sql = plan["data"]["plan_sql"].as_str().unwrap();
+    assert!(
+        sql.starts_with("COPY INTO @exports/semantic FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*)"),
+        "{sql}"
+    );
+    assert!(
+        !sql.contains(" LIMIT "),
+        "interactive limits must not truncate staged data: {sql}"
+    );
+    assert!(!sql.contains("tenant-copy-sensitive-value"));
+    assert!(!sql.contains("9007199254740993.01"));
+    assert_eq!(plan["data"]["binding_values_included"], false);
+    assert_eq!(plan["data"]["will_submit"], false);
+    assert!(
+        plan["data"]["execute_with"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("export copy")
+    );
+
+    args[1] = "copy";
+    args.push("--dry-run");
+    let preview = h.run(&args);
+    assert_eq!(preview.exit, 0, "{}", preview.stdout);
+    let preview = assert_envelope(&preview, "export.copy");
+    assert_eq!(preview["data"]["copy_plan_hash"], plan["data"]["plan_hash"]);
+    assert_eq!(preview["data"]["copy_completed"], false);
+    let token = preview["data"]["required_confirmation_token"]
+        .as_str()
+        .unwrap();
+    let command = preview["data"]["confirm_command"].as_str().unwrap();
+    assert!(
+        command.contains("export copy") && command.contains("--dataset events-copy"),
+        "{command}"
+    );
+    assert!(!command.contains("planner-generated-bindings"), "{command}");
+    assert!(command.contains(token));
+    args.pop();
+    args.extend(["--confirm", token]);
+    // Every variant must fail the persisted confirmation before touching the
+    // loopback profile's credentials or HTTP transport.
+    for (flag, changed) in [
+        ("--entity", "other-tenant"),
+        ("--location", "@exports/other"),
+        ("--statement-timeout", "601"),
+        ("--format", "csv"),
+    ] {
+        let mut changed_args = args.clone();
+        let index = changed_args.iter().position(|arg| *arg == flag).unwrap();
+        changed_args[index + 1] = changed;
+        let refused = h.run(&changed_args);
+        let envelope = assert_envelope(&refused, "export.copy");
+        assert_eq!(envelope["ok"], false, "{}", refused.stdout);
+        assert_eq!(
+            envelope["error"]["code"], "FSNOW-3008",
+            "{}",
+            refused.stdout
+        );
+    }
+    let bounded = h.run(&[
+        "export",
+        "plan",
+        "--dataset",
+        "events-copy",
+        "--limit",
+        "2000000",
+        "--location",
+        "@exports/bounded",
+        "--json",
+    ]);
+    assert_eq!(bounded.exit, 0, "{}", bounded.stdout);
+    assert!(
+        bounded.json()["data"]["plan_sql"]
+            .as_str()
+            .unwrap()
+            .contains(" LIMIT ?")
+    );
+}
+
+#[test]
+fn bound_server_copy_refuses_disabled_writes_and_keeps_confirmation_values_private() {
+    let h = Harness::new("bound-copy");
+    let bindings = r#"{"1":{"type":"TEXT","value":"private-copy-bind-value"}}"#;
+    let args = [
+        "export",
+        "copy",
+        "--profile",
+        "e2e",
+        "--sql",
+        "SELECT VALUE FROM DB.PUBLIC.T WHERE ID = ?",
+        "--bindings-env",
+        "COPY_VALUES",
+        "--location",
+        "@exports/bound",
+        "--json",
+    ];
+    let refused = h.run_with(
+        &args,
+        &[
+            ("COPY_VALUES", bindings),
+            ("FRANKEN_SNOWFLAKE_E2E_WRITE_ENABLED", "false"),
+        ],
+    );
+    let envelope = assert_envelope(&refused, "export.copy");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(
+        envelope["error"]["code"], "FSNOW-3007",
+        "{}",
+        refused.stdout
+    );
+    let mut dry = args.to_vec();
+    dry.push("--dry-run");
+    let preview = h.run_with(&dry, &[("COPY_VALUES", bindings)]);
+    assert_eq!(preview.exit, 0, "{}", preview.stdout);
+    let value = assert_envelope(&preview, "export.copy");
+    assert_eq!(value["data"]["copy_completed"], false);
+    assert!(!preview.stdout.contains("private-copy-bind-value"));
+    assert!(
+        value["data"]["confirm_command"]
+            .as_str()
+            .unwrap()
+            .contains("--bindings-env COPY_VALUES")
+    );
+    let token = value["data"]["required_confirmation_token"]
+        .as_str()
+        .unwrap();
+    let mut confirm = args.to_vec();
+    confirm.extend(["--confirm", token]);
+    let changed = h.run_with(
+        &confirm,
+        &[(
+            "COPY_VALUES",
+            r#"{"1":{"type":"TEXT","value":"different-copy-value"}}"#,
+        )],
+    );
+    assert_eq!(
+        changed.json()["error"]["code"],
+        "FSNOW-3008",
+        "{}",
+        changed.stdout
+    );
+}

@@ -1114,18 +1114,44 @@ that live transport and credentials are required); it never fakes an execution.
 | `fsnow receipt show <receipt-hash> --json` | Look up a content-addressed query receipt, its partition evidence, recorded exports, and audit events. |
 | `fsnow receipt show --trace-id=<id> --json` | Recover the receipt from a failure crashpack's replay command, offline. If several receipts share the trace, the response lists their hashes. |
 | `fsnow receipt refetch <receipt-hash> [--profile <p>] [--limit <rows>] [--raw-cells] --json` | Re-read a completed statement's rows from Snowflake's result cache (`RESULT_SCAN` on the receipt's query id, kept about 24 hours) without running it again; an older receipt is refused (`FSNOW-7001`), an unknown one is `FSNOW-7002` (live feature) |
-| `fsnow export plan --profile <p> --sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl\|parquet] [--compression none\|gzip\|snappy] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json` | Build a content-addressed `COPY INTO <stage>` plan (Snowflake-side unload) and the exact `query write` command that executes it |
+| `fsnow export plan [--profile <p>] --dataset <id>\|--sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl\|parquet] [--compression none\|gzip\|snappy] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json` | Build a content-addressed `COPY INTO <stage>` plan without provider requests. Dataset selections and bound raw queries include their exact source identity and a command that preserves the selection and binding handle |
+| `fsnow export copy [--profile <p>] --dataset <id>\|--sql <select>\|--query-id <id> --location @stage/path [--format csv\|jsonl\|parquet] [--dry-run\|--confirm <token>] [--statement-timeout <secs>] --json` | Unload directly to a stage through the existing write policy, confirmation, execution and audit path. Supports semantic dataset selections, typed raw bindings, and session overrides; requires a write-enabled profile and live transport for execution |
 | `fsnow export run [--profile <p>] --dataset <id>\|--sql <select>\|--query-id <id> --format csv\|jsonl\|parquet\|frame [--compression none\|snappy\|gzip] --out <path> [--overwrite] [--max-rows <n>] [--progress] --json` | Run a read live and write a content-addressed local CSV/JSONL/Parquet/frame artifact (live feature; frame requires `--features frankenpandas`). CSV, JSONL, and Parquet stream to an atomic temporary file as partitions arrive; a result over `--max-rows` (default 1000000) is refused with no file left. `--progress` (also on `query run`) writes one JSON object per statement event (`submitted`, `polled`, `partition_fetched` with rows and bytes, `completed`) to stderr; stdout stays the single envelope. An existing file is replaced only with `--overwrite` (atomically, via rename); a symlink or non-file target is refused. The envelope reports `resolved_path` and `overwrote` |
 | `fsnow export fetch <statement-handle> [--profile <p>] --out <path> [--format csv\|jsonl\|parquet] [--compression none\|snappy\|gzip] [--max-rows <n>] [--wait-timeout <secs>] [--overwrite] [--progress] --json` | Stream an existing handle directly into a verified local artifact using GET requests. Requires no SQL submission or warehouse/session setting. Local timeout, cancellation, or a failed download leaves the remote statement unchanged and does not publish a partial file |
 
 ```bash
 fsnow export plan --profile demo-prod --sql "select * from events" --location @my_stage/exports/run_001 --format jsonl --json
+fsnow export plan --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --location @my_stage/exports/year --format parquet --json
+fsnow export copy --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --location @my_stage/exports/year --format parquet --dry-run --json
 fsnow export run --profile demo-prod --sql "select * from events limit 1000" --format csv --out events.csv --json
 fsnow export run --profile demo-prod --sql "select * from events" --format jsonl --compression gzip --out events.jsonl.gz --json
 fsnow export run --dataset <dataset-id> --from 2024-01-01 --to 2024-12-31 --select EVENT_DATE,VALUE --max-rows 2000000 --format parquet --out events.parquet --json
 fsnow export fetch 01b2c3d4-0000-abcd-0000-000000000001 --profile demo-prod --format parquet --out events.parquet --max-rows 2000000 --wait-timeout 300 --json
 fsnow receipt show 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 --json
 ```
+
+`export plan --dataset` and `export copy --dataset` share the semantic query
+compiler: entity and date predicates, `--as-of`, projections, `--filter`,
+`--summarize` (including HAVING), and `--order-by` retain quoted identifiers and
+typed bindings. The recorded catalog profile, database and schema determine the
+source, and execution checks the current profile authority before submitting.
+An export without `--limit` unloads the full matching selection; it does not
+inherit the interactive default limit or the local export's `--max-rows` bound.
+An explicit dataset `--limit` is a bound SQL limit on the unloaded rows. The
+client row and byte budgets apply separately to COPY's response metadata.
+
+`export copy` follows the same profile policy as `query write`: writes start
+disabled, `--dry-run` records an exact preview without provider requests, and
+`--confirm` consumes its token only through the authorized execution path.
+`WRITE_REQUIRE_CONFIRM=true` requires that preview/confirmation sequence.
+The token binds the source plan, exact parameter values, stage destination,
+format options and execution settings; changing any of those requires a new
+preview. Receipts retain the source identity and binding types without storing
+the bound values. `--role`, `--warehouse`, `--statement-timeout` and
+`--query-tag` are supported, and raw SQL accepts `--bindings-env`.
+The MCP tools `export_plan` and `export_copy` expose the same handlers and
+selection fields. A basic unbound SQL-only plan retains its existing
+`query write` execution recipe for compatibility.
 
 Server-side JSONL plans construct one object per source row with
 [`OBJECT_CONSTRUCT_KEEP_NULL(*)`](https://docs.snowflake.com/en/sql-reference/functions/object_construct_keep_null),
@@ -1152,7 +1178,7 @@ immutable version after it can be queried, so concurrent readers retain their
 current files. The v1 hit's original integer `score` remains the keyword match
 explanation; use `rank` and `lexical_score` when `ranked_by` is `lexical_score`.
 
-Dataset exports use the same semantic planner as `query run --dataset`: `--entity`,
+Local dataset exports use the same semantic planner as `query run --dataset`: `--entity`,
 `--from`, `--to`, `--as-of`, `--select`, and `--filter` retain typed bindings and
 quoted catalog identifiers. The dataset's recorded profile, database, and schema
 select the source; an explicit conflicting `--profile` is refused before submission.

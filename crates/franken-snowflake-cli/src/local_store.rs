@@ -786,7 +786,7 @@ fn record_execution_with_origin(
         },
         safety_class: if passive {
             "unknown".to_owned()
-        } else if facts.command_id == "query.write" {
+        } else if matches!(facts.command_id, "query.write" | "export.copy") {
             "write".to_owned()
         } else {
             "read".to_owned()

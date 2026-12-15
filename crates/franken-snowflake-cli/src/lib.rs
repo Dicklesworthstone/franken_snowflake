@@ -219,6 +219,13 @@ enum Command {
     },
     ExportPlan {
         spec: catalog_surface::ExportPlanSpec,
+        options: QueryRunOptions,
+    },
+    ExportCopy {
+        spec: catalog_surface::ExportPlanSpec,
+        options: QueryRunOptions,
+        dry_run: bool,
+        confirm: Option<String>,
     },
     ExportRun {
         spec: catalog_surface::ExportPlanSpec,
@@ -770,12 +777,22 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "export.plan",
-        invocation: "franken-snowflake export plan --profile <profile> --sql <select>|--query-id <id> --location @stage/path [--format csv|jsonl] [--compression gzip] [--header false] [--overwrite] [--single] [--max-file-size <bytes>] --json",
+        invocation: "franken-snowflake export plan [--profile <profile>] --dataset <id>|--sql <select>|--query-id <id> --location @stage/path [--format csv|jsonl|parquet] [--compression none|gzip|snappy] [--limit <rows>] --json",
         output_contract_id: "fsnow.export.plan.v1",
-        description: "Build a content-addressed COPY INTO <stage> export plan (Snowflake-side unload); execute it with the returned `query write` command.",
+        description: "Build a content-addressed server COPY plan from a semantic dataset, raw SELECT or RESULT_SCAN. Dataset selections preserve typed bindings and source authority; no interactive default LIMIT is added. Execute through the returned write-authorized command.",
         read_only: true,
         provider_network: false,
         mutates_local_state: false,
+        sensitive_output: true,
+    },
+    CommandSpec {
+        id: "export.copy",
+        invocation: "franken-snowflake export copy [--profile <profile>] --dataset <id>|--sql <select>|--query-id <id> --location @stage/path [--format csv|jsonl|parquet] [--dry-run | --confirm <token>] [--statement-timeout <secs>] --json",
+        output_contract_id: "fsnow.export.copy.v1",
+        description: "Unload a semantic dataset selection or raw source to a Snowflake stage through the existing write-intent authorization, exact confirmation and append-only audit path. Filters stay bound; dataset --limit is the only implicit-source SQL limit. Response caps cover COPY metadata, not staged rows. Requires a write-enabled profile; dry-run performs no provider I/O.",
+        read_only: false,
+        provider_network: true,
+        mutates_local_state: true,
         sensitive_output: true,
     },
     CommandSpec {
@@ -1869,9 +1886,34 @@ fn parse_export(args: &[String], output: OutputFormat) -> Result<Command, Outcom
         Some("fetch") => Ok(Command::ExportFetch {
             spec: export_fetch::parse(args, output)?,
         }),
-        Some("plan") => Ok(Command::ExportPlan {
-            spec: export_plan_spec(args),
-        }),
+        Some(action @ ("plan" | "copy")) => {
+            let (command_id, contract_id) = if action == "copy" {
+                ("export.copy", "fsnow.export.copy.v1")
+            } else {
+                ("export.plan", "fsnow.export.plan.v1")
+            };
+            let mut spec = export_plan_spec(args);
+            spec.dataset = dataset_spec(args, output, command_id, contract_id)?;
+            if spec.dataset.is_some() && spec.query_id.is_some() {
+                return Err(usage_error(output, command_id, contract_id,
+                    "Choose exactly one source: --dataset, --sql, or --query-id.", vec![], vec![]));
+            }
+            if spec.dataset.is_none() && flag_present(args, "--limit") {
+                return Err(usage_error(output, command_id, contract_id,
+                    "Server COPY --limit requires --dataset; use LIMIT in raw source SQL.", vec![], vec![]));
+            }
+            if spec.query_id.is_some() && flag_present(args, "--bindings-env") {
+                return Err(usage_error(output, command_id, contract_id,
+                    "--bindings-env requires a raw --sql source; RESULT_SCAN has no bind values.", vec![], vec![]));
+            }
+            if let Some(dataset) = &spec.dataset { spec.profile = dataset.profile.clone(); }
+            let options = query_run_options(args);
+            if action == "copy" {
+                Ok(Command::ExportCopy { spec, options, dry_run: has_flag(args, "--dry-run"), confirm: value_after(args, "--confirm") })
+            } else {
+                Ok(Command::ExportPlan { spec, options })
+            }
+        },
         Some("run") => {
             let mut spec = export_plan_spec(args);
             spec.dataset = dataset_spec(args, output, "export.run", "fsnow.export.run.v1")?;
@@ -1916,7 +1958,7 @@ fn parse_export(args: &[String], output: OutputFormat) -> Result<Command, Outcom
                 "franken-snowflake export run --profile <profile> --sql <select> --format csv --out <path> --json"
                     .to_string(),
             ],
-            did_you_mean(other, &["plan", "run", "fetch"]),
+            did_you_mean(other, &["plan", "copy", "run", "fetch", "verify"]),
         )),
         None => Err(usage_error(
             output,
@@ -2389,9 +2431,22 @@ fn dispatch(invocation: Invocation) -> Outcome {
             file,
             sandbox_in,
         } => export_verify::outcome(invocation.output, request_id, &export_id, &file, sandbox_in),
-        Command::ExportPlan { spec } => {
-            catalog_surface::export_plan_outcome(invocation.output, request_id, spec)
+        Command::ExportPlan { spec, options } => {
+            server_copy::plan_outcome(invocation.output, request_id, spec, &options)
         }
+        Command::ExportCopy {
+            spec,
+            options,
+            dry_run,
+            confirm,
+        } => server_copy::copy_outcome(
+            invocation.output,
+            request_id,
+            spec,
+            &options,
+            dry_run,
+            confirm,
+        ),
         Command::ExportRun {
             spec,
             out,
@@ -4002,59 +4057,7 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
             ),
             OUTPUT_INPUT,
         ],
-        "export.plan" => vec![
-            PROFILE_INPUT,
-            input(
-                "sql",
-                "string",
-                false,
-                "Source SELECT (--sql); exclusive with query_id",
-            ),
-            input(
-                "query_id",
-                "string",
-                false,
-                "Snowflake query id to unload via RESULT_SCAN (--query-id)",
-            ),
-            input(
-                "location",
-                "string",
-                true,
-                "Stage path such as @my_stage/exports/run_001 (--location)",
-            ),
-            input(
-                "format",
-                "string",
-                false,
-                "csv (default) or jsonl (--format)",
-            ),
-            input(
-                "compression",
-                "string",
-                false,
-                "none (default) or gzip (--compression)",
-            ),
-            input(
-                "header",
-                "boolean",
-                false,
-                "CSV header row, default true (--header true|false)",
-            ),
-            input(
-                "overwrite",
-                "boolean",
-                false,
-                "OVERWRITE = TRUE (--overwrite)",
-            ),
-            input("single", "boolean", false, "SINGLE = TRUE (--single)"),
-            input(
-                "max_file_size",
-                "integer",
-                false,
-                "MAX_FILE_SIZE in bytes (--max-file-size)",
-            ),
-            OUTPUT_INPUT,
-        ],
+        "export.plan" | "export.copy" => server_copy_inputs(command_id == "export.copy"),
         "export.run" => {
             let mut inputs = vec![
                 input(
@@ -4293,6 +4296,115 @@ fn command_inputs(command_id: &str) -> Vec<InputSpec> {
         ],
         _ => vec![OUTPUT_INPUT],
     }
+}
+
+fn server_copy_inputs(execute: bool) -> Vec<InputSpec> {
+    let mut inputs = vec![
+        input(
+            "profile",
+            "string",
+            false,
+            "Profile id; dataset mode uses its recorded catalog authority (--profile)",
+        ),
+        input(
+            "sql",
+            "string",
+            false,
+            "Source SELECT; exclusive with dataset and query_id (--sql)",
+        ),
+        input(
+            "query_id",
+            "string",
+            false,
+            "Existing Snowflake query id used through RESULT_SCAN (--query-id)",
+        ),
+        input(
+            "location",
+            "string",
+            true,
+            "Snowflake stage path such as @exports/run_001 (--location)",
+        ),
+        input(
+            "format",
+            "string",
+            false,
+            "csv (default), jsonl, or parquet (--format)",
+        ),
+        input(
+            "compression",
+            "string",
+            false,
+            "Server codec: none; CSV/JSONL may use gzip, Parquet may use snappy (--compression)",
+        ),
+        input(
+            "header",
+            "boolean",
+            false,
+            "Preserve column names, default true (--header true|false)",
+        ),
+        input(
+            "overwrite",
+            "boolean",
+            false,
+            "Allow COPY to overwrite destination files (--overwrite)",
+        ),
+        input(
+            "single",
+            "boolean",
+            false,
+            "Request one output file (--single)",
+        ),
+        input(
+            "max_file_size",
+            "integer",
+            false,
+            "COPY MAX_FILE_SIZE byte bound (--max-file-size)",
+        ),
+        input(
+            "bindings_env",
+            "string",
+            false,
+            "Raw SELECT positional typed bindings from this environment variable (--bindings-env); dataset values are planner-owned",
+        ),
+        input(
+            "role",
+            "string",
+            false,
+            "Session role; dataset execution must match its catalog authority (--role)",
+        ),
+        input(
+            "warehouse",
+            "string",
+            false,
+            "Session warehouse (--warehouse)",
+        ),
+        input(
+            "statement_timeout",
+            "integer",
+            false,
+            "Server timeout 1..=86400 seconds, else profile/default (--statement-timeout)",
+        ),
+        input(
+            "query_tag",
+            "string",
+            false,
+            "Override QUERY_TAG for this unload (--query-tag)",
+        ),
+    ];
+    inputs.extend(dataset_mode_inputs().into_iter().map(|mut field| {
+        if field.name == "limit" { field.description = "Explicit SQL limit on unloaded dataset rows (--limit). Without it, unload every matching source row; COPY response caps do not limit staged data."; }
+        field
+    }));
+    if execute {
+        inputs.extend([
+            input("dry_run", "boolean", false, "Authorize and preview the exact COPY, issuing a confirmation token without provider I/O (--dry-run)"),
+            input("confirm", "string", false, "Confirm the exact previewed COPY source, bindings, destination and session (--confirm)"),
+            input("progress", "boolean", false, "Emit NDJSON provider progress on stderr (--progress)"),
+            input("require_live", "boolean", false, "Refuse an execution without compiled live transport (--require-live)"),
+        ]);
+    }
+    inputs.push(OUTPUT_INPUT);
+    inputs
 }
 
 fn dataset_mode_inputs() -> Vec<InputSpec> {
@@ -5560,6 +5672,34 @@ fn query_write_outcome(
     dry_run: bool,
     confirm: Option<String>,
 ) -> Outcome {
+    query_write_prepared_outcome(
+        format,
+        request_id,
+        profile,
+        sql,
+        bindings_env,
+        None,
+        dry_run,
+        confirm,
+        &write_context::WriteContext::default(),
+    )
+}
+
+/// Shared write admission for raw SQL and catalog-derived server exports.
+/// Prepared bindings are owned by the caller, validated here, and never placed
+/// in confirmation commands or the audit ledger.
+#[allow(clippy::too_many_arguments)]
+fn query_write_prepared_outcome(
+    format: OutputFormat,
+    request_id: String,
+    profile: Option<String>,
+    sql: Option<String>,
+    bindings_env: Option<String>,
+    bindings_json: Option<String>,
+    dry_run: bool,
+    confirm: Option<String>,
+    context: &write_context::WriteContext,
+) -> Outcome {
     let Some(profile) = profile else {
         return usage_error(
             format,
@@ -5689,7 +5829,7 @@ fn query_write_outcome(
         match query_options::resolve_statement_bindings(
             &sql_text,
             bindings_env.as_deref(),
-            None,
+            bindings_json.as_deref(),
             &|name| env::var(name).ok(),
         ) {
             Ok(bindings) => bindings,
@@ -5721,10 +5861,11 @@ fn query_write_outcome(
                     binding.value.as_str(),
                 )
             }),
-    );
+    )
+    .with_context(context.confirmation_context.as_deref());
     let allowlist_id = cli_allowlist_id(statement_kind);
     let store = local_store::open_store().ok();
-    let target = write_confirmation_target(&profile);
+    let target = context.confirmation_target(&profile);
 
     // The ladder's request id. A confirmed write reuses the random id its dry
     // run issued, after the token is checked against the audit log (same
@@ -5798,7 +5939,14 @@ fn query_write_outcome(
                 &sql_text,
                 &plan,
                 &target,
-                bindings_env.as_deref().zip(bindings.as_ref()),
+                bindings.as_ref().map(|bindings| {
+                    (
+                        bindings_env
+                            .as_deref()
+                            .unwrap_or("<planner-generated-bindings>"),
+                        bindings,
+                    )
+                }),
             );
             if let (Err(reason), Body::Envelope { envelope, .. }) = (recorded, &mut outcome.body) {
                 envelope.warnings.push(json_string(format!(
@@ -5815,6 +5963,7 @@ fn query_write_outcome(
             &grant,
             confirm.is_some(),
             bindings.as_ref(),
+            context,
         ),
     };
     // Bead B4: keys written into a COPY statement pass through this process
@@ -5866,6 +6015,7 @@ const DEFAULT_WRITE_TOKEN_TTL_SECONDS: u64 = 900;
 struct WriteInput<'a> {
     sql: &'a str,
     parameters: BTreeMap<&'a str, (&'a str, &'a str)>,
+    context: Option<&'a str>,
 }
 
 impl<'a> WriteInput<'a> {
@@ -5879,7 +6029,13 @@ impl<'a> WriteInput<'a> {
                 .into_iter()
                 .map(|(position, kind, value)| (position, (kind, value)))
                 .collect(),
+            context: None,
         }
+    }
+
+    fn with_context(mut self, context: Option<&'a str>) -> Self {
+        self.context = context;
+        self
     }
 
     fn bindings(&self) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> + '_ {
@@ -5894,13 +6050,19 @@ impl<'a> WriteInput<'a> {
         profile: &str,
         target: &local_store::WriteConfirmationTarget,
     ) -> Result<String, String> {
+        // Include a composed source/export plan when present, without changing
+        // the legacy raw-write digest or storing any bound value in the ledger.
+        let contextual_sql = self.context.map(|context| {
+            serde_json::json!(["fsnow.contextual_write.v1", self.sql, context]).to_string()
+        });
+        let sql = contextual_sql.as_deref().unwrap_or(self.sql);
         if self.parameters.is_empty() {
-            local_store::keyed_write_digest(store, profile, self.sql, target)
+            local_store::keyed_write_digest(store, profile, sql, target)
         } else {
             local_store::keyed_write_digest_with_bindings(
                 store,
                 profile,
-                self.sql,
+                sql,
                 target,
                 self.bindings(),
             )
@@ -6449,6 +6611,7 @@ fn query_write_execute_dispatch(
     grant: &WriteAuthorization,
     confirmed: bool,
     bindings: Option<&BTreeMap<String, query_options::QueryBinding>>,
+    context: &write_context::WriteContext,
 ) -> Outcome {
     let plan = grant.plan();
     let idempotency_request_id = plan.receipt.request_id.as_str().to_string();
@@ -6479,7 +6642,7 @@ fn query_write_execute_dispatch(
         database: None,
         schema: None,
     };
-    live::run_write_outcome(format, request_id, profile, &write)
+    live::run_write_outcome_with_context(format, request_id, profile, &write, context)
 }
 
 /// Default (no-account) build: the write was authorized by the ladder, but no live
@@ -6493,6 +6656,7 @@ fn query_write_execute_dispatch(
     grant: &WriteAuthorization,
     _confirmed: bool,
     _bindings: Option<&BTreeMap<String, query_options::QueryBinding>>,
+    _context: &write_context::WriteContext,
 ) -> Outcome {
     let plan = grant.plan();
     live_transport_required_with_data(
@@ -7361,6 +7525,7 @@ fn command_id(command: &Command) -> Option<&'static str> {
         Command::CatalogSearch { .. } => "catalog.search",
         Command::ExportVerify { .. } => "export.verify",
         Command::ExportPlan { .. } => "export.plan",
+        Command::ExportCopy { .. } => "export.copy",
         Command::ExportRun { .. } => "export.run",
         Command::ExportFetch { .. } => "export.fetch",
         Command::Tui { .. } => "tui",
@@ -7949,7 +8114,9 @@ mod local_store;
 mod query_options;
 mod query_recover;
 mod query_submit;
+mod server_copy;
 mod wif_profile;
+mod write_context;
 
 fn toon_output_available() -> bool {
     cfg!(feature = "toon")
@@ -8235,6 +8402,135 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn server_copy_parses_semantic_selection_and_effective_execution_options() -> Result<(), String>
+    {
+        for verb in ["plan", "copy"] {
+            let mut args = vec![
+                "export",
+                verb,
+                "--dataset",
+                "orders",
+                "--entity",
+                "tenant 1",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-12-31",
+                "--as-of",
+                "2025-01-01T00:00:00Z",
+                "--select",
+                "EVENT_DATE,VALUE",
+                "--filter",
+                r#"{"column":"VALUE","op":"gte","value":42}"#,
+                "--limit",
+                "2000000",
+                "--location",
+                "@exports/selected",
+                "--format",
+                "parquet",
+                "--compression",
+                "snappy",
+                "--role",
+                "ANALYST",
+                "--warehouse",
+                "EXPORT_WH",
+                "--statement-timeout",
+                "600",
+                "--query-tag",
+                "selected-export",
+                "--json",
+            ];
+            if verb == "copy" {
+                args.extend(["--dry-run", "--progress"]);
+            }
+            let invocation = parse_invocation(args.into_iter().map(str::to_owned).collect())
+                .map_err(|outcome| format!("{outcome:?}"))?;
+            let (spec, options) = match invocation.command {
+                Command::ExportPlan { spec, options } => {
+                    assert_eq!(verb, "plan");
+                    (spec, options)
+                }
+                Command::ExportCopy {
+                    spec,
+                    options,
+                    dry_run,
+                    confirm,
+                } => {
+                    assert_eq!(verb, "copy");
+                    assert!(dry_run);
+                    assert!(confirm.is_none());
+                    (spec, options)
+                }
+                other => return Err(format!("wrong server COPY dispatch: {other:?}")),
+            };
+            assert!(
+                spec.profile.is_none(),
+                "a global default cannot override dataset authority"
+            );
+            let dataset = spec.dataset.ok_or("missing dataset source")?;
+            assert_eq!(dataset.dataset_id, "orders");
+            assert_eq!(dataset.entity.as_deref(), Some("tenant 1"));
+            assert_eq!(dataset.limit.as_deref(), Some("2000000"));
+            assert_eq!(dataset.select, ["EVENT_DATE", "VALUE"]);
+            assert_eq!(options.role.as_deref(), Some("ANALYST"));
+            assert_eq!(options.warehouse.as_deref(), Some("EXPORT_WH"));
+            assert_eq!(options.statement_timeout.as_deref(), Some("600"));
+            assert_eq!(options.query_tag.as_deref(), Some("selected-export"));
+            assert_eq!(spec.location.as_deref(), Some("@exports/selected"));
+            assert_eq!(spec.compression.as_deref(), Some("snappy"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn server_copy_rejects_conflicting_sources_and_local_export_controls() {
+        for verb in ["plan", "copy"] {
+            for flags in [
+                vec!["--dataset", "orders", "--sql", "SELECT 1"],
+                vec!["--dataset", "orders", "--query-id", "old-query"],
+                vec!["--dataset", "orders", "--bindings-env", "EXTERNAL_VALUES"],
+                vec![
+                    "--query-id",
+                    "old-query",
+                    "--bindings-env",
+                    "EXTERNAL_VALUES",
+                ],
+                vec!["--sql", "SELECT 1", "--limit", "10"],
+                vec!["--sql", "SELECT 1", "--entity", "tenant"],
+                vec!["--dataset", "orders", "--max-rows", "10"],
+                vec!["--dataset", "orders", "--out", "local.csv"],
+                vec!["--dataset", "orders", "--raw-cells"],
+                vec!["--dataset", "orders", "--allow-multiple-statements"],
+                vec!["--dataset", "orders", "--sandbox-out"],
+            ] {
+                let mut args = vec!["export".to_owned(), verb.to_owned()];
+                args.extend(flags.into_iter().map(str::to_owned));
+                args.extend(["--location".to_owned(), "@exports/selection".to_owned()]);
+                assert!(parse_invocation(args.clone()).is_err(), "{args:?}");
+            }
+        }
+        for flag in ["--dry-run", "--progress", "--confirm=token"] {
+            assert!(
+                parse_invocation(
+                    [
+                        "export",
+                        "plan",
+                        "--sql",
+                        "SELECT 1",
+                        "--location",
+                        "@exports/a",
+                        flag
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -11772,6 +12068,7 @@ mod tests {
             &grant,
             false,
             None,
+            &write_context::WriteContext::default(),
         );
         assert_ne!(outcome.status.code(), 0, "no-transport build must refuse");
         let rendered = render_outcome(outcome);
@@ -11797,6 +12094,7 @@ mod tests {
             &grant,
             false,
             None,
+            &write_context::WriteContext::default(),
         );
         let rendered = render_outcome(outcome);
         assert!(rendered.contains("FSNOW-3001"), "{rendered}");
@@ -11819,6 +12117,7 @@ mod tests {
             &grant,
             false,
             None,
+            &write_context::WriteContext::default(),
         );
         assert_ne!(
             outcome.status.code(),
