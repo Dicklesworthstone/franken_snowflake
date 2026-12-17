@@ -855,7 +855,8 @@ impl StatementReceiptHistory for InMemoryCache {
         for record in receipts.values().filter(|record| {
             record.profile_id == profile_id
                 && command_id.is_none_or(|id| record.command_id == id)
-                && statement_handle.is_none_or(|handle| record.statement_handle.as_deref() == Some(handle))
+                && statement_handle
+                    .is_none_or(|handle| record.statement_handle.as_deref() == Some(handle))
         }) {
             newest.insert((record.created_at_ms, &record.receipt_id), record);
             if newest.len() > usize::from(limit) {
@@ -2865,8 +2866,14 @@ mod tests {
             let mut record = sample_receipt(id, "plan", time, "ok");
             record.profile_id = profile.to_owned();
             record.command_id = command.to_owned();
-            record.statement_handle = Some(if id == "recent" { "other" } else { "target" }.to_owned());
-            record.trace_id = if id == "old" || id == "private" { "shared" } else { id }.to_owned();
+            record.statement_handle =
+                Some(if id == "recent" { "other" } else { "target" }.to_owned());
+            record.trace_id = if id == "old" || id == "private" {
+                "shared"
+            } else {
+                id
+            }
+            .to_owned();
             cache.append_query_receipt(record)?;
         }
         assert_eq!(

@@ -201,7 +201,7 @@ mod tests {
                 "--wait-timeout",
                 "27",
                 "--source-receipt",
-                "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+                "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
                 "--overwrite",
                 "--sandbox-out",
                 "--require-live",
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(spec.wait_timeout.as_deref(), Some("27"));
         assert_eq!(
             spec.source_receipt.as_deref(),
-            Some("ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12")
+            Some("ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12")
         );
         assert!(spec.overwrite && spec.sandbox_out && spec.require_live && spec.progress);
         Ok(())

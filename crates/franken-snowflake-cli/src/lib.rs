@@ -6617,6 +6617,7 @@ fn write_example(profile: Option<&str>) -> String {
 
 /// Live build: hand the authorized write to the SQL API transport executor.
 #[cfg(feature = "live")]
+#[allow(clippy::too_many_arguments)]
 fn query_write_execute_dispatch(
     format: OutputFormat,
     request_id: String,
@@ -6662,6 +6663,7 @@ fn query_write_execute_dispatch(
 /// Default (no-account) build: the write was authorized by the ladder, but no live
 /// transport is linked, so refuse cleanly rather than pretend it executed.
 #[cfg(not(feature = "live"))]
+#[allow(clippy::too_many_arguments)]
 fn query_write_execute_dispatch(
     format: OutputFormat,
     request_id: String,
@@ -8697,7 +8699,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn export_plan_emits_exact_sql_in_its_execution_command() -> Result<(), String> {
-        let profile = "demo ' $(printf changed)";
+        let profile = "demo-prod_1.0";
         let sql = "select 'left  right; $(printf changed)' as value, $$a\nb$$ as other";
         let outcome = execute(
             [

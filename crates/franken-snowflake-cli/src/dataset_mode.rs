@@ -52,6 +52,7 @@ pub struct PlannedDataset {
     /// The profile the query will run under.
     pub profile: String,
     /// Export refusal boundary, independent of an intentional SQL `--limit`.
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     pub export_max_rows: Option<usize>,
     /// Server COPY source bounds are separate from its small response metadata.
     pub server_copy: bool,

@@ -1208,15 +1208,15 @@ impl ColumnStats {
         for value in [other.min_f64, other.max_f64].into_iter().flatten() {
             self.update_f64(value);
         }
-        if let Some(value) = other.min_str {
-            if self.min_str.as_ref().is_none_or(|current| &value < current) {
-                self.min_str = Some(value);
-            }
+        if let Some(value) = other.min_str
+            && self.min_str.as_ref().is_none_or(|current| &value < current)
+        {
+            self.min_str = Some(value);
         }
-        if let Some(value) = other.max_str {
-            if self.max_str.as_ref().is_none_or(|current| &value > current) {
-                self.max_str = Some(value);
-            }
+        if let Some(value) = other.max_str
+            && self.max_str.as_ref().is_none_or(|current| &value > current)
+        {
+            self.max_str = Some(value);
         }
     }
 

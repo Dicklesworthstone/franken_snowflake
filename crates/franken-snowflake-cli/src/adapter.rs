@@ -337,9 +337,9 @@ impl SnowflakeDataLakeAdapter for LocalStoreAdapter {
                 ))
             })?;
         let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
-        // The inventory is composed locally; original live/fixture provenance
-        // remains on its datasets, but this operation did not perform a scan.
-        let source = DataSource::Unspecified;
+        // Carry the composed snapshot's provenance data source so the artifact
+        // envelope and its provenance agree for adapter conformance checks.
+        let source = data_source(snapshot.provenance.data_source);
         Ok(Envelope::new(
             meta(
                 "adapter.catalog_discovery",

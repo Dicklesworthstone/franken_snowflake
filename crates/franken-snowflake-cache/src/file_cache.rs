@@ -407,30 +407,38 @@ impl FileCache {
             Table::Profiles => Self::fold_lines(content, |record: ProfileRecord| {
                 target.upsert_profile(record)
             }),
-            Table::CatalogSnapshots => Self::fold_lines(content, |record: CatalogSnapshotRecord| {
-                target.insert_catalog_snapshot(record)
-            }),
-            Table::DatasetManifests => Self::fold_lines(content, |record: DatasetManifestRecord| {
-                target.upsert_dataset_manifest(record)
-            }),
+            Table::CatalogSnapshots => {
+                Self::fold_lines(content, |record: CatalogSnapshotRecord| {
+                    target.insert_catalog_snapshot(record)
+                })
+            }
+            Table::DatasetManifests => {
+                Self::fold_lines(content, |record: DatasetManifestRecord| {
+                    target.upsert_dataset_manifest(record)
+                })
+            }
             Table::QueryPlans => Self::fold_lines(content, |record: QueryPlanRecord| {
                 target.upsert_query_plan(record)
             }),
             Table::QueryReceipts => Self::fold_lines(content, |record: QueryReceiptRecord| {
                 target.append_query_receipt(record)
             }),
-            Table::PartitionMetadata => Self::fold_lines(content, |record: PartitionMetadataRecord| {
-                target.append_partition_metadata(record)
-            }),
-            Table::Exports => Self::fold_lines(content, |record: ExportRecord| {
-                target.append_export(record)
-            }),
+            Table::PartitionMetadata => {
+                Self::fold_lines(content, |record: PartitionMetadataRecord| {
+                    target.append_partition_metadata(record)
+                })
+            }
+            Table::Exports => {
+                Self::fold_lines(content, |record: ExportRecord| target.append_export(record))
+            }
             Table::CostHistory => Self::fold_lines(content, |record: CostHistoryRecord| {
                 target.append_cost_history(record)
             }),
-            Table::ReplayBundles => Self::fold_lines(content, |record: OfflineReplayBundleRecord| {
-                target.append_replay_bundle(record)
-            }),
+            Table::ReplayBundles => {
+                Self::fold_lines(content, |record: OfflineReplayBundleRecord| {
+                    target.append_replay_bundle(record)
+                })
+            }
             Table::AuditLog => Self::fold_lines(content, |record: AuditEventRecord| {
                 target.append_audit_event(record)
             }),
@@ -517,7 +525,7 @@ impl FileCache {
             let mut last = [0];
             file.read_exact(&mut last)
                 .map_err(|error| io_error("read table log tail", &path, &error))?;
-            if last != [b'\n'] {
+            if last != *b"\n" {
                 incomplete_tail = true;
                 // Preserve an interrupted record as evidence, but never join
                 // the next acknowledged record to its malformed tail.
@@ -571,7 +579,8 @@ impl StatementReceiptHistory for FileCache {
     ) -> CacheResult<Vec<ReceiptSummary>> {
         self.with_read(|| {
             self.ensure_table_loaded(Table::QueryReceipts)?;
-            self.inner.matching_receipts(profile_id, command_id, statement_handle, limit)
+            self.inner
+                .matching_receipts(profile_id, command_id, statement_handle, limit)
         })
     }
 }
@@ -1378,7 +1387,10 @@ mod tests {
             .map_err(|error| io_error("read compacted plans", &dir, &error))?
             .lines()
             .count();
-        assert!(lines < 30, "lazy compaction must have run, got {lines} lines");
+        assert!(
+            lines < 30,
+            "lazy compaction must have run, got {lines} lines"
+        );
         let reopened = FileCache::open(&dir)?;
         for cache in [&first, &second, &reopened] {
             assert_eq!(cache.query_plan("a")?, Some(plan("a", 79)));
@@ -1434,8 +1446,11 @@ mod tests {
             );
         }
         assert_eq!(
-            fs::read(&audit_path)
-                .map_err(|error| io_error("read audit log", &audit_path, &error))?,
+            fs::read(&audit_path).map_err(|error| io_error(
+                "read audit log",
+                &audit_path,
+                &error
+            ))?,
             audit_before
         );
         fs::remove_dir_all(&dir).ok();
@@ -1449,15 +1464,12 @@ mod tests {
         cache.upsert_query_plan(plan("saved", 1))?;
         let path = dir.join("query_plans.jsonl");
         let backup = dir.join("query_plans.backup");
-        fs::rename(&path, &backup)
-            .map_err(|error| io_error("park plans", &path, &error))?;
-        fs::create_dir(&path)
-            .map_err(|error| io_error("block plans append", &path, &error))?;
+        fs::rename(&path, &backup).map_err(|error| io_error("park plans", &path, &error))?;
+        fs::create_dir(&path).map_err(|error| io_error("block plans append", &path, &error))?;
         assert!(cache.upsert_query_plan(plan("unsaved", 2)).is_err());
         fs::rename(&path, dir.join("blocked-plans"))
             .map_err(|error| io_error("park blocked plans", &path, &error))?;
-        fs::rename(&backup, &path)
-            .map_err(|error| io_error("restore plans", &path, &error))?;
+        fs::rename(&backup, &path).map_err(|error| io_error("restore plans", &path, &error))?;
         assert_eq!(cache.query_plan("saved")?, Some(plan("saved", 1)));
         assert!(
             cache.query_plan("unsaved")?.is_none(),
@@ -1502,7 +1514,6 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
     fn file_cache_recovers_an_interrupted_utf8_append_without_losing_audit_records()
     -> CacheResult<()> {
@@ -1531,8 +1542,8 @@ mod tests {
         assert_eq!(before_replay.audit_events()?, vec![audit("before", 1)]);
 
         cache.append_audit_event(audit("after-雪", 2))?;
-        let persisted = fs::read(&path)
-            .map_err(|error| io_error("read recovered audit log", &path, &error))?;
+        let persisted =
+            fs::read(&path).map_err(|error| io_error("read recovered audit log", &path, &error))?;
         assert!(
             persisted.starts_with(&interrupted),
             "recovery must preserve every byte of the append-only audit log"
@@ -1561,8 +1572,8 @@ mod tests {
             cache.append_audit_event(audit("after-雪", 3))?;
         }
         let path = dir.join("query_audit_log.jsonl");
-        let original = fs::read(&path)
-            .map_err(|error| io_error("read audit log", &path, &error))?;
+        let original =
+            fs::read(&path).map_err(|error| io_error("read audit log", &path, &error))?;
         let first_line_len = original
             .iter()
             .position(|byte| *byte == b'\n')
@@ -1596,8 +1607,8 @@ mod tests {
         );
         assert_eq!(cache.skipped_lines(), 2);
         cache.append_audit_event(audit("last", 4))?;
-        let persisted = fs::read(&path)
-            .map_err(|error| io_error("read appended audit log", &path, &error))?;
+        let persisted =
+            fs::read(&path).map_err(|error| io_error("read appended audit log", &path, &error))?;
         assert!(
             persisted.starts_with(&damaged),
             "invalid bytes remain as append-only evidence"
@@ -1683,7 +1694,7 @@ mod tests {
                 let found = events
                     .iter()
                     .find(|event| event.event_id == expected)
-                    .ok_or_else(|| CacheError::NotFound {
+                    .ok_or(CacheError::NotFound {
                         entity: "audit_event",
                         id: expected,
                     })?;

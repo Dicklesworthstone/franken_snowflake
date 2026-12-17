@@ -318,13 +318,15 @@ mod tests {
             .iter()
             .map(|(parent, property, value)| serde_json::json!([parent, property, value]))
             .collect();
+        let row_type: Vec<_> = ["parent_property", "property", "property_value"]
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "type": "TEXT", "nullable": true}))
+            .collect();
         let body = serde_json::json!({
             "resultSetMetaData": {
                 "numRows": rows.len(),
                 "format": "jsonv2",
-                "rowType": ["parent_property", "property", "property_value"].iter()
-                    .map(|name| serde_json::json!({"name": name, "type": "TEXT", "nullable": true}))
-                    .collect::<Vec<_>>(),
+                "rowType": row_type,
                 "partitionInfo": [{"rowCount": rows.len(), "uncompressedSize": 1}]
             },
             "data": rows,

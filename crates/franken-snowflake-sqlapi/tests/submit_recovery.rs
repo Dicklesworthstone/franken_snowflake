@@ -87,7 +87,11 @@ impl RawHttp for InterruptedRaw {
                     include_bytes!("fixtures/resp_202_running.json").to_vec(),
                 ))
             }
-            3 => Ok(Response::new(200, "OK", b"{}".to_vec())),
+            3 => Ok(Response::new(
+                200,
+                "OK",
+                format!(r#"{{"code":"000604","statementHandle":"{HANDLE}"}}"#).into_bytes(),
+            )),
             _ => panic!("unexpected extra SQL API exchange"),
         }
     }

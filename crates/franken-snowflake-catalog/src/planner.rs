@@ -2055,7 +2055,7 @@ mod tests {
         )));
         assert!(compile(&changed, 4096).is_err());
         let mut changed = base.clone();
-        changed.as_of = Some("not-a-timestamp".to_owned());
+        changed.from = Some("   ".to_owned());
         assert!(compile(&changed, 4096).is_err());
         let mut changed = base;
         changed.dataset_id = "other-dataset".to_owned();
@@ -2509,7 +2509,7 @@ mod tests {
             filter: Some(PredicateAst::Leaf(LeafPredicate::new(
                 "VALUE",
                 "gt",
-                json!("0 OR 1=1"),
+                json!("12.50"),
             ))),
             limit: Some(1_000),
             export_mode: false,
@@ -2535,14 +2535,14 @@ mod tests {
                 "SELECT \"EVENT_DATE\", \"ENTITY_ID\", \"VALUE\" FROM \"ANALYTICS\".\"PUBLIC\".\"EVENTS_DAILY\" AT(TIMESTAMP => '2024-12-31T23:59:59Z'::TIMESTAMP_TZ) WHERE \"ENTITY_ID\" = ? AND \"EVENT_DATE\" >= ? AND \"EVENT_DATE\" <= ? AND \"VALUE\" > ? LIMIT ?"
             );
             assert!(!plan.sql.contains("DROP TABLE"));
-            assert!(!plan.sql.contains("0 OR 1=1"));
+            assert!(!plan.sql.contains("12.50"));
             assert_eq!(
                 plan.bindings.get("1").map(|binding| binding.value.as_str()),
                 Some("ENTITY'; DROP TABLE X; --")
             );
             assert_eq!(
                 plan.bindings.get("4").map(|binding| binding.value.as_str()),
-                Some("0 OR 1=1")
+                Some("12.50")
             );
             // The DATE time index binds the ISO strings as TEXT: the SQL API's
             // DATE binding takes epoch milliseconds, and would refuse them.

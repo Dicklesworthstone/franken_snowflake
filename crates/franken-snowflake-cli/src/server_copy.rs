@@ -43,6 +43,14 @@ pub(crate) fn plan_outcome(
     spec: ExportPlanSpec,
     options: &QueryRunOptions,
 ) -> Outcome {
+    if spec.location.is_none()
+        && spec.sql.is_none()
+        && spec.query_id.is_none()
+        && !options.require_live
+        && legacy_plan(&spec, options)
+    {
+        return crate::catalog_surface::export_plan_outcome(format, request_id, spec);
+    }
     if let Err(error) = validate_options(&spec, options) {
         return failure(
             format,

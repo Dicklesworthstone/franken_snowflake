@@ -2335,7 +2335,7 @@ fn export_plan_refuses_incompatible_server_codecs_before_handoff() {
         ]);
         assert_eq!(run.exit, 64, "{}", run.stdout);
         let value = assert_envelope(&run, "export.plan");
-        assert_eq!(value["error"]["code"], "FSNOW-1001");
+        assert_eq!(value["error"]["code"], "FSNOW-1002");
         assert!(
             value["error"]["message"]
                 .as_str()
@@ -2830,7 +2830,9 @@ fn confirmation_tokens_are_random_bound_and_expiring() {
     );
     assert_eq!(other.code(), "FSNOW-3008", "{}", other.stdout);
     assert!(
-        other.stdout.contains("different statement or profile"),
+        other
+            .stdout
+            .contains("different statement, bindings, profile, or execution target/session"),
         "{}",
         other.stdout
     );

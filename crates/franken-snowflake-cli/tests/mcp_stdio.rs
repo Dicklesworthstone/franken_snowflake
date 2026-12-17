@@ -870,7 +870,6 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
         .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
         .output()
         .expect("cli receipt list");
-    let _ = std::fs::remove_dir_all(&data_dir);
 
     assert_eq!(
         responses.len(),
@@ -1545,6 +1544,7 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             .env_clear()
             .env("HOME", &data_dir)
             .env("FRANKEN_SNOWFLAKE_DATA_DIR", &data_dir)
+            .envs(STAGE_COPY_ENV)
             .output()
             .expect("CLI dataset submit");
         assert_eq!(cli.status.code(), Some(if id == 21 { 7 } else { 64 }));
@@ -1580,4 +1580,5 @@ fn mcp_stdio_handshake_lists_tools_and_returns_cli_envelopes() {
             "request {id} reached the catalog: {response}"
         );
     }
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

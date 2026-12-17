@@ -9,9 +9,10 @@ mod historical_diff;
 pub use current_inventory::current_catalog_snapshot;
 
 use franken_snowflake_cache::{CacheError, CatalogSnapshotRecord};
+#[cfg(test)]
+use franken_snowflake_catalog::model::DtypeClass;
 use franken_snowflake_catalog::model::{
-    CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetManifest, DtypeClass, FieldRole,
-    ObjectRef,
+    CatalogRelation, CatalogSnapshot, ColumnCatalogEntry, DatasetManifest, FieldRole, ObjectRef,
 };
 use franken_snowflake_catalog::operator::{
     OperatorArity, OperatorCatalogEntry, built_in_operator_catalog, describe_operator_json_schema,
@@ -19,7 +20,7 @@ use franken_snowflake_catalog::operator::{
 use franken_snowflake_catalog::overlay::{
     ManifestOverlay, OverlayResolver, apply_dataset_overlay, parse_overlay,
 };
-use franken_snowflake_catalog::planner::{quote_identifier, quote_qualified_object};
+use franken_snowflake_catalog::planner::quote_qualified_object;
 use franken_snowflake_catalog::search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit, dataset_search_document, search_snapshot,
     search_words,
@@ -4192,7 +4193,7 @@ mod dataset_identity_tests {
             "overlay-ambiguity".to_owned(),
             error,
         );
-        assert_eq!(refusal.status.code(), 2);
+        assert_eq!(refusal.status.code(), 64);
 
         loaded.overlay.datasets[0].object = Some("EVENTS".to_owned());
         assert_eq!(

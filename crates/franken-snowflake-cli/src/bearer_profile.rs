@@ -3,6 +3,7 @@ use franken_snowflake_core::error::{SnowflakeError, SnowflakeErrorCode};
 
 pub(crate) struct BearerHandle {
     pub(crate) key: &'static str,
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     pub(crate) is_file: bool,
 }
 

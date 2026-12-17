@@ -1090,6 +1090,7 @@ pub struct AuthorizedWrite<'a> {
 /// poll -> assemble transport as the read path; the SQL API does not distinguish
 /// read from write. Credential/transport failures collapse to typed errors and
 /// never claim `data_source = "live"`.
+#[cfg(test)]
 pub fn run_write_outcome(
     format: OutputFormat,
     request_id: String,
@@ -1334,6 +1335,7 @@ pub(crate) fn run_write_outcome_with_context(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_success(
     format: OutputFormat,
     request_id: String,
@@ -8483,11 +8485,11 @@ mod tests {
 
     #[test]
     fn scripted_catalog_scan_persists_a_snapshot_the_offline_surfaces_read_back() {
-        let script = install("demo", None, None, information_schema_script());
+        let script = install("scan_demo", None, None, information_schema_script());
         let env = envelope(run_catalog_scan_outcome(
             OutputFormat::Json,
             "req-scan-1".to_owned(),
-            "demo".to_owned(),
+            "scan_demo".to_owned(),
             "ANALYTICS".to_owned(),
             "PUBLIC".to_owned(),
             false,
@@ -8589,7 +8591,7 @@ mod tests {
         let graph = envelope(run_catalog_graph_outcome(
             OutputFormat::Json,
             "req-graph-1".to_owned(),
-            "demo".to_owned(),
+            "scan_demo".to_owned(),
             Some("ANALYTICS".to_owned()),
             Some("PUBLIC".to_owned()),
             GraphOutput::Json,
@@ -8601,7 +8603,7 @@ mod tests {
 
         // Dataset mode plans against the snapshot and runs through the same seam.
         let run_script = install(
-            "demo",
+            "scan_demo",
             None,
             None,
             vec![Ok(completed(
@@ -8612,7 +8614,7 @@ mod tests {
         );
         let spec = crate::dataset_mode::DatasetQuerySpec {
             dataset_id: dataset_id.clone(),
-            profile: Some("demo".to_owned()),
+            profile: Some("scan_demo".to_owned()),
             entity: Some("ENTITY123".to_owned()),
             from: Some("2024-01-01".to_owned()),
             to: Some("2024-12-31".to_owned()),
@@ -8649,7 +8651,7 @@ mod tests {
 
         // `dataset profile --execute` maps the returned stats by column name.
         let profile_script = install(
-            "demo",
+            "scan_demo",
             None,
             None,
             vec![Ok(completed(
@@ -8809,7 +8811,8 @@ mod tests {
             .as_str()
             .ok_or("scanned dataset")?
             .to_owned();
-        let malformed: [(&str, fn(&mut CompletedStatement)); 6] = [
+        type StatementMutator = fn(&mut CompletedStatement);
+        let malformed: [(&str, StatementMutator); 6] = [
             ("empty", |result| result.rows.clear()),
             ("missing-metrics", |result| {
                 result.result_set.result_set_meta_data.row_type.truncate(2);
@@ -10084,14 +10087,19 @@ mod tests {
                 &QueryRunOptions::default(),
             ))
         };
+        // Discovery inferred two time_index columns (EVENT_DATE and LOADED_AT),
+        // so the axis shortcut is refused as ambiguous until the overlay picks one.
         let before = plan();
-        let sql = before["data"]["sql"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            sql.contains(r#""EVENT_DATE" >= ?"#),
-            "discovery's time index: {before}"
+        assert_eq!(before["ok"], false, "{before}");
+        assert_eq!(before["error"]["code"], "FSNOW-1002", "{before}");
+        assert_eq!(
+            before["data"]["refusals"][0]["code"], "FSNOW_AXIS_AMBIGUOUS",
+            "{before}"
+        );
+        assert_eq!(
+            before["did_you_mean"],
+            serde_json::json!(["EVENT_DATE", "LOADED_AT"]),
+            "{before}"
         );
 
         let overlay_path = local_store::data_dir()

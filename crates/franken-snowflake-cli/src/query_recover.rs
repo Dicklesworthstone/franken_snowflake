@@ -43,7 +43,7 @@ pub(super) fn outcome(
             request_id,
             Some(profile),
             code,
-            &message.replace("query submit", "query recover"),
+            message.replace("query submit", "query recover"),
             vec![EXAMPLE.to_owned()],
         );
     }

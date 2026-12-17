@@ -272,8 +272,12 @@ impl RawHttp for LiveHttp {
         timeout: Option<Duration>,
     ) -> Result<Response, AsupersyncClientError> {
         match self {
-            Self::NativeRoots(client) => client.send(cx, method, url, headers, body, timeout).await,
-            Self::PemBundle(client) => client.send(cx, method, url, headers, body, timeout).await,
+            Self::NativeRoots(client) => {
+                Box::pin(client.send(cx, method, url, headers, body, timeout)).await
+            }
+            Self::PemBundle(client) => {
+                Box::pin(client.send(cx, method, url, headers, body, timeout)).await
+            }
             Self::Capturing(inner, recorder) => {
                 let request = (
                     method.as_str().to_owned(),
@@ -824,6 +828,20 @@ fn stream_cancel_cleanup_outcome<T>(
 
 impl<H: RawHttp> SnowflakeHttpClient<H> {
     async fn execute<R, T>(
+        &self,
+        cx: &Cx,
+        request: R,
+        route_kind: TransportRouteKind,
+        poll_quota: Option<PollRequestQuota<'_>>,
+    ) -> TransportOutcome<T>
+    where
+        R: Into<PlannedTransportRequest>,
+        T: FromResponseBody,
+    {
+        Box::pin(self.execute_inner(cx, request, route_kind, poll_quota)).await
+    }
+
+    async fn execute_inner<R, T>(
         &self,
         cx: &Cx,
         request: R,

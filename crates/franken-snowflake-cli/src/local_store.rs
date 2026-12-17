@@ -451,10 +451,10 @@ pub(crate) fn record_statement_submission(
     running: bool,
     statement_count: usize,
 ) -> Result<String, CacheError> {
-    if facts.command_id != "query.submit" {
+    if !matches!(facts.command_id, "query.submit" | "query.recover") {
         return Err(CacheError::InvalidRow {
             field: "command_id",
-            message: "submission handoff applies only to query.submit".to_owned(),
+            message: "submission handoff applies only to query.submit or query.recover".to_owned(),
         });
     }
     if facts

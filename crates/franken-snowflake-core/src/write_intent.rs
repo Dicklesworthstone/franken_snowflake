@@ -566,7 +566,7 @@ pub enum WriteIntentDecision {
 /// statement it was minted for, so no read path can assemble a write
 /// submission:
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail
 /// use franken_snowflake_core::write_intent::{WriteAuthorization, WriteIntentPlan};
 /// fn forge(plan: WriteIntentPlan) -> WriteAuthorization {
 ///     WriteAuthorization { plan }

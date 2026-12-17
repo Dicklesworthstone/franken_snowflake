@@ -1159,7 +1159,7 @@ pub async fn submit_read_statement_with_transport_cx<T: StatementTransport, A: A
         owns_statement: true,
     };
     let mut guard = DropGuard::new(&recorder, true);
-    let outcome = submit_read_handoff(
+    let outcome = Box::pin(submit_read_handoff(
         &masked,
         &recorder,
         auth,
@@ -1172,7 +1172,7 @@ pub async fn submit_read_statement_with_transport_cx<T: StatementTransport, A: A
         observer
             .as_mut()
             .map(|observer| &mut **observer as &mut dyn DriverObserver),
-    )
+    ))
     .await;
     guard.settle(&outcome);
     drop(guard);
@@ -1257,7 +1257,7 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
     let mut bounds = ExecutionBounds::new(started, &poll_plan);
     let mut machine = StatementMachine::new(poll_plan).with_raw_row_buffers(true);
     let mut reauth_left = 1;
-    let submitted = submit(
+    let submitted = Box::pin(submit(
         cx,
         client,
         provider,
@@ -1267,7 +1267,7 @@ async fn submit_read_handoff<T: StatementTransport, A: AuthProvider>(
         params,
         &mut machine,
         &mut bounds,
-    )
+    ))
     .await;
     stats.execution = Some(elapsed_since(started));
     stats.result_bytes = machine.result_bytes();
@@ -2064,7 +2064,7 @@ async fn drive<T: StatementTransport, A: AuthProvider>(
         owns_statement: start.owns_statement(),
     };
     let StatementHooks { sink, mut observer } = hooks;
-    let outcome = drive_statement(
+    let outcome = Box::pin(drive_statement(
         cx,
         &recorder,
         provider,
@@ -2079,7 +2079,7 @@ async fn drive<T: StatementTransport, A: AuthProvider>(
                 .as_mut()
                 .map(|observer| &mut **observer as &mut dyn DriverObserver),
         },
-    )
+    ))
     .await;
     let cancels = recorder
         .cancels
@@ -2219,14 +2219,14 @@ async fn submit<T: StatementTransport, A: AuthProvider>(
                     continue;
                 }
             }
-        } else if let Some(remaining) = recovery_remaining {
-            let lookup = asupersync::time::timeout(recovery_now, remaining, exchange);
-            // The timeout's own Sleep is a cancellation point too. Mask the
-            // whole wrapper so the caller's User cancel does not expire this
-            // cleanup timer before its deadline.
-            match run_with_cancellation_mask(cx, lookup).await {
-                Ok(answer) => answer,
-                Err(_elapsed) => {
+        } else if let Some(deadline) = recovery_deadline {
+            // Poll the cleanup deadline timer on an unexhausted runtime timer
+            // context when available so an already-exhausted query Cx (e.g.
+            // poll_quota == 0) cannot mutate its original CancelReason or end
+            // recovery early.
+            match timeout_cleanup_at(cx, deadline, exchange).await {
+                Some(answer) => answer,
+                None => {
                     // Acceptance is still unresolved. Keep the pending guard
                     // armed so its bounded detached recovery owns the query.
                     return SnowflakeOutcome::cancelled(
@@ -2383,9 +2383,9 @@ async fn drive_statement<T: StatementTransport, A: AuthProvider>(
     // A dropped driver future must not orphan an accepted statement: the guard,
     // armed once the statement runs, cancels it unless the drive ends first.
     let mut guard = DropGuard::new(client, start.owns_statement());
-    let outcome = drive_guarded(
+    let outcome = Box::pin(drive_guarded(
         cx, client, provider, start, poll_plan, stats, hooks, &mut guard,
-    )
+    ))
     .await;
     guard.settle(&outcome);
     outcome
@@ -2495,7 +2495,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                     ),
                 ));
             }
-            let submitted = submit(
+            let submitted = Box::pin(submit(
                 cx,
                 client,
                 provider,
@@ -2505,7 +2505,7 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 &params,
                 &mut machine,
                 &mut bounds,
-            )
+            ))
             .await;
             stats.execution = Some(elapsed_since(started));
             stats.result_bytes = machine.result_bytes();
@@ -2905,28 +2905,36 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 let next = window.start;
                 let window_end = window.end;
                 let window_auth = auth.clone();
-                let fetched = fetch_window(cx, client, &window_auth, &handle, window).await;
+                let fetched =
+                    Box::pin(fetch_window(cx, client, &window_auth, &handle, window)).await;
                 stats.partitions_fetched = stats
                     .partitions_fetched
                     .saturating_add(window_end.saturating_sub(next));
-                if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
-                    return guard
-                        .cancel_locally(cx, provider, &auth, &handle, reason)
-                        .await;
-                }
                 let fetched = match fetched {
                     SnowflakeOutcome::Ok(responses) => responses,
                     SnowflakeOutcome::Err(error) => {
+                        if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                            return guard
+                                .cancel_locally(cx, provider, &auth, &handle, reason)
+                                .await;
+                        }
                         return guard
                             .abandon_with_error(cx, provider, &auth, &handle, error)
                             .await;
                     }
                     SnowflakeOutcome::Cancelled(reason) => {
+                        let reason =
+                            delivery_interruption(cx, &mut observation_bounds).unwrap_or(reason);
                         return guard
                             .cancel_locally(cx, provider, &auth, &handle, reason)
                             .await;
                     }
                     SnowflakeOutcome::Panicked(payload) => {
+                        if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
+                            return guard
+                                .cancel_locally(cx, provider, &auth, &handle, reason)
+                                .await;
+                        }
                         return guard
                             .abandon_with_outcome(
                                 cx,
@@ -2940,10 +2948,10 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                 };
                 let mut after_window = None;
                 for (offset, mut response) in fetched.into_iter().enumerate() {
-                    if let Some(reason) = delivery_interruption(cx, &mut observation_bounds) {
-                        return guard
-                            .cancel_locally(cx, provider, &auth, &handle, reason)
-                            .await;
+                    if let Some(bounds) = observation_bounds.as_mut()
+                        && let Some(reason) = bounds.interruption(cx)
+                    {
+                        return SnowflakeOutcome::cancelled(reason);
                     }
                     let index = next.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
                     if response.status == StatusClass::Unauthorized {
@@ -3073,14 +3081,16 @@ async fn drive_guarded<T: StatementTransport, A: AuthProvider>(
                                 .await;
                         }
                     };
-                    notify(
-                        &mut observer,
-                        DriverEvent::PartitionFetched {
-                            index,
-                            rows: partition_rows,
-                            bytes: partition_bytes,
-                        },
-                    );
+                    if delivery_interruption(cx, &mut observation_bounds).is_none() {
+                        notify(
+                            &mut observer,
+                            DriverEvent::PartitionFetched {
+                                index,
+                                rows: partition_rows,
+                                bytes: partition_bytes,
+                            },
+                        );
+                    }
                     after_window = Some(partition_progress);
                 }
                 progress = match after_window {
@@ -3240,10 +3250,11 @@ impl<'t, T: StatementTransport> DropGuard<'t, T> {
             }
         };
         // The query may already be cancelled or have spent its execution
-        // budget. Mask the outer timer as well as the transport's independent
-        // cleanup reserve, without renewing this deadline after a 401.
-        let _ =
-            run_with_cancellation_mask(cx, asupersync::time::timeout_at(deadline, operation)).await;
+        // budget. Bound the cleanup loop on an independent timer context when
+        // running under a runtime so polling the outer Sleep never checkpoints
+        // or mutates the caller's exhausted Cx, without renewing this deadline
+        // after a 401.
+        let _ = timeout_cleanup_at(cx, deadline, operation).await;
     }
 
     /// A cleanup failure must not replace the original error or returned panic.
@@ -3591,6 +3602,40 @@ impl ExecutionBounds {
     }
 }
 
+/// Bound a cleanup or handle-recovery operation to `deadline` while keeping
+/// the caller's exhausted `Cx` out of the outer timer's `Sleep::poll`
+/// checkpoint. On a real runtime this derives a lightweight timer context from
+/// the active handle; on executors without a handle (such as `LabRuntime`) it
+/// falls back to the masked ambient context so virtual time remains authoritative.
+async fn timeout_cleanup_at<T>(
+    cx: &Cx,
+    deadline: asupersync::Time,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    let timer_cx = asupersync::runtime::Runtime::current_handle().and_then(|runtime| {
+        let budget = asupersync::Budget::new().with_priority(cx.budget().priority);
+        runtime.try_request_cx_with_budget(budget).ok()
+    });
+    let mut operation = Box::pin(operation);
+    let mut sleep = std::pin::pin!(asupersync::time::sleep_until(deadline));
+    std::future::poll_fn(|task| {
+        if let Poll::Ready(answer) = cx.masked(|| operation.as_mut().poll(task)) {
+            return Poll::Ready(Some(answer));
+        }
+        let timed_out = if let Some(timer_cx) = &timer_cx {
+            let _ambient = timer_cx.clone().set_current_restricted();
+            timer_cx.masked(|| sleep.as_mut().poll(task))
+        } else {
+            cx.masked(|| sleep.as_mut().poll(task))
+        };
+        match timed_out {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 /// Enforce the plan's original execution bound while an HTTP exchange is
 /// unanswered, including transport retries and backoff. This bound belongs to
 /// execution, not to result downloads. Interrupting a submit is safe only with
@@ -3695,6 +3740,22 @@ mod tests {
     };
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
+
+    /// Advance virtual time by `nanos` and pump any timers due at or before
+    /// the new virtual clock without auto-advancing past it.
+    fn advance_lab_and_run(lab: &mut LabRuntime, nanos: u64) {
+        lab.advance_time(nanos);
+        loop {
+            let woke = lab
+                .state
+                .timer_driver_handle()
+                .map_or(0, |timer| timer.process_timers());
+            let ran = lab.run_until_idle();
+            if woke == 0 && ran == 0 {
+                break;
+            }
+        }
+    }
 
     const RESP_202: &[u8] = include_bytes!("../tests/fixtures/resp_202_running.json");
     const RESP_200_MULTI: &[u8] =
@@ -6429,15 +6490,13 @@ mod tests {
                 let bound_nanos = u64::try_from(limit.as_nanos()).expect("test duration");
                 let elapsed = if refresh {
                     let first_nanos = u64::try_from(first_delay.as_nanos()).expect("test duration");
-                    lab.advance_time(first_nanos);
-                    lab.run_until_idle();
+                    advance_lab_and_run(&mut lab, first_nanos);
                     assert_eq!(calls.lock().expect("HTTP request log").len(), 2);
                     first_nanos
                 } else {
                     0
                 };
-                lab.advance_time(bound_nanos - elapsed - 1);
-                lab.run_until_idle();
+                advance_lab_and_run(&mut lab, bound_nanos - elapsed - 1);
                 assert!(slot.lock().expect("outcome slot").is_none());
                 lab.advance_time(1);
                 lab.run_until_quiescent();
@@ -7711,7 +7770,9 @@ mod tests {
                 if refuse {
                     assert!(matches!(outcome, SnowflakeOutcome::Err(_)));
                     assert!(sink.rows.is_empty());
-                    assert_eq!(transport.orphan_cancels.borrow().len(), 1);
+                    // Once inline rows satisfy the row cap, execution is already
+                    // complete server-side; the final sink boundary needs no cancel.
+                    assert!(transport.orphan_cancels.borrow().is_empty());
                 } else {
                     let SnowflakeOutcome::Ok(done) = outcome else {
                         panic!("raw row cap did not complete: {outcome:?}");
@@ -9213,7 +9274,7 @@ mod tests {
         params: SubmitQueryParams,
         plan: PollPlan,
     ) -> (LabRuntime, BoundOutcome) {
-        let mut lab = LabRuntime::new(LabConfig::new(0x2b0_0d).max_steps(1_000));
+        let mut lab = LabRuntime::new(LabConfig::new(0x0002_b00d).max_steps(1_000));
         let region = lab.state.create_root_region(Budget::INFINITE);
         let transport = std::sync::Arc::clone(transport);
         let slot = std::sync::Arc::new(Mutex::new(None));
@@ -9290,8 +9351,7 @@ mod tests {
             lab.scheduler.lock().schedule(task, 0);
             lab.run_until_idle();
             assert!(slot.lock().expect("observation slot").is_none());
-            lab.advance_time(1_999_999_999);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, 1_999_999_999);
             assert!(slot.lock().expect("observation slot").is_none());
             lab.advance_time(1);
             lab.run_until_quiescent();
@@ -9385,8 +9445,7 @@ mod tests {
             lab.scheduler.lock().schedule(task, 0);
             lab.run_until_idle();
             for elapsed in [1_000_000_000, 1_000_000_000] {
-                lab.advance_time(elapsed);
-                lab.run_until_idle();
+                advance_lab_and_run(&mut lab, elapsed);
                 assert!(slot.lock().expect("observation slot").is_none());
             }
             lab.advance_time(500_000_000);
@@ -9512,8 +9571,7 @@ mod tests {
         lab.scheduler.lock().schedule(task, 0);
         lab.run_until_idle();
         for elapsed in [3_000_000_000, 1_000_000_000, 1_000_000_000] {
-            lab.advance_time(elapsed);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, elapsed);
         }
         let stats = slot.lock().expect("batch stats").take().expect("completed");
         assert_eq!(stats.polls, 2);
@@ -9561,8 +9619,7 @@ mod tests {
             // bound. Each child transfer takes three seconds, so a restarted
             // timer would incorrectly cancel it at t=3 or t=6.
             for elapsed in [1_000_000_000, 2_000_000_000, 1_000_000_000, 2_000_000_000] {
-                lab.advance_time(elapsed);
-                lab.run_until_idle();
+                advance_lab_and_run(&mut lab, elapsed);
                 assert!(
                     slot.lock().expect("batch outcome").is_none(),
                     "completed result transfer must not consume the execution bound"
@@ -9619,8 +9676,7 @@ mod tests {
                     execution_bound_plan(kind),
                 );
                 assert_eq!(transport.submits.lock().expect("submit log").len(), 1);
-                lab.advance_time(1_999_999_999);
-                lab.run_until_idle();
+                advance_lab_and_run(&mut lab, 1_999_999_999);
                 assert!(slot.lock().expect("outcome slot").is_none());
                 lab.advance_time(1);
                 lab.run_until_quiescent();
@@ -9677,8 +9733,7 @@ mod tests {
                 idempotent_params(),
                 execution_bound_plan(kind),
             );
-            lab.advance_time(50_000_000);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, 50_000_000);
             assert_eq!(
                 *transport.polls.lock().expect("poll log"),
                 [fixture_handle()]
@@ -9723,8 +9778,7 @@ mod tests {
                     idempotent_params(),
                     execution_bound_plan(kind),
                 );
-                lab.advance_time(50_000_000);
-                lab.run_until_idle();
+                advance_lab_and_run(&mut lab, 50_000_000);
                 lab.advance_time(delay_ms * 1_000_000);
                 lab.run_until_quiescent();
                 let (outcome, _, _) = slot
@@ -9768,8 +9822,7 @@ mod tests {
                 idempotent_params(),
                 execution_bound_plan(kind),
             );
-            lab.advance_time(50_000_000);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, 50_000_000);
             lab.advance_time(1_950_000_000);
             lab.run_until_quiescent();
             let (outcome, stats, _) = slot.lock().expect("outcome slot").take().expect("finished");
@@ -9874,12 +9927,10 @@ mod tests {
                 idempotent_params(),
                 execution_bound_plan(kind),
             );
-            lab.advance_time(2_000_000_000);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, 2_000_000_000);
             assert_eq!(transport.submits.lock().expect("submit log").len(), 2);
             assert!(slot.lock().expect("outcome slot").is_none());
-            lab.advance_time(9_999_999_999);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, 9_999_999_999);
             assert!(slot.lock().expect("outcome slot").is_none());
             lab.advance_time(1);
             lab.run_until_quiescent();
@@ -9920,8 +9971,7 @@ mod tests {
                 }),
                 "ask for the original handle immediately, keeping the replay contract intact"
             );
-            lab.advance_time(2_000_000_000);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, 2_000_000_000);
             assert!(slot.lock().expect("outcome slot").is_none());
             assert_eq!(transport.submits.lock().expect("submit log").len(), 1);
             lab.advance_time(1_000_000_000);
@@ -9968,8 +10018,7 @@ mod tests {
             idempotent_params(),
             execution_bound_plan(CancelKind::Deadline),
         );
-        lab.advance_time(2_000_000_000);
-        lab.run_until_idle();
+        advance_lab_and_run(&mut lab, 2_000_000_000);
         assert!(slot.lock().expect("outcome slot").is_none());
         lab.advance_time(1_000_000_000);
         lab.run_until_quiescent();
@@ -10971,6 +11020,12 @@ mod tests {
             ] {
                 let transport = FakeTransport::new(Scripted::Ok(status, body.to_vec()));
                 transport.cancel_with_submit_response.set(true);
+                if should_cancel {
+                    transport
+                        .cleanup_replies
+                        .borrow_mut()
+                        .push_back(Scripted::Ok(StatusClass::Completed, CANCEL_ACK.to_vec()));
+                }
                 let mut auth = fake_auth();
                 let mut observer = CollectingObserver::default();
                 let cx = Cx::for_testing();
@@ -11719,8 +11774,7 @@ mod tests {
 
             let elapsed = if let Some(delay) = reauth_delay {
                 let nanos = u64::try_from(delay.as_nanos()).expect("test duration");
-                lab.advance_time(nanos);
-                lab.run_until_idle();
+                advance_lab_and_run(&mut lab, nanos);
                 assert_eq!(transport.submits.lock().expect("submit log").len(), 3);
                 nanos
             } else {
@@ -11728,8 +11782,7 @@ mod tests {
             };
             let bound =
                 u64::try_from(SUBMIT_HANDLE_RECOVERY_TIMEOUT.as_nanos()).expect("test duration");
-            lab.advance_time(bound - elapsed - 1);
-            lab.run_until_idle();
+            advance_lab_and_run(&mut lab, bound - elapsed - 1);
             assert!(slot.lock().expect("outcome slot").is_none());
             assert!(
                 transport

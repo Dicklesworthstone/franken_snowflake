@@ -53,8 +53,10 @@ pub const TEXT_INDEX_ENGINE: &str = "frankensearch 0.6 hash + lexical (Tantivy B
 const SNIPPET_CHARS: usize = 240;
 
 /// Default bound for full-document retrieval, measured in Unicode characters.
+#[cfg(feature = "frankensearch")]
 pub const DEFAULT_TEXT_FETCH_MAX_CHARS: usize = 65_536;
 /// Largest explicit full-document output bound.
+#[cfg(feature = "frankensearch")]
 pub const MAX_TEXT_FETCH_MAX_CHARS: usize = 1_000_000;
 
 /// The parsed `text index` request.

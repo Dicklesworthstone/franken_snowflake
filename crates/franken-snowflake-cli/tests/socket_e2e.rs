@@ -970,7 +970,13 @@ fn query_fetch_waits_and_decodes_gzip_without_warehouse_or_credit_probe() {
             "--json",
         ],
     );
-    assert_eq!(raw.exit, 1, "{}", raw.context());
+    assert_eq!(raw.exit, 0, "{}", raw.context());
+    assert_eq!(
+        raw.envelope["outcome_kind"],
+        "partial_success",
+        "{}",
+        raw.context()
+    );
     assert_passive_handle_contract(&raw, "fetch", HANDLE);
     assert_eq!(raw.envelope["data"]["row_encoding"], "jsonv2.wire");
     let original: serde_json::Value =
@@ -1798,7 +1804,7 @@ fn query_fetch_batch_keeps_child_order_limits_and_shared_budgets() {
     let prefix = completed_handle_batch(PARENT, &[FIRST, SECOND]).body.len() + first().body.len();
     let total = prefix + second().body.len();
     for (label, cap, polls, exit) in [
-        ("complete", total, 3, 1),
+        ("complete", total, 3, 0),
         ("bytes", total - 1, 3, 2),
         ("polls", total, 2, 5),
     ] {
@@ -5454,8 +5460,7 @@ fn catalog_navigation_refuses_wrong_scope_and_cleans_up_owned_running_show() {
     let requests = server.seen();
     let show = requests
         .iter()
-        .filter(|request| request.is_submit())
-        .last()
+        .rfind(|request| request.is_submit())
         .expect("owned SHOW request");
     assert!(
         show.body_json()["timeout"]
@@ -5482,6 +5487,132 @@ fn catalog_navigation_refuses_wrong_scope_and_cleans_up_owned_running_show() {
 /// offline; the graph verbs walk it; `query run --dataset` compiles and
 /// submits the pushed-down SQL and returns typed rows. A second scan asking
 /// for tags the role cannot read is `partial_success`, never a silent empty.
+/// Return an empty, header-complete Snowflake SQL API result set for any
+/// catalog relation or stage-description query so mocks accurately represent
+/// an empty schema inventory without failing header completeness checks.
+fn empty_catalog_relation_response(handle: &str, statement: &str) -> Option<MockHttpResponse> {
+    let text = |name| (name, "TEXT", None, None);
+    let fixed = |name| (name, "FIXED", Some(38), Some(0));
+    if statement.starts_with("SHOW PRIMARY KEYS") {
+        return Some(result_set(
+            handle,
+            &[
+                text("created_on"),
+                text("database_name"),
+                text("schema_name"),
+                text("table_name"),
+                text("column_name"),
+                fixed("key_sequence"),
+                text("comment"),
+                text("constraint_name"),
+            ],
+            &[],
+        ));
+    }
+    if statement.starts_with("SHOW IMPORTED KEYS") {
+        return Some(result_set(
+            handle,
+            &[
+                text("pk_database_name"),
+                text("pk_schema_name"),
+                text("pk_table_name"),
+                text("pk_column_name"),
+                text("fk_database_name"),
+                text("fk_schema_name"),
+                text("fk_table_name"),
+                text("fk_column_name"),
+                fixed("key_sequence"),
+                text("fk_name"),
+                text("pk_name"),
+            ],
+            &[],
+        ));
+    }
+    if statement.contains("INFORMATION_SCHEMA.TABLE_CONSTRAINTS") {
+        return Some(result_set(
+            handle,
+            &[
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_NAME"),
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("CONSTRAINT_TYPE"),
+            ],
+            &[],
+        ));
+    }
+    if statement.contains("INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS") {
+        return Some(result_set(
+            handle,
+            &[
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_NAME"),
+                text("UNIQUE_CONSTRAINT_CATALOG"),
+                text("UNIQUE_CONSTRAINT_SCHEMA"),
+                text("UNIQUE_CONSTRAINT_NAME"),
+            ],
+            &[],
+        ));
+    }
+    if statement.contains("INFORMATION_SCHEMA.STAGES") {
+        return Some(result_set(
+            handle,
+            &[
+                text("STAGE_CATALOG"),
+                text("STAGE_SCHEMA"),
+                text("STAGE_NAME"),
+                text("STAGE_URL"),
+                text("STAGE_REGION"),
+                text("STAGE_TYPE"),
+                text("COMMENT"),
+            ],
+            &[],
+        ));
+    }
+    if statement.contains("INFORMATION_SCHEMA.FILE_FORMATS") {
+        return Some(result_set(
+            handle,
+            &[
+                text("FILE_FORMAT_CATALOG"),
+                text("FILE_FORMAT_SCHEMA"),
+                text("FILE_FORMAT_NAME"),
+                text("FILE_FORMAT_TYPE"),
+                text("COMMENT"),
+            ],
+            &[],
+        ));
+    }
+    if statement.contains("INFORMATION_SCHEMA.EXTERNAL_TABLES") {
+        return Some(result_set(
+            handle,
+            &[
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("LOCATION"),
+                text("FILE_FORMAT_NAME"),
+                text("FILE_FORMAT_TYPE"),
+            ],
+            &[],
+        ));
+    }
+    if statement.starts_with("DESCRIBE STAGE") {
+        return Some(result_set(
+            handle,
+            &[
+                text("parent_property"),
+                text("property"),
+                text("property_value"),
+            ],
+            &[],
+        ));
+    }
+    None
+}
+
 #[test]
 fn catalog_scan_then_dataset_inspect_then_dataset_query() {
     const TABLES: &str = "01b2c3d4-0000-0000-0000-00000000f120";
@@ -5634,21 +5765,29 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
                 ]],
             );
         }
+        if statement.starts_with("DESCRIBE STAGE") {
+            return result_set(
+                RELATION,
+                &[
+                    text("parent_property"),
+                    text("property"),
+                    text("property_value"),
+                ],
+                &[vec![Some("STAGE_FILE_FORMAT"), Some("TYPE"), Some("CSV")]],
+            );
+        }
         if statement.contains("TAG_REFERENCES") {
             return scenarios::statement_failed();
         }
-        if statement.contains("INFORMATION_SCHEMA.TABLE_CONSTRAINTS")
-            || statement.contains("INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS")
-            || statement.contains("INFORMATION_SCHEMA.FILE_FORMATS")
-        {
-            return result_set(RELATION, &[text("CONSTRAINT_NAME")], &[]);
+        if let Some(empty_relation) = empty_catalog_relation_response(RELATION, &statement) {
+            return empty_relation;
         }
         if statement.contains("INFORMATION_SCHEMA.COLUMNS") {
-            let column = |name, ordinal, kind, precision, scale| {
+            let column = |table, name, ordinal, kind, precision, scale| {
                 vec![
                     Some("DB"),
                     Some("PUBLIC"),
-                    Some("EVENTS"),
+                    Some(table),
                     Some(name),
                     Some(ordinal),
                     Some(kind),
@@ -5675,9 +5814,10 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
                     ("COMMENT", "TEXT", None, None),
                 ],
                 &[
-                    column("EVENT_DATE", "1", "DATE", None, None),
-                    column("ENTITY_ID", "2", "TEXT", None, None),
-                    column("AMOUNT", "3", "NUMBER", Some("38"), Some("2")),
+                    column("EVENTS", "EVENT_DATE", "1", "DATE", None, None),
+                    column("EVENTS", "ENTITY_ID", "2", "TEXT", None, None),
+                    column("EVENTS", "AMOUNT", "3", "NUMBER", Some("38"), Some("2")),
+                    column("EVENTS_DAILY", "EVENT_DATE", "1", "DATE", None, None),
                 ],
             );
         }
@@ -5739,10 +5879,11 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
         .expect("dataset id")
         .to_owned();
     // TABLES, COLUMNS, then the relation pass: both SHOW key listings, the two
-    // constraint views, STAGES, FILE_FORMATS, and one GET_OBJECT_REFERENCES
-    // for the view (no external table, tags not requested).
+    // constraint views, STAGES, FILE_FORMATS, one GET_OBJECT_REFERENCES for
+    // the view, and one DESCRIBE STAGE for LANDING (no external table, tags
+    // not requested).
     let discovery: Vec<Seen> = server.seen();
-    assert_eq!(discovery.len(), 9, "{discovery:?}");
+    assert_eq!(discovery.len(), 10, "{discovery:?}");
     for statement in &discovery {
         let body = statement.body_json();
         let sql = body["statement"].as_str().unwrap_or_default();
@@ -5759,6 +5900,8 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
                 ),
                 "{sql}"
             );
+        } else if sql.starts_with("DESCRIBE STAGE") {
+            assert_eq!(sql, r#"DESCRIBE STAGE "DB"."PUBLIC"."LANDING""#);
         } else if sql.contains("GET_OBJECT_REFERENCES") {
             assert_eq!(body["bindings"]["3"]["value"], "\"EVENTS_DAILY\"", "{body}");
         } else {
@@ -5768,7 +5911,7 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
 
     let inspect = h.run(server.port, &["dataset", "inspect", &dataset_id, "--json"]);
     assert_eq!(inspect.exit, 0, "{}", inspect.context());
-    assert_eq!(server.seen().len(), 9, "inspect is offline");
+    assert_eq!(server.seen().len(), 10, "inspect is offline");
 
     let query = h.run(
         server.port,
@@ -5784,8 +5927,8 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
     );
     assert_eq!(query.exit, 0, "{}", query.context());
     let seen = server.seen();
-    assert_eq!(seen.len(), 10, "{seen:?}");
-    let submitted = seen[9].body_json();
+    assert_eq!(seen.len(), 11, "{seen:?}");
+    let submitted = seen[10].body_json();
     let sql = submitted["statement"].as_str().unwrap_or_default();
     assert!(sql.contains("EVENTS"), "{sql}");
     assert_eq!(
@@ -5842,7 +5985,7 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
             );
             assert_eq!(
                 server.seen().len(),
-                10,
+                11,
                 "changed catalog target must not submit"
             );
             assert!(
@@ -5992,7 +6135,7 @@ fn catalog_scan_then_dataset_inspect_then_dataset_query() {
     assert_eq!(ledger.envelope["data"]["count"], 1, "{}", ledger.context());
     assert_eq!(
         server.seen().len(),
-        10,
+        11,
         "graph verbs and search are offline"
     );
 
@@ -6362,8 +6505,8 @@ fn planted_terminal_escapes_never_reach_the_terminal() {
                 ]],
             );
         }
-        if statement.starts_with("SHOW") || statement.contains("INFORMATION_SCHEMA.") {
-            return result_set(RELATION, &[("NAME", "TEXT", None, None)], &[]);
+        if let Some(empty_relation) = empty_catalog_relation_response(RELATION, &statement) {
+            return empty_relation;
         }
         result_set(
             QUERY,
@@ -6731,9 +6874,9 @@ fn the_local_store_adapter_conforms_over_what_the_binary_persisted() {
                 ],
             );
         }
-        if statement.starts_with("SHOW") || statement.contains("INFORMATION_SCHEMA.") {
+        if let Some(empty_relation) = empty_catalog_relation_response(RELATION, &statement) {
             // The relation pass: no keys, constraints, stages or formats.
-            return result_set(RELATION, &[("NAME", "TEXT", None, None)], &[]);
+            return empty_relation;
         }
         result_set(
             QUERY,
@@ -7031,12 +7174,10 @@ fn dataset_export_discovery(request: &Seen) -> Option<MockHttpResponse> {
             ],
         ));
     }
-    if statement.starts_with("SHOW") || statement.contains("INFORMATION_SCHEMA.") {
-        return Some(result_set(
-            "01b2c3d4-0000-0000-0000-00000000f162",
-            &[("NAME", "TEXT", None, None)],
-            &[],
-        ));
+    if let Some(empty_relation) =
+        empty_catalog_relation_response("01b2c3d4-0000-0000-0000-00000000f162", statement)
+    {
+        return Some(empty_relation);
     }
     None
 }
@@ -7068,7 +7209,6 @@ fn dataset_profile_tag_policy_and_timeout_match_preflight_over_tls() {
             "DB",
             "--schema",
             "PUBLIC",
-            "--no-relations",
             "--json",
         ],
     );
@@ -7634,9 +7774,13 @@ fn dataset_export_streams_typed_plans_with_catalog_profile_and_receipts() {
         assert_eq!(body["database"], "DB");
         assert_eq!(body["schema"], "PUBLIC");
         assert_eq!(body["warehouse"], "SOCK_WH");
-        assert_eq!(body["timeout"], 60);
+        assert_eq!(body["timeout"], 120);
         assert_eq!(
-            body["parameters"]["QUERY_TAG"], run.envelope["request_id"],
+            body["parameters"]["QUERY_TAG"],
+            format!(
+                "fsnow:export.run:{}",
+                run.envelope["request_id"].as_str().expect("request id")
+            ),
             "{body}"
         );
 
@@ -7686,7 +7830,10 @@ fn dataset_export_streams_typed_plans_with_catalog_profile_and_receipts() {
             query_receipt["extra"]["dataset_plan_id"],
             run.envelope["data"]["dataset_plan_id"]
         );
-        assert_eq!(query_receipt["query_tag"], body["parameters"]["QUERY_TAG"]);
+        assert_eq!(
+            query_receipt["session"]["query_tag"],
+            body["parameters"]["QUERY_TAG"]
+        );
         assert_eq!(server.seen().len(), seen.len(), "receipt lookup is offline");
     }
 }

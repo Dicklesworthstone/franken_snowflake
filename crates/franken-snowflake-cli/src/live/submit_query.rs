@@ -1230,7 +1230,11 @@ mod tests {
                     sql_api_request_id: Some("unrelated-request-id".to_owned()),
                     statement_handle: Some("unrelated-statement-handle".to_owned()),
                     query_tag: Some("unrelated-request-tag".to_owned()),
-                    remote_cancel: Some((true, "unrelated cancellation".to_owned())),
+                    remote_cancel: Some(RemoteCancelEvidence {
+                        statement_handle: "unrelated-statement-handle".to_owned(),
+                        acknowledged: true,
+                        detail: "unrelated cancellation".to_owned(),
+                    }),
                     ..RunFacts::default()
                 };
             });

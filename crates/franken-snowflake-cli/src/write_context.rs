@@ -7,6 +7,7 @@ use crate::local_store::WriteConfirmationTarget;
 use crate::query_options::{QueryTagPolicy, SessionOverrides};
 
 #[derive(Clone, Default)]
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
 pub(crate) struct WriteContext {
     pub(crate) session: SessionOverrides,
     pub(crate) query_tag_policy: Option<QueryTagPolicy>,
@@ -22,6 +23,7 @@ pub(crate) struct WriteContext {
 }
 
 impl WriteContext {
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     pub(crate) fn command_ids(&self) -> (&'static str, &'static str) {
         if self.server_copy {
             ("export.copy", "fsnow.export.copy.v1")

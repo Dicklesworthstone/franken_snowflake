@@ -509,16 +509,13 @@ pub fn read_side_effect(lexed: &SqlLex<'_>) -> Option<String> {
         // Remember which parentheses belong to IDENTIFIER in one pass; plain
         // IDENTIFIER(...) table/column references do not execute a function.
         let opens_identifier = std::mem::take(&mut identifier_pending);
-        match token.text {
-            "(" => identifier_groups.push(opens_identifier),
-            ")" => {
-                if identifier_groups.pop().unwrap_or(false)
-                    && tokens.peek().is_some_and(|next| next.text == "(")
-                {
-                    return Some("identifier".to_owned());
-                }
-            }
-            _ => {}
+        if token.text == "(" {
+            identifier_groups.push(opens_identifier);
+        } else if token.text == ")"
+            && identifier_groups.pop().unwrap_or(false)
+            && tokens.peek().is_some_and(|next| next.text == "(")
+        {
+            return Some("identifier".to_owned());
         }
         let qualified = previous_is_dot;
         previous_is_dot = token.text == ".";
